@@ -12,7 +12,7 @@ import urllib.parse
 from typing import List, Optional, Any, Dict, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -127,10 +127,17 @@ def sanitize_dataset_path(file_path: str) -> str:
 
 
 class ConnectRequest(BaseModel):
-    source_type: str
+    source_type: Optional[str] = "csv"
     file_path: str
     sheet_name: Optional[str] = None
     table_name: Optional[str] = None
+
+    @model_validator(mode="after")
+    def auto_detect_source_type(self) -> "ConnectRequest":
+        if not self.source_type or not str(self.source_type).strip():
+            ext = os.path.splitext(self.file_path)[1].lower().lstrip(".")
+            self.source_type = ext if ext else "csv"
+        return self
 
 
 class SelectSheetRequest(BaseModel):
