@@ -77,6 +77,7 @@ from backend.api.reports import router as reports_router
 from backend.api.agent import router as agent_router
 from backend.api.receipt_routes import router as receipts_router, receipt_repo
 from backend.api.governance_routes import router as governance_pii_router
+from backend.api.streaming_routes import router as streaming_router
 
 try:
     from backend.intelligence.ollama_service import ollama_service
@@ -213,6 +214,7 @@ app.include_router(reports_router, dependencies=[Depends(verify_token)])
 app.include_router(agent_router, dependencies=[Depends(verify_token)])
 app.include_router(receipts_router, dependencies=[Depends(verify_token)])
 app.include_router(governance_pii_router, dependencies=[Depends(verify_token)])
+app.include_router(streaming_router, dependencies=[Depends(verify_token)])
 
 
 # Provide transparent flattened route inspection for verification harnesses
