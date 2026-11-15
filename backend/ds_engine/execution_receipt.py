@@ -1077,6 +1077,9 @@ class ReceiptRepository:
                 logger.debug(f"Failed to read receipt {receipt_id} from disk: {e}")
             return None
 
+    # Canonical alias for dict-like or repository retrieval
+    get = get_receipt
+
     def get_latest(self, dataset_id: Optional[str] = None) -> Optional[ExecutionReceipt]:
         """Retrieves latest receipt, optionally filtered by dataset ID."""
         with self._lock:
@@ -1089,6 +1092,9 @@ class ReceiptRepository:
                 if any(inp.dataset_id == dataset_id for inp in r.inputs):
                     return r
             return None
+
+    # Canonical alias for dict-like or repository retrieval
+    get = get_receipt
 
     def list_receipts(self, dataset_id: Optional[str] = None, limit: int = 50) -> List[ExecutionReceipt]:
         """Returns list of recent receipts, newest first, optionally filtered by dataset ID."""

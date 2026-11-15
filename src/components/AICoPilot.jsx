@@ -99,6 +99,7 @@ export default function AICoPilot({
   const quickPills = [
     { label: '✨ Quality Audit', prompt: 'Audit data quality score and missing values' },
     { label: '📊 Auto EDA', prompt: 'Generate full automated EDA dashboard' },
+    { label: '📁 Auto-Reconcile', prompt: 'Reconcile folder and generate audit receipt' },
     { label: '🔮 Forecast 30D', prompt: 'Forecast next 30 days time series trend' },
     { label: '🤖 AutoML Benchmark', prompt: 'Compare AutoML leaderboard models' },
     { label: '🔍 Root Cause', prompt: 'Why did metric drop? Run root cause analysis' }
@@ -512,7 +513,7 @@ export default function AICoPilot({
           >
             <span className={isStartingLocalEngine ? 'pulse-subtle' : ''} style={{ fontSize: 12, lineHeight: 1 }}>●</span>
             {safeOllamaStatus.online
-              ? 'AI Brain Online'
+              ? 'DataPilot AI Ready'
               : isStartingLocalEngine ? 'Starting local AI service…' : 'Ollama Offline'}
           </div>
           {!safeOllamaStatus.online && !isStartingLocalEngine && (
@@ -631,8 +632,8 @@ export default function AICoPilot({
             <div style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 13, marginBottom: 4 }}>
               DataPilot Reasoning Copilot
             </div>
-            <p style={{ maxWidth: 280, margin: '0 auto 14px auto', lineHeight: 1.45 }}>
-              Ask questions about your data, generate ML models, run audits, or click a quick action below.
+            <p style={{ maxWidth: 320, margin: '0 auto 14px auto', lineHeight: 1.5, color: '#94a3b8' }}>
+              Type any question, paste a local file path (e.g. <code>C:/data/sales.csv</code>), or folder path to reconcile.
             </p>
           </div>
         )}
@@ -1616,7 +1617,7 @@ export default function AICoPilot({
           type="text"
           value={inputPrompt}
           onChange={e => setInputPrompt(e.target.value)}
-          placeholder="Ask AI Data Scientist or type Python/SQL command..."
+          placeholder="Type any question, paste a local file path (e.g. C:/data/sales.csv), or folder path to reconcile..."
           style={{
             flex: 1,
             background: '#121c17',

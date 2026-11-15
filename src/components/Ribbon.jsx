@@ -1,12 +1,11 @@
 import {
   Home, PlugZap, Eraser, Shuffle, BrainCircuit, BarChart3, LineChart,
   FolderOpen, Save, Code2, Database, Table, ChevronUp, ChevronDown,
-  Bot, FolderSync, ShieldCheck, Shield
+  FolderSync, ShieldCheck, Shield
 } from 'lucide-react';
 
 const TABS = [
   { id: 'home',       label: 'Home',            icon: Home         },
-  { id: 'agent',      label: 'Workspace Agent', icon: Bot          },
   { id: 'workflows',  label: 'Workflows',       icon: FolderSync   },
   { id: 'governance', label: 'Governance',      icon: ShieldCheck  },
   { id: 'preview',    label: 'Data Grid',       icon: Table        },
@@ -46,7 +45,7 @@ export default function Ribbon({
       <div className="ribbon__tabs">
         {TABS.map((tab) => {
           const Icon = tab.icon;
-          const disabled = tab.id !== 'home' && tab.id !== 'connect' && tab.id !== 'agent' && tab.id !== 'workflows' && tab.id !== 'governance' && !datasetLoaded;
+          const disabled = tab.id !== 'home' && tab.id !== 'connect' && tab.id !== 'workflows' && tab.id !== 'governance' && !datasetLoaded;
           const isActive = activeModule === tab.id || (tab.id === 'reports' && activeModule === 'report') || (tab.id === 'report' && activeModule === 'reports');
           return (
             <button

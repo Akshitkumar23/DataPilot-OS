@@ -86,6 +86,12 @@ class CanonicalQueryResponse(BaseModel):
     error: Optional[Any] = None
     workflow_id: Optional[str] = None
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
+    response: Optional[str] = None
+    artifacts: Optional[Dict[str, Any]] = None
+    dataset_id: Optional[str] = None
+    dataset_name: Optional[str] = None
+    row_count: Optional[int] = None
+    column_count: Optional[int] = None
 
     def model_post_init(self, __context: Any) -> None:
         if self.analysis_spec is None and self.plan is not None:
@@ -97,6 +103,19 @@ class CanonicalQueryResponse(BaseModel):
             self.manifest = self.result.get("manifest")
         if self.validation is None and isinstance(self.result, dict):
             self.validation = self.result.get("validation")
+
+        if self.response is None and isinstance(self.result, dict):
+            self.response = self.result.get("response") or self.result.get("answer") or self.result.get("message")
+        if self.dataset_id is None and isinstance(self.result, dict):
+            self.dataset_id = self.result.get("dataset_id")
+        if self.artifacts is None and isinstance(self.result, dict):
+            self.artifacts = self.result.get("artifacts")
+        if self.dataset_name is None and isinstance(self.result, dict):
+            self.dataset_name = self.result.get("dataset_name")
+        if self.row_count is None and isinstance(self.result, dict):
+            self.row_count = self.result.get("row_count")
+        if self.column_count is None and isinstance(self.result, dict):
+            self.column_count = self.result.get("column_count")
 
         if self.decision is None:
             s = (self.status or "").upper().strip()

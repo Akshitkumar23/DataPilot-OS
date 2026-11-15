@@ -50,7 +50,7 @@ SENSITIVE_SYSTEM_PATHS = (
 
 def sanitize_dataset_path(file_path: str) -> str:
     """Validate and sanitize dataset file path against null bytes, URL encoding, and sensitive system escapes."""
-    if not file_path or not isinstance(file_path, str):
+    if not file_path or not isinstance(file_path, str) or not file_path.strip():
         raise HTTPException(
             status_code=400,
             detail={
@@ -73,11 +73,32 @@ def sanitize_dataset_path(file_path: str) -> str:
         )
 
     clean_path = file_path.strip('"').strip("'").strip()
+    if not clean_path:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "INVALID_PATH",
+                "message": "Dataset path cannot be empty.",
+                "required_action": "Provide a valid dataset path."
+            }
+        )
+    while clean_path and (clean_path.startswith(('"', "'")) or clean_path.endswith(('"', "'"))):
+        clean_path = clean_path.strip('"\'').strip()
+
     while "%" in clean_path:
         new_path = urllib.parse.unquote(clean_path)
         if new_path == clean_path:
             break
         clean_path = new_path
+
+    while clean_path and (clean_path.startswith(('"', "'")) or clean_path.endswith(('"', "'"))):
+        clean_path = clean_path.strip('"\'').strip()
+
+    if clean_path.startswith("file:///"):
+        clean_path = clean_path[8:]
+    elif clean_path.startswith("file://"):
+        clean_path = clean_path[7:]
 
     if "\x00" in clean_path:
         raise HTTPException(
@@ -379,27 +400,54 @@ def connect_local_dataset(
         )
 
     target_path = sanitize_dataset_path(file_path)
-    if not os.path.exists(target_path):
+    resolved_file = None
+    if os.path.exists(target_path) and os.path.isfile(target_path):
+        resolved_file = os.path.normpath(target_path)
+    else:
+        norm_path = os.path.normpath(target_path)
+        win_slashes = target_path.replace("/", "\\")
+        fwd_slashes = target_path.replace("\\", "/")
+        double_unslash = target_path.replace("\\\\", "\\")
+        norm_double = os.path.normpath(double_unslash)
+
         candidates = [
+            norm_path,
+            win_slashes,
+            fwd_slashes,
+            double_unslash,
+            norm_double,
+            os.path.abspath(target_path),
+            os.path.abspath(norm_path),
+            os.path.abspath(win_slashes),
+            os.path.abspath(fwd_slashes),
+            os.path.abspath(norm_double),
             os.path.join(os.getcwd(), target_path),
-            os.path.abspath(target_path)
+            os.path.join(os.getcwd(), norm_path),
+            os.path.join(os.getcwd(), win_slashes),
+            os.path.join(os.getcwd(), fwd_slashes),
+            os.path.expanduser(target_path),
+            os.path.expanduser(norm_path),
         ]
-        found = False
         for c in candidates:
-            if os.path.exists(c):
-                target_path = c
-                found = True
+            if os.path.exists(c) and os.path.isfile(c):
+                resolved_file = os.path.normpath(c)
                 break
-        if not found:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": True,
-                    "error_code": "DATASET_NOT_FOUND",
-                    "message": f"Dataset file not found: {file_path}",
-                    "required_action": "Provide a valid file path to an existing dataset file."
-                }
-            )
+            elif os.path.exists(c):
+                resolved_file = c
+                break
+
+    if not resolved_file:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": True,
+                "error_code": "DATASET_NOT_FOUND",
+                "message": f"Dataset file not found: {file_path}",
+                "required_action": "Provide a valid file path to an existing dataset file."
+            }
+        )
+
+    target_path = resolved_file
 
     try:
         df, load_result = dataset_loader.load(

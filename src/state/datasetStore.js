@@ -95,6 +95,13 @@ export function datasetReducer(state, action) {
         activeDatasetId: action.payload,
       };
     }
+    case 'SET_ACTIVE_DATASET': {
+      const activeId = typeof action.payload === 'object' ? (action.payload?.dataset_id || action.payload?.id) : action.payload;
+      return {
+        ...state,
+        activeDatasetId: activeId,
+      };
+    }
     case 'SET_RELATIONSHIPS':
       return { ...state, relationships: action.payload || [] };
     case 'SET_LOADING':

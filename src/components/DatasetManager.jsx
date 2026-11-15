@@ -13,6 +13,8 @@ export default function DatasetManager({
   const fileInputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
   const [expandedDatasetIds, setExpandedDatasetIds] = useState({});
+  const [showPathInput, setShowPathInput] = useState(false);
+  const [customPath, setCustomPath] = useState('');
   const isEngineReady = engineStatus === 'connected';
 
   const toggleExpand = (id, e) => {
@@ -29,9 +31,15 @@ export default function DatasetManager({
       window.electron.openFile().then(filePaths => {
         if (filePaths) {
           const target = Array.isArray(filePaths) ? filePaths[0] : filePaths;
-          if (target) onConnect(target);
+          if (target && onConnect) onConnect(target);
         }
-      }).catch(err => console.error('Failed to open file via Electron dialog:', err));
+      }).catch(err => {
+        console.warn('Failed to open file via Electron dialog, falling back to file input:', err);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+          fileInputRef.current.click();
+        }
+      });
     } else {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
@@ -40,10 +48,19 @@ export default function DatasetManager({
     }
   };
 
+  const handleCustomPathSubmit = (e) => {
+    e.preventDefault();
+    if (!customPath.trim() || !isEngineReady || !onConnect) return;
+    onConnect(customPath.trim());
+    setCustomPath('');
+    setShowPathInput(false);
+  };
+
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
-    if (file && isEngineReady) {
-      onConnect(file);
+    if (file && isEngineReady && onConnect) {
+      const target = file.path || file;
+      onConnect(target);
     }
     e.target.value = '';
   };
@@ -64,9 +81,23 @@ export default function DatasetManager({
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    const file = e.dataTransfer?.files?.[0];
-    if (file && isEngineReady) {
-      onConnect(file);
+    if (!isEngineReady || !onConnect) return;
+
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      const file = files[0];
+      const target = file.path || file;
+      onConnect(target);
+      return;
+    }
+
+    const rawText = e.dataTransfer?.getData('text/plain') || e.dataTransfer?.getData('text') || e.dataTransfer?.getData('text/uri-list');
+    if (rawText && rawText.trim()) {
+      let cleanPath = rawText.trim();
+      if (cleanPath.startsWith('file:///')) {
+        cleanPath = decodeURIComponent(cleanPath.replace(/^file:\/\/\/?/, ''));
+      }
+      onConnect(cleanPath);
     }
   };
 
@@ -135,6 +166,27 @@ export default function DatasetManager({
           )}
 
           <button
+            onClick={() => setShowPathInput(prev => !prev)}
+            disabled={!isEngineReady}
+            style={{
+              background: showPathInput ? '#1e293b' : 'transparent',
+              border: '1px solid #334155',
+              color: isEngineReady ? '#94a3b8' : '#475569',
+              borderRadius: '4px',
+              padding: '3px 6px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              cursor: isEngineReady ? 'pointer' : 'not-allowed',
+              fontSize: '11px',
+              fontWeight: 600
+            }}
+            title={isEngineReady ? 'Paste Local File Path' : 'Local service is still starting'}
+          >
+            <Link size={12} />
+          </button>
+
+          <button
             onClick={handleConnectClick}
             disabled={!isEngineReady}
             style={{
@@ -156,6 +208,68 @@ export default function DatasetManager({
           </button>
         </div>
       </div>
+
+      {showPathInput && (
+        <form
+          onSubmit={handleCustomPathSubmit}
+          style={{
+            padding: '8px 12px',
+            background: '#090d16',
+            borderBottom: '1px solid #1e293b',
+            display: 'flex',
+            gap: '6px',
+            alignItems: 'center'
+          }}
+        >
+          <input
+            type="text"
+            value={customPath}
+            onChange={(e) => setCustomPath(e.target.value)}
+            placeholder="Paste local path: C:/data/sales.csv..."
+            autoFocus
+            style={{
+              flex: 1,
+              background: '#1e293b',
+              border: '1px solid #334155',
+              borderRadius: '4px',
+              padding: '5px 8px',
+              fontSize: '11px',
+              color: '#f8fafc',
+              outline: 'none'
+            }}
+          />
+          <button
+            type="submit"
+            disabled={!customPath.trim()}
+            style={{
+              background: '#10b981',
+              color: '#fff',
+              border: 'none',
+              borderRadius: '4px',
+              padding: '5px 10px',
+              fontSize: '11px',
+              fontWeight: 700,
+              cursor: customPath.trim() ? 'pointer' : 'not-allowed',
+              opacity: customPath.trim() ? 1 : 0.5
+            }}
+          >
+            Connect
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowPathInput(false)}
+            style={{
+              background: 'transparent',
+              color: '#94a3b8',
+              border: 'none',
+              cursor: 'pointer',
+              padding: '4px'
+            }}
+          >
+            <X size={12} />
+          </button>
+        </form>
+      )}
 
       <input
         type="file"
@@ -210,7 +324,7 @@ export default function DatasetManager({
             <FileSpreadsheet size={36} style={{ color: '#475569', margin: '0 auto 4px' }} />
             <p style={{ margin: 0, fontSize: '13px', fontWeight: 600, color: '#cbd5e1' }}>No datasets connected</p>
             <p style={{ margin: 0, fontSize: '11px', color: '#64748b', lineHeight: 1.4 }}>
-              Drag & drop a CSV file here, or connect a data source.
+              Drag & drop a CSV file here, click Connect, or paste a local file path.
             </p>
           </div>
         ) : (

@@ -10,6 +10,7 @@ Returns canonical query response contracts with appropriate HTTP status codes:
 
 import logging
 import os
+import re
 import uuid
 import pandas as pd
 from typing import Dict, Any, Optional, List
@@ -54,7 +55,7 @@ def _persist_workflow(req: "ChatRequest", response: CanonicalQueryResponse, requ
     if not workflow_store:
         return
     try:
-        workflow_id = str((req.context or {}).get("workflow_id") or f"wf_{request_id}")
+        workflow_id = str(response.workflow_id or (req.context or {}).get("workflow_id") or f"wf_{request_id}")
         result = response.result or {}
         plan = response.plan or {}
         dataset_name = ""
@@ -77,6 +78,207 @@ def _persist_workflow(req: "ChatRequest", response: CanonicalQueryResponse, requ
     except Exception as exc:
         logger.warning("WORKFLOW_PERSIST_FAILED | request_id=%s | %s", request_id, exc)
 
+
+def _extract_folder_path(prompt: str) -> Optional[str]:
+    """Detects if the prompt specifies a folder path for reconciliation."""
+    clean_p = (prompt or "").strip()
+    if not clean_p:
+        return None
+
+    # 1. Match explicit reconcile folder commands
+    rec_pattern = re.compile(
+        r'reconcile(?:\s+folder|\s+directory|\s+dir)?\s+[:=]?\s*["\']?([^"\'\r\n]+?)["\']?(?:\s*$)',
+        re.IGNORECASE
+    )
+    m = rec_pattern.search(clean_p)
+    if m:
+        raw_path = m.group(1).strip().strip('"\'').strip()
+        for cand in [raw_path, os.path.normpath(raw_path), os.path.abspath(raw_path)]:
+            if os.path.isdir(cand):
+                return os.path.normpath(cand)
+        return raw_path
+
+    # 2. Check if prompt itself is a directory path
+    bare = clean_p.strip('"\'').strip()
+    for cand in [bare, os.path.normpath(bare), os.path.abspath(bare)]:
+        if os.path.isdir(cand):
+            return os.path.normpath(cand)
+
+    # 3. Match folder / directory keywords
+    dir_pattern = re.compile(
+        r'(?:in\s+folder|from\s+folder|folder|directory|dir)\s+[:=]?\s*["\']?([^"\'\r\n]+?)["\']?(?:\s|$)',
+        re.IGNORECASE
+    )
+    m_dir = dir_pattern.search(clean_p)
+    if m_dir:
+        dir_cand = m_dir.group(1).strip().strip('"\'').strip()
+        for cand in [dir_cand, os.path.normpath(dir_cand), os.path.abspath(dir_cand)]:
+            if os.path.isdir(cand):
+                return os.path.normpath(cand)
+
+    return None
+
+
+def _handle_folder_reconciliation(raw_folder: str, req: "ChatRequest", request_id: str) -> CanonicalQueryResponse:
+    def dataset_error(code: str, message: str, http_status: int):
+        payload = CanonicalQueryResponse(
+            request_id=request_id,
+            status="FAILED",
+            phase="PLAN_VALIDATION",
+            error=QueryErrorDetail(code=code, message=message,
+                                   phase="PLAN_VALIDATION", request_id=request_id),
+        )
+        raise HTTPException(status_code=http_status, detail=payload.model_dump())
+
+    clean_folder = raw_folder.strip().strip('"').strip("'").strip()
+    if not clean_folder:
+        dataset_error("INVALID_PATH", "Target folder path cannot be empty.", 400)
+
+    if "\x00" in clean_folder:
+        dataset_error("NULL_BYTE_DETECTED", "Target folder path contains invalid null byte characters.", 400)
+
+    import urllib.parse
+    while "%" in clean_folder:
+        new_f = urllib.parse.unquote(clean_folder)
+        if new_f == clean_folder:
+            break
+        clean_folder = new_f
+
+    if "\x00" in clean_folder:
+        dataset_error("NULL_BYTE_DETECTED", "Target folder path contains decoded null byte injection characters.", 400)
+
+    from backend.api.workflow_routes import SENSITIVE_SYSTEM_PATHS
+    norm_lower = os.path.normpath(clean_folder).lower().replace("\\", "/")
+    if any(s in norm_lower for s in SENSITIVE_SYSTEM_PATHS):
+        dataset_error("ACCESS_DENIED", "Access to system configuration and credential directories is strictly prohibited.", 400)
+
+    target_dir = clean_folder
+    if not os.path.exists(target_dir):
+        for candidate in [
+            os.path.normpath(clean_folder),
+            os.path.join(os.getcwd(), clean_folder),
+            os.path.abspath(clean_folder),
+            os.path.expanduser(clean_folder)
+        ]:
+            if os.path.exists(candidate):
+                target_dir = candidate
+                break
+
+    if not os.path.exists(target_dir):
+        dataset_error("FOLDER_NOT_FOUND", f"Target folder does not exist: {clean_folder}", 404)
+
+    if not os.path.isdir(target_dir):
+        dataset_error("INVALID_DIRECTORY", f"Target path is not a directory: {clean_folder}", 400)
+
+    try:
+        from backend.workflows.folder_reconciler import CustomerFolderReconciler
+        reconciler = CustomerFolderReconciler()
+        master_df, result = reconciler.reconcile_folder(target_dir)
+        try:
+            from backend.api.workflow_routes import _cache_workflow
+            _cache_workflow(result)
+        except Exception:
+            pass
+    except ValueError as val_err:
+        dataset_error("NO_TABULAR_FILES", str(val_err), 400)
+    except Exception as recon_err:
+        dataset_error("RECONCILIATION_FAILED", f"Folder reconciliation failed: {str(recon_err)}", 400)
+
+    master_id = f"reconciled_{result.workflow_id}"
+    if dataset_registry and master_df is not None and not master_df.empty:
+        from backend.core.dataset_registry import DatasetEntry
+        from backend.dataset_engine.profiler import DatasetProfiler
+
+        entry = DatasetEntry(
+            dataset_id=master_id,
+            name=f"Reconciled_{os.path.basename(target_dir.rstrip(r'\/')) or target_dir}",
+            file_path=result.master_dataset_path or target_dir,
+            format="parquet",
+            row_count=result.master_row_count,
+            column_count=result.master_column_count,
+            knowledge_model={
+                "columns": result.schema_report.canonical_columns if result.schema_report else [],
+                "row_count": result.master_row_count,
+                "column_count": result.master_column_count,
+            },
+            loaded_at=result.execution_timestamp,
+            file_hash=result.receipt_id or "",
+            initial_df_hash=DatasetProfiler.compute_hash(master_df) if master_df is not None else None,
+            is_mutated=False,
+            is_source_native=True,
+            source_storage="source_native",
+        )
+        dataset_registry.register(master_id, entry)
+        dataset_registry._dataframes_cache[master_id] = master_df
+        dataset_registry.set_active(master_id)
+
+    response_text = f"Reconciled {result.files_processed} files in folder '{clean_folder}'. Master dataset created with {result.total_rows} rows."
+    artifacts_dict = {
+        "reports": [result.executive_summary],
+        "manifest": result.reconciliation_manifest
+    }
+
+    summary = {
+        "total_files": len(result.discovered_files),
+        "files_ingested": len([r for r in result.ingest_results if r.status == "SUCCESS"]),
+        "total_rows": result.total_rows,
+        "total_columns": result.master_column_count,
+        "master_dataset_path": result.master_dataset_path,
+        "execution_timestamp": result.execution_timestamp,
+    }
+    schema_alignment = {
+        "canonical_columns": result.schema_report.canonical_columns if result.schema_report else [],
+        "synonym_mappings": [m.model_dump() for m in result.schema_report.synonym_mappings] if result.schema_report else [],
+        "type_resolutions": [t.model_dump() for t in result.schema_report.type_resolutions] if result.schema_report else [],
+        "missing_fields_by_file": result.schema_report.missing_fields_by_file if result.schema_report else {},
+    }
+    drift_analysis = result.drift_analysis.model_dump() if result.drift_analysis else {}
+
+    res_payload = {
+        "response": response_text,
+        "message": response_text,
+        "answer": response_text,
+        "artifacts": artifacts_dict,
+        "dataset_id": master_id,
+        "workflow_id": result.workflow_id,
+        "status": "SUCCEEDED",
+        "folder_path": target_dir,
+        "files_processed": result.files_processed,
+        "total_rows": result.total_rows,
+        "summary": summary,
+        "schema_alignment": schema_alignment,
+        "drift_analysis": drift_analysis,
+        "receipt_id": result.receipt_id,
+        "report_url": f"/api/workflows/reconcile-folder/{result.workflow_id}/report",
+        "master_dataset_id": master_id,
+        "row_count": result.master_row_count,
+        "column_count": result.master_column_count,
+    }
+
+    response = CanonicalQueryResponse(
+        request_id=request_id,
+        status="SUCCEEDED",
+        phase="SUCCEEDED",
+        decision="execute",
+        response=response_text,
+        artifacts=artifacts_dict,
+        dataset_id=master_id,
+        dataset_name=f"Reconciled_{os.path.basename(target_dir.rstrip(r'\/')) or target_dir}",
+        row_count=result.total_rows,
+        column_count=result.master_column_count,
+        workflow_id=result.workflow_id,
+        plan={
+            "primary_intent": "RECONCILE_FOLDER",
+            "folder_path": target_dir,
+            "workflow_id": result.workflow_id,
+            "dataset_id": master_id,
+        },
+        result=res_payload
+    )
+    _persist_workflow(req, response, request_id)
+    return response
+
+
 router = APIRouter(prefix="/api", tags=["chat"])
 
 class ChatRequest(BaseModel):
@@ -88,6 +290,7 @@ class ChatRequest(BaseModel):
 
 @router.post("/chat", response_model=CanonicalQueryResponse)
 @router.post("/query", response_model=CanonicalQueryResponse)
+@router.post("/chat/query", response_model=CanonicalQueryResponse)
 def chat_copilot(req: ChatRequest):
     """
     Primary Natural Language Query Endpoint for DataPilot OS.
@@ -126,6 +329,11 @@ def chat_copilot(req: ChatRequest):
         )
         raise HTTPException(status_code=http_status, detail=payload.model_dump())
 
+    # Check for folder reconciliation request in query
+    detected_folder = _extract_folder_path(query_raw)
+    if detected_folder:
+        return _handle_folder_reconciliation(detected_folder, req, request_id)
+
     # Check for direct local dataset path in query
     from backend.api.datasets import extract_dataset_path, connect_local_dataset
     path_match = extract_dataset_path(query_raw)
@@ -133,6 +341,9 @@ def chat_copilot(req: ChatRequest):
 
     if path_match:
         extracted_path, remaining_query = path_match
+        if os.path.isdir(extracted_path) or os.path.isdir(os.path.normpath(extracted_path)):
+            return _handle_folder_reconciliation(extracted_path, req, request_id)
+
         try:
             entry, df_loaded, connect_res = connect_local_dataset(extracted_path)
             resolved_id = entry.dataset_id
@@ -143,9 +354,9 @@ def chat_copilot(req: ChatRequest):
 
             clean_rem = remaining_query.strip(" .,:;!?-")
             is_connect_only = not clean_rem or clean_rem.lower() in {
-                "connect", "load", "open", "read", "connect this", "load this",
-                "connect dataset", "load dataset", "open dataset", "connect this dataset",
-                "load this dataset", "open this dataset"
+                "connect", "load", "open", "read", "import", "connect this", "load this",
+                "open this", "import this", "connect dataset", "load dataset", "open dataset",
+                "connect this dataset", "load this dataset", "open this dataset"
             }
             if is_connect_only:
                 res_payload = {
@@ -166,6 +377,11 @@ def chat_copilot(req: ChatRequest):
                     request_id=request_id,
                     status="SUCCEEDED",
                     phase="SUCCEEDED",
+                    response=res_payload["response"],
+                    dataset_id=entry.dataset_id,
+                    dataset_name=entry.name,
+                    row_count=entry.row_count,
+                    column_count=entry.column_count,
                     plan={
                         "primary_intent": "CONNECT_DATASET",
                         "file_path": entry.file_path,

@@ -224,6 +224,37 @@ class FolderReconciliationResult(BaseModel):
         """Alias for schema_report."""
         return self.schema_report
 
+    @property
+    def files_processed(self) -> int:
+        return len(self.discovered_files)
+
+    @property
+    def total_rows(self) -> int:
+        return self.master_row_count
+
+    @property
+    def executive_summary(self) -> str:
+        try:
+            return ExecutiveReportSynthesizer.generate_executive_html_report(self)
+        except Exception:
+            return f"Reconciliation executive summary for folder {self.folder_path}: {self.master_row_count} rows across {len(self.discovered_files)} files."
+
+    @property
+    def reconciliation_manifest(self) -> Dict[str, Any]:
+        return {
+            "workflow_id": self.workflow_id,
+            "status": self.status,
+            "folder_path": self.folder_path,
+            "files_processed": self.files_processed,
+            "total_rows": self.total_rows,
+            "master_column_count": self.master_column_count,
+            "master_dataset_path": self.master_dataset_path,
+            "canonical_columns": self.schema_report.canonical_columns if self.schema_report else [],
+            "synonym_mappings": [m.model_dump() for m in self.schema_report.synonym_mappings] if self.schema_report else [],
+            "receipt_id": self.receipt_id,
+            "receipt_signature": self.receipt_signature,
+        }
+
 
 class FolderScanner:
     """

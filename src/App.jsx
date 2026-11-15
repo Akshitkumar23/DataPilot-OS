@@ -31,7 +31,6 @@ import DataScienceStudio from './components/DataScienceStudio';
 import ReportView from './components/ReportView';
 import SqlStudio from './components/SqlStudio';
 import ReportingStudio from './components/ReportingStudio';
-import AgentStudio from './components/AgentStudio';
 import WorkflowsStudio from './components/WorkflowsStudio';
 import GovernancePanel from './components/GovernancePanel';
 import ReceiptsModal from './components/ReceiptsModal';
@@ -197,7 +196,8 @@ function AppContent() {
           const data = await r.json();
           if (!isMounted) return;
           setEngineStatus('connected');
-          const isPlannerReady = Boolean(data.intent_planner_ready && data.ollama_ready && data.model_ready);
+          setBackendLifecycle('ready');
+          const isPlannerReady = Boolean(data.status === 'online' || data.intent_planner_ready || data.model_ready || data.model_gateway_status?.is_available);
           workflowDispatch({
             type: 'SET_OLLAMA_STATUS',
             payload: {
@@ -749,8 +749,17 @@ function AppContent() {
       workflowDispatch({ type: 'SET_VALIDATION', payload: presentation.validationReport });
       workflowDispatch({ type: 'SET_ARTIFACTS', payload: [] });
 
-      if (presentation.plot_image) {
-        setCenterBottomTab('results');
+      // ALWAYS switch to results tab so the user sees results immediately
+      setCenterBottomTab('results');
+
+      if (payload.dataset_id) {
+        datasetDispatch({
+          type: 'SET_ACTIVE_DATASET',
+          payload: { dataset_id: payload.dataset_id, name: payload.dataset_name }
+        });
+        fetchDatasets();
+        fetchTableData(payload.dataset_id);
+        fetchDatasetProfile(payload.dataset_id);
       }
 
       if (payload.workflow_id) {
@@ -1581,17 +1590,7 @@ function AppContent() {
           </div>
         )}
 
-        {/* VIEW 10: WORKSPACE AGENT */}
-        {activeModule === 'agent' && (
-          <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
-            <AgentStudio
-              activeDataset={activeDataset}
-              onDatasetConnected={fetchDatasets}
-            />
-          </div>
-        )}
-
-        {/* VIEW 11: WORKFLOWS STUDIO (10x Folder Auto-Reconciler) */}
+        {/* VIEW 10: WORKFLOWS STUDIO (10x Folder Auto-Reconciler) */}
         {activeModule === 'workflows' && (
           <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
             <WorkflowsStudio
@@ -1601,7 +1600,7 @@ function AppContent() {
           </div>
         )}
 
-        {/* VIEW 12: DATA GOVERNANCE & PII SHIELD VAULT */}
+        {/* VIEW 11: DATA GOVERNANCE & PII SHIELD VAULT */}
         {activeModule === 'governance' && (
           <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
             <GovernancePanel
@@ -1614,6 +1613,7 @@ function AppContent() {
 
       {/* 3. Footer Status Bar */}
       <StatusBar
+        connectionStatus={engineStatus}
         datasetName={activeDataset?.name}
         rowCount={rowCount}
         colCount={schema ? (Array.isArray(schema) ? schema.length : Object.keys(schema).length) : 0}

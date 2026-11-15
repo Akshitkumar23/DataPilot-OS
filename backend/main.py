@@ -196,15 +196,17 @@ def health_check():
     except Exception as e:
         model_gateway_stat = {"is_available": False, "error": str(e)}
 
+    is_planner_online = bool(is_online or model_gateway_stat.get("is_available", False))
+
     return {
-        "status": "online" if (is_online and toolspec_ready) else "unavailable",
+        "status": "online" if is_planner_online else "unavailable",
         "version": "2.0",
         "backend": "DataPilot OS",
         "release_id": os.getenv("DATAPILOT_RELEASE_ID"),
         "ollama_ready": readiness_stat.get("ready", False),
-        "model_ready": readiness_stat.get("model_available", False),
-        "configured_model": os.getenv("OLLAMA_MODEL") or readiness_stat.get("model") or "gemma4:e2b",
-        "intent_planner_ready": is_online,
+        "model_ready": readiness_stat.get("model_available", False) or bool(model_gateway_stat.get("is_available", False)),
+        "configured_model": os.getenv("OLLAMA_MODEL") or readiness_stat.get("model") or model_gateway_stat.get("active_model") or "gemma4:e2b",
+        "intent_planner_ready": is_planner_online,
         "toolspec_ready": toolspec_ready,
         "toolspec_count": toolspec_count,
         "ollama_status": readiness_stat,
