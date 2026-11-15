@@ -31,8 +31,6 @@ import DataScienceStudio from './components/DataScienceStudio';
 import ReportView from './components/ReportView';
 import SqlStudio from './components/SqlStudio';
 import ReportingStudio from './components/ReportingStudio';
-import WorkflowsStudio from './components/WorkflowsStudio';
-import GovernancePanel from './components/GovernancePanel';
 import ReceiptsModal from './components/ReceiptsModal';
 import { AppProvider, useWorkflow, useDatasets } from './state/AppContext';
 import { API, getAuthHeaders, fetchApiToken, formatApiError } from './apiConfig';
@@ -995,14 +993,16 @@ function AppContent() {
         theme={theme}
         onToggleTheme={toggleTheme}
         onNavigateHome={() => setActiveModule('home')}
-        onOpenReceipts={() => handleOpenReceiptModal()}
-        onOpenGovernance={() => setActiveModule('governance')}
       />
 
       <Ribbon
         activeModule={activeModule}
         onModuleChange={(mod) => {
           logUserAction('TAB_SWITCHED', { from: activeModule, to: mod });
+          if (mod === 'workflows' || mod === 'governance') {
+            setActiveModule('home');
+            return;
+          }
           setActiveModule(mod);
           if (mod === 'preview') {
             fetchTableData();
@@ -1605,25 +1605,6 @@ function AppContent() {
         {activeModule === 'code' && (
           <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
             <SqlStudio activeDataset={activeDataset} />
-          </div>
-        )}
-
-        {/* VIEW 10: WORKFLOWS STUDIO (10x Folder Auto-Reconciler) */}
-        {activeModule === 'workflows' && (
-          <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
-            <WorkflowsStudio
-              activeDataset={activeDataset}
-              onOpenReceipt={handleOpenReceiptModal}
-            />
-          </div>
-        )}
-
-        {/* VIEW 11: DATA GOVERNANCE & PII SHIELD VAULT */}
-        {activeModule === 'governance' && (
-          <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
-            <GovernancePanel
-              activeDataset={activeDataset}
-            />
           </div>
         )}
 
