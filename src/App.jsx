@@ -32,6 +32,9 @@ import ReportView from './components/ReportView';
 import SqlStudio from './components/SqlStudio';
 import ReportingStudio from './components/ReportingStudio';
 import AgentStudio from './components/AgentStudio';
+import WorkflowsStudio from './components/WorkflowsStudio';
+import GovernancePanel from './components/GovernancePanel';
+import ReceiptsModal from './components/ReceiptsModal';
 import { AppProvider, useWorkflow, useDatasets } from './state/AppContext';
 import { API, getAuthHeaders, fetchApiToken, formatApiError } from './apiConfig';
 import { logUserAction } from './utils/telemetry';
@@ -69,6 +72,17 @@ function AppContent() {
   const [externalCodeToRun, setExternalCodeToRun] = useState(null);
   const [zoomedImage, setZoomedImage] = useState(null);
   const [isDbModalOpen, setIsDbModalOpen] = useState(false);
+  const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
+  const [activeReceipt, setActiveReceipt] = useState(null);
+
+  const handleOpenReceiptModal = (receiptData = null) => {
+    setActiveReceipt(receiptData);
+    setIsReceiptModalOpen(true);
+  };
+
+  const handleCloseReceiptModal = () => {
+    setIsReceiptModalOpen(false);
+  };
   const [workflows, setWorkflows] = useState([]);
   const [productionCheck, setProductionCheck] = useState(null);
   const [isProductionChecking, setIsProductionChecking] = useState(false);
@@ -968,6 +982,7 @@ function AppContent() {
         datasetLoaded={!!activeDataset}
         onOpenFile={handleOpenFilePrompt}
         onOpenDbModal={() => setIsDbModalOpen(true)}
+        onOpenReceiptModal={() => handleOpenReceiptModal()}
         onSaveFile={handleSaveFile}
         onUndo={handleUndo}
         onRedo={handleRedo}
@@ -1573,6 +1588,25 @@ function AppContent() {
           </div>
         )}
 
+        {/* VIEW 11: WORKFLOWS STUDIO (10x Folder Auto-Reconciler) */}
+        {activeModule === 'workflows' && (
+          <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <WorkflowsStudio
+              activeDataset={activeDataset}
+              onOpenReceipt={handleOpenReceiptModal}
+            />
+          </div>
+        )}
+
+        {/* VIEW 12: DATA GOVERNANCE & PII SHIELD VAULT */}
+        {activeModule === 'governance' && (
+          <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <GovernancePanel
+              activeDataset={activeDataset}
+            />
+          </div>
+        )}
+
       </div>
 
       {/* 3. Footer Status Bar */}
@@ -1593,6 +1627,11 @@ function AppContent() {
           handleConnect({ path: d.name });
           setIsDbModalOpen(false);
         }}
+      />
+      <ReceiptsModal
+        isOpen={isReceiptModalOpen}
+        receipt={activeReceipt}
+        onClose={handleCloseReceiptModal}
       />
     </div>
   );

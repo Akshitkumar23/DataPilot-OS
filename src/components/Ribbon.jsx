@@ -1,20 +1,22 @@
 import {
   Home, PlugZap, Eraser, Shuffle, BrainCircuit, BarChart3, LineChart,
-  FolderOpen, Save, Undo2, Redo2, Code2, Database, Table, ChevronUp, ChevronDown,
-  Bot
+  FolderOpen, Save, Code2, Database, Table, ChevronUp, ChevronDown,
+  Bot, FolderSync, ShieldCheck, Shield
 } from 'lucide-react';
 
 const TABS = [
-  { id: 'home',      label: 'Home',            icon: Home         },
-  { id: 'agent',     label: 'Workspace Agent', icon: Bot          },
-  { id: 'preview',   label: 'Data Grid',       icon: Table        },
-  { id: 'connect',   label: 'Connect',         icon: PlugZap      },
-  { id: 'clean',     label: 'Clean',           icon: Eraser       },
-  { id: 'transform', label: 'Transform',       icon: Shuffle      },
-  { id: 'stats',     label: 'EDA & Stats',     icon: LineChart    },
-  { id: 'ml',        label: 'ML Studio',       icon: BrainCircuit },
-  { id: 'reports',   label: 'Reports',         icon: BarChart3    },
-  { id: 'code',      label: 'Code & SQL',      icon: Code2        },
+  { id: 'home',       label: 'Home',            icon: Home         },
+  { id: 'agent',      label: 'Workspace Agent', icon: Bot          },
+  { id: 'workflows',  label: 'Workflows',       icon: FolderSync   },
+  { id: 'governance', label: 'Governance',      icon: ShieldCheck  },
+  { id: 'preview',    label: 'Data Grid',       icon: Table        },
+  { id: 'connect',    label: 'Connect',         icon: PlugZap      },
+  { id: 'clean',      label: 'Clean',           icon: Eraser       },
+  { id: 'transform',  label: 'Transform',       icon: Shuffle      },
+  { id: 'stats',      label: 'EDA & Stats',     icon: LineChart    },
+  { id: 'ml',         label: 'ML Studio',       icon: BrainCircuit },
+  { id: 'reports',    label: 'Reports',         icon: BarChart3    },
+  { id: 'code',       label: 'Code & SQL',      icon: Code2        },
 ];
 
 export default function Ribbon({
@@ -23,11 +25,12 @@ export default function Ribbon({
   datasetLoaded,
   onOpenFile,
   onOpenDbModal,
+  onOpenReceiptModal,
   onSaveFile,
-  onUndo,
-  onRedo,
-  canUndo,
-  canRedo,
+  onUndo: _onUndo,
+  onRedo: _onRedo,
+  canUndo: _canUndo,
+  canRedo: _canRedo,
   isSaving,
   onOpenCodeInspector,
   isCollapsed,
@@ -43,7 +46,7 @@ export default function Ribbon({
       <div className="ribbon__tabs">
         {TABS.map((tab) => {
           const Icon = tab.icon;
-          const disabled = tab.id !== 'home' && tab.id !== 'connect' && tab.id !== 'agent' && !datasetLoaded;
+          const disabled = tab.id !== 'home' && tab.id !== 'connect' && tab.id !== 'agent' && tab.id !== 'workflows' && tab.id !== 'governance' && !datasetLoaded;
           const isActive = activeModule === tab.id || (tab.id === 'reports' && activeModule === 'report') || (tab.id === 'report' && activeModule === 'reports');
           return (
             <button
@@ -78,6 +81,15 @@ export default function Ribbon({
             <button className="btn btn--ghost btn--sm" onClick={onOpenDbModal} title="Connect to Database (SQL/Cloud)">
               <Database size={13} />
               <span className="ribbon-action-label">Database</span>
+            </button>
+            <button
+              className="btn btn--ghost btn--sm"
+              onClick={onOpenReceiptModal}
+              title="View Cryptographic Execution Receipt & Provenance"
+              style={{ color: '#10b981', fontWeight: 600 }}
+            >
+              <Shield size={13} color="#10b981" />
+              <span className="ribbon-action-label">Audit Receipt</span>
             </button>
           </>
         )}
