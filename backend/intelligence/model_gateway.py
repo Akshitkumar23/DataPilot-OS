@@ -1154,3 +1154,9 @@ class ModelGateway:
 
 # Singleton instance for global backend consumption
 model_gateway = ModelGateway()
+
+
+def get_model_gateway() -> ModelGateway:
+    """Returns the singleton ModelGateway orchestrator instance."""
+    return model_gateway
+
