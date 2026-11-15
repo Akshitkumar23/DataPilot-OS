@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
@@ -23,6 +24,8 @@ from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 import duckdb
 import pandas as pd
 from pydantic import BaseModel, Field
+
+from backend.sql_engine.duckdb_manager import sanitize_value_for_json
 
 # Try importing psutil if installed; otherwise MemoryGuard uses platform native fallbacks
 try:
@@ -74,6 +77,47 @@ class ProjectionSpec(BaseModel):
     columns: List[str] = Field(..., description="Requested column names to scan from disk")
     limit: Optional[int] = Field(default=None, ge=0, description="Maximum number of rows to return")
     offset: int = Field(default=0, ge=0, description="Number of rows to skip")
+    filter_clause: Optional[str] = Field(default=None, description="Optional SQL predicate expression")
+
+
+class StreamingColumnSummary(BaseModel):
+    """Out-of-core statistical profile for a single dataset column."""
+    name: str = Field(..., description="Column name")
+    data_type: str = Field(..., description="DuckDB logical type")
+    total_count: int = Field(..., description="Total row count")
+    null_count: int = Field(..., description="Number of null values")
+    null_percentage: float = Field(..., description="Percentage of null values (0-100)")
+    distinct_count: Optional[int] = Field(default=None, description="Number of distinct non-null values")
+    mean: Optional[float] = Field(default=None, description="Arithmetic mean for numeric columns")
+    stddev: Optional[float] = Field(default=None, description="Bessel-corrected sample standard deviation (ddof=1)")
+    variance: Optional[float] = Field(default=None, description="Bessel-corrected sample variance (ddof=1)")
+    min: Optional[Any] = Field(default=None, description="Minimum value")
+    max: Optional[Any] = Field(default=None, description="Maximum value")
+    q25: Optional[float] = Field(default=None, description="25th percentile (first quartile)")
+    q50: Optional[float] = Field(default=None, description="50th percentile (median)")
+    q75: Optional[float] = Field(default=None, description="75th percentile (third quartile)")
+    iqr: Optional[float] = Field(default=None, description="Interquartile range (q75 - q25)")
+    top_frequencies: Optional[List[Dict[str, Any]]] = Field(default=None, description="Top most frequent categories and counts")
+
+
+class StreamingDatasetProfile(BaseModel):
+    """Complete out-of-core dataset profile computed with bounded memory."""
+    file_path: str = Field(..., description="Dataset file path")
+    dataset_name: str = Field(..., description="Dataset display name")
+    row_count: int = Field(..., description="Total rows in dataset")
+    column_count: int = Field(..., description="Total columns in dataset")
+    columns_summary: List[StreamingColumnSummary] = Field(..., description="Per-column summary statistics")
+    disk_size_bytes: int = Field(..., description="File size on disk in bytes")
+    estimated_ram_bytes: int = Field(..., description="Decompressed in-memory size estimate in bytes")
+    execution_time_ms: float = Field(..., description="Profiling query execution time in milliseconds")
+
+
+class AggregateRequest(BaseModel):
+    """Request payload for out-of-core grouped aggregations."""
+    file_path: Optional[str] = Field(default=None, description="Target dataset file path")
+    dataset_id: Optional[str] = Field(default=None, description="Target dataset ID from registry")
+    group_by: Optional[List[str]] = Field(default=None, description="Grouping column names")
+    aggregations: Dict[str, List[str]] = Field(..., description="Mapping of column name to list of aggregation functions")
     filter_clause: Optional[str] = Field(default=None, description="Optional SQL predicate expression")
 
 
@@ -612,3 +656,346 @@ class StreamingEngine:
             return parquet_output_path
         except Exception as e:
             raise ValueError(f"CSV to Parquet conversion failed: {e}") from e
+
+
+# ==============================================================================
+# Streaming Aggregator & Out-of-Core Profiler
+# ==============================================================================
+
+class StreamingAggregator:
+    """
+    Executes high-throughput out-of-core summary statistics, quantiles,
+    and group-by aggregations directly against disk files using DuckDB streaming SQL.
+    Guarantees Bessel-corrected sample statistics (ddof=1) and bounded memory.
+    """
+
+    ALLOWED_AGGREGATIONS: Dict[str, str] = {
+        "avg": "AVG",
+        "mean": "AVG",
+        "sum": "SUM",
+        "min": "MIN",
+        "max": "MAX",
+        "count": "COUNT",
+        "stddev": "STDDEV_SAMP",
+        "variance": "VAR_SAMP",
+    }
+
+    def __init__(self, engine: Optional[StreamingEngine] = None):
+        self.engine = engine or StreamingEngine()
+
+    def _classify_type(self, duckdb_type: str) -> str:
+        """Categorizes DuckDB logical data type into semantic domain."""
+        t = duckdb_type.upper()
+        if any(k in t for k in ("INT", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC")):
+            return "numeric"
+        elif any(k in t for k in ("DATE", "TIME", "TIMESTAMP", "INTERVAL")):
+            return "temporal"
+        elif "BOOL" in t:
+            return "boolean"
+        else:
+            return "categorical"
+
+    def compute_column_summary(
+        self,
+        file_path: str,
+        columns: Optional[List[str]] = None
+    ) -> StreamingDatasetProfile:
+        """
+        Computes comprehensive out-of-core summary statistics, quantiles,
+        and distributions directly on disk files via DuckDB without loading full dataset into memory.
+        """
+        clean_path = self.engine._validate_file_path(file_path)
+        disk_size = os.path.getsize(clean_path)
+
+        guard = MemoryGuard()
+        rec = guard.evaluate_ingest_strategy(clean_path)
+        estimated_ram = rec.estimated_in_memory_bytes
+
+        schema = self.engine.inspect_schema(clean_path)
+        allowed_cols = set(schema.keys())
+
+        if columns is not None:
+            for c in columns:
+                if c not in allowed_cols:
+                    raise ValueError(
+                        f"Requested column '{c}' does not exist in dataset schema. "
+                        f"Available columns: {sorted(list(allowed_cols))}"
+                    )
+            target_cols = [c for c in columns if c in allowed_cols]
+        else:
+            target_cols = list(schema.keys())
+
+        start_time = time.perf_counter()
+        reader_expr = self.engine._get_reader_expression(clean_path)
+
+        with self.engine._lock:
+            count_res = self.engine.con.execute(f"SELECT COUNT(*) FROM {reader_expr}").fetchone()
+            total_rows = int(count_res[0]) if count_res and count_res[0] is not None else 0
+
+        columns_summary: List[StreamingColumnSummary] = []
+
+        for col_name in target_cols:
+            col_type = schema[col_name]
+            col_category = self._classify_type(col_type)
+            escaped_col = self.engine._sanitize_column_identifier(col_name, allowed_cols)
+
+            if total_rows == 0:
+                summary = StreamingColumnSummary(
+                    name=col_name,
+                    data_type=col_type,
+                    total_count=0,
+                    null_count=0,
+                    null_percentage=0.0,
+                    distinct_count=0,
+                    mean=None,
+                    stddev=None,
+                    variance=None,
+                    min=None,
+                    max=None,
+                    q25=None,
+                    q50=None,
+                    q75=None,
+                    iqr=None,
+                    top_frequencies=[] if col_category in ("categorical", "boolean") else None,
+                )
+                columns_summary.append(summary)
+                continue
+
+            if col_category == "numeric":
+                query = (
+                    f"SELECT COUNT({escaped_col}), COUNT(DISTINCT {escaped_col}), "
+                    f"AVG({escaped_col}), VAR_SAMP({escaped_col}), STDDEV_SAMP({escaped_col}), "
+                    f"MIN({escaped_col}), MAX({escaped_col}), "
+                    f"QUANTILE_CONT({escaped_col}, [0.25, 0.5, 0.75]) "
+                    f"FROM {reader_expr}"
+                )
+                with self.engine._lock:
+                    row = self.engine.con.execute(query).fetchone()
+
+                non_null_count = int(row[0]) if row and row[0] is not None else 0
+                null_count = total_rows - non_null_count
+                null_pct = round((null_count / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+                distinct_cnt = int(row[1]) if row and row[1] is not None else 0
+                mean_val = float(row[2]) if row and row[2] is not None else None
+                var_val = float(row[3]) if row and row[3] is not None else None
+                std_val = float(row[4]) if row and row[4] is not None else None
+                min_val = sanitize_value_for_json(row[5]) if row else None
+                max_val = sanitize_value_for_json(row[6]) if row else None
+
+                q25, q50, q75, iqr = None, None, None, None
+                if row and row[7] is not None and isinstance(row[7], (list, tuple)) and len(row[7]) >= 3:
+                    q25 = float(row[7][0]) if row[7][0] is not None else None
+                    q50 = float(row[7][1]) if row[7][1] is not None else None
+                    q75 = float(row[7][2]) if row[7][2] is not None else None
+                    if q75 is not None and q25 is not None:
+                        iqr = round(q75 - q25, 6)
+
+                summary = StreamingColumnSummary(
+                    name=col_name,
+                    data_type=col_type,
+                    total_count=total_rows,
+                    null_count=null_count,
+                    null_percentage=null_pct,
+                    distinct_count=distinct_cnt,
+                    mean=mean_val,
+                    stddev=std_val,
+                    variance=var_val,
+                    min=min_val,
+                    max=max_val,
+                    q25=q25,
+                    q50=q50,
+                    q75=q75,
+                    iqr=iqr,
+                    top_frequencies=None,
+                )
+                columns_summary.append(summary)
+
+            elif col_category in ("categorical", "boolean"):
+                query = (
+                    f"SELECT COUNT({escaped_col}), COUNT(DISTINCT {escaped_col}), "
+                    f"MIN({escaped_col}), MAX({escaped_col}) "
+                    f"FROM {reader_expr}"
+                )
+                freq_query = (
+                    f"SELECT {escaped_col} AS val, COUNT(*) AS cnt "
+                    f"FROM {reader_expr} WHERE {escaped_col} IS NOT NULL "
+                    f"GROUP BY {escaped_col} ORDER BY cnt DESC LIMIT 10"
+                )
+                with self.engine._lock:
+                    row = self.engine.con.execute(query).fetchone()
+                    freq_rows = self.engine.con.execute(freq_query).fetchall()
+
+                non_null_count = int(row[0]) if row and row[0] is not None else 0
+                null_count = total_rows - non_null_count
+                null_pct = round((null_count / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+                distinct_cnt = int(row[1]) if row and row[1] is not None else 0
+                min_val = sanitize_value_for_json(row[2]) if row else None
+                max_val = sanitize_value_for_json(row[3]) if row else None
+
+                top_frequencies = [
+                    {"value": sanitize_value_for_json(r[0]), "count": int(r[1])}
+                    for r in freq_rows
+                ]
+
+                summary = StreamingColumnSummary(
+                    name=col_name,
+                    data_type=col_type,
+                    total_count=total_rows,
+                    null_count=null_count,
+                    null_percentage=null_pct,
+                    distinct_count=distinct_cnt,
+                    mean=None,
+                    stddev=None,
+                    variance=None,
+                    min=min_val,
+                    max=max_val,
+                    q25=None,
+                    q50=None,
+                    q75=None,
+                    iqr=None,
+                    top_frequencies=top_frequencies,
+                )
+                columns_summary.append(summary)
+
+            else:  # Temporal
+                query = (
+                    f"SELECT COUNT({escaped_col}), COUNT(DISTINCT {escaped_col}), "
+                    f"MIN({escaped_col}), MAX({escaped_col}) "
+                    f"FROM {reader_expr}"
+                )
+                with self.engine._lock:
+                    row = self.engine.con.execute(query).fetchone()
+
+                non_null_count = int(row[0]) if row and row[0] is not None else 0
+                null_count = total_rows - non_null_count
+                null_pct = round((null_count / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+                distinct_cnt = int(row[1]) if row and row[1] is not None else 0
+                min_val = sanitize_value_for_json(row[2]) if row else None
+                max_val = sanitize_value_for_json(row[3]) if row else None
+
+                summary = StreamingColumnSummary(
+                    name=col_name,
+                    data_type=col_type,
+                    total_count=total_rows,
+                    null_count=null_count,
+                    null_percentage=null_pct,
+                    distinct_count=distinct_cnt,
+                    mean=None,
+                    stddev=None,
+                    variance=None,
+                    min=min_val,
+                    max=max_val,
+                    q25=None,
+                    q50=None,
+                    q75=None,
+                    iqr=None,
+                    top_frequencies=None,
+                )
+                columns_summary.append(summary)
+
+        execution_time_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+
+        return StreamingDatasetProfile(
+            file_path=clean_path,
+            dataset_name=os.path.basename(clean_path),
+            row_count=total_rows,
+            column_count=len(schema),
+            columns_summary=columns_summary,
+            disk_size_bytes=disk_size,
+            estimated_ram_bytes=estimated_ram,
+            execution_time_ms=execution_time_ms,
+        )
+
+    def compute_group_aggregations(
+        self,
+        file_path: str,
+        group_by: Optional[List[str]],
+        aggregations: Dict[str, List[str]],
+        filter_clause: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Builds and executes safe grouped aggregation query directly in DuckDB out-of-core.
+        Supports: avg, mean, sum, min, max, count, stddev, variance.
+        All identifiers are safely escaped to prevent SQL injection.
+        """
+        if not aggregations or not isinstance(aggregations, dict):
+            raise ValueError("aggregations must be a non-empty dictionary mapping column names to function lists")
+
+        clean_path = self.engine._validate_file_path(file_path)
+        schema = self.engine.inspect_schema(clean_path)
+        allowed_cols = set(schema.keys())
+
+        select_parts: List[str] = []
+
+        # Validate and sanitize group_by
+        escaped_groups: List[str] = []
+        if group_by:
+            for g in group_by:
+                if not g or not isinstance(g, str):
+                    raise ValueError(f"Group by column must be non-empty string, got: {type(g)}")
+                g_clean = g.strip()
+                if g_clean not in allowed_cols:
+                    raise ValueError(
+                        f"Group by column '{g_clean}' does not exist in schema. "
+                        f"Available columns: {sorted(list(allowed_cols))}"
+                    )
+                escaped = self.engine._sanitize_column_identifier(g_clean, allowed_cols)
+                escaped_groups.append(escaped)
+                select_parts.append(escaped)
+
+        # Validate and sanitize aggregations
+        for col, fns in aggregations.items():
+            if not col or not isinstance(col, str):
+                raise ValueError(f"Aggregation target column must be non-empty string: {type(col)}")
+            col_clean = col.strip()
+            if col_clean not in allowed_cols:
+                raise ValueError(
+                    f"Aggregation column '{col_clean}' does not exist in schema. "
+                    f"Available columns: {sorted(list(allowed_cols))}"
+                )
+            if not fns or not isinstance(fns, list):
+                raise ValueError(f"Aggregation functions for '{col_clean}' must be a non-empty list")
+
+            escaped_col = self.engine._sanitize_column_identifier(col_clean, allowed_cols)
+
+            for fn in fns:
+                fn_lower = str(fn).lower().strip()
+                if fn_lower not in self.ALLOWED_AGGREGATIONS:
+                    raise ValueError(
+                        f"Unsupported aggregation function '{fn}'. "
+                        f"Allowed functions: {sorted(list(self.ALLOWED_AGGREGATIONS.keys()))}"
+                    )
+                sql_func = self.ALLOWED_AGGREGATIONS[fn_lower]
+                alias_clean = f"{col_clean}_{fn_lower}".replace('"', '""')
+                select_parts.append(f'{sql_func}({escaped_col}) AS "{alias_clean}"')
+
+        reader_expr = self.engine._get_reader_expression(clean_path)
+        select_sql = ", ".join(select_parts)
+        sql = f"SELECT {select_sql} FROM {reader_expr}"
+
+        if filter_clause:
+            clean_filter = self.engine._sanitize_filter_clause(filter_clause)
+            if clean_filter:
+                sql += f" WHERE {clean_filter}"
+
+        if escaped_groups:
+            group_sql = ", ".join(escaped_groups)
+            sql += f" GROUP BY {group_sql}"
+
+        try:
+            with self.engine._lock:
+                df = self.engine.con.execute(sql).df()
+            records = df.to_dict(orient="records")
+            return [
+                {k: sanitize_value_for_json(v) for k, v in record.items()}
+                for record in records
+            ]
+        except Exception as e:
+            raise ValueError(f"Failed executing streaming aggregation query: {e}") from e
+
+
+class StreamingProfiler(StreamingAggregator):
+    """
+    Out-of-core streaming profiler for large Parquet and CSV datasets.
+    """
+    pass
