@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import urllib.parse
 from typing import List, Optional, Any, Dict, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -40,6 +41,68 @@ UPLOAD_DIR = os.path.join(
     "uploads"
 )
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+SENSITIVE_SYSTEM_PATHS = (
+    "etc/passwd", "etc/shadow", "system32", "sysnative", "drivers/etc",
+    "windows/win.ini", "windows/system.ini", ".ssh", ".aws"
+)
+
+
+def sanitize_dataset_path(file_path: str) -> str:
+    """Validate and sanitize dataset file path against null bytes, URL encoding, and sensitive system escapes."""
+    if not file_path or not isinstance(file_path, str):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "INVALID_PATH",
+                "message": "Dataset path cannot be empty.",
+                "required_action": "Provide a valid dataset path."
+            }
+        )
+
+    if "\x00" in file_path:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "NULL_BYTE_DETECTED",
+                "message": "Path contains null byte injection characters.",
+                "required_action": "Remove null bytes from file path."
+            }
+        )
+
+    clean_path = file_path.strip('"').strip("'").strip()
+    while "%" in clean_path:
+        new_path = urllib.parse.unquote(clean_path)
+        if new_path == clean_path:
+            break
+        clean_path = new_path
+
+    if "\x00" in clean_path:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "NULL_BYTE_DETECTED",
+                "message": "Path contains decoded null byte injection characters.",
+                "required_action": "Remove null bytes from file path."
+            }
+        )
+
+    norm_lower = os.path.normpath(clean_path).lower().replace("\\", "/")
+    if any(s in norm_lower for s in SENSITIVE_SYSTEM_PATHS):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "ACCESS_DENIED",
+                "message": "Access to system configuration and credential files is strictly prohibited.",
+                "required_action": "Select a valid business dataset file."
+            }
+        )
+
+    return clean_path
 
 
 class ConnectRequest(BaseModel):
@@ -315,7 +378,7 @@ def connect_local_dataset(
             }
         )
 
-    target_path = file_path.strip('"').strip("'").strip()
+    target_path = sanitize_dataset_path(file_path)
     if not os.path.exists(target_path):
         candidates = [
             os.path.join(os.getcwd(), target_path),
@@ -455,7 +518,7 @@ def connect_dataset(request: ConnectRequest):
 @router.get("/excel-sheets")
 def get_excel_sheets(file_path: str = Query(...)):
     """Discovers all worksheet names in an Excel workbook (.xlsx or .xls) without full dataset loading."""
-    target_path = file_path.strip('"').strip("'").strip()
+    target_path = sanitize_dataset_path(file_path)
     if not os.path.exists(target_path):
         candidates = [
             os.path.join(os.getcwd(), target_path),

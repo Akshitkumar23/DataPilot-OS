@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import urllib.parse
 from typing import Any, AsyncGenerator, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Response
@@ -62,6 +63,12 @@ class ReconcileFolderResponse(BaseModel):
     master_dataset_id: str
 
 
+SENSITIVE_SYSTEM_PATHS = (
+    "etc/passwd", "etc/shadow", "system32", "sysnative", "drivers/etc",
+    "windows/win.ini", "windows/system.ini", ".ssh", ".aws"
+)
+
+
 def _validate_folder_path(folder_path: str, recursive: bool = True) -> None:
     """Validates folder exists, is a directory, and contains supported tabular data files."""
     if not folder_path or not folder_path.strip():
@@ -70,7 +77,32 @@ def _validate_folder_path(folder_path: str, recursive: bool = True) -> None:
             detail="Folder path cannot be empty. Please provide a valid directory path."
         )
 
-    clean_path = folder_path.strip()
+    if "\x00" in folder_path:
+        raise HTTPException(
+            status_code=400,
+            detail="Target folder path contains invalid null byte characters."
+        )
+
+    clean_path = folder_path.strip().strip('"').strip("'")
+    while "%" in clean_path:
+        new_path = urllib.parse.unquote(clean_path)
+        if new_path == clean_path:
+            break
+        clean_path = new_path
+
+    if "\x00" in clean_path:
+        raise HTTPException(
+            status_code=400,
+            detail="Target folder path contains invalid null byte characters."
+        )
+
+    norm_lower = os.path.normpath(clean_path).lower().replace("\\", "/")
+    if any(s in norm_lower for s in SENSITIVE_SYSTEM_PATHS):
+        raise HTTPException(
+            status_code=400,
+            detail="Access to system configuration and credential directories is strictly prohibited."
+        )
+
     if not os.path.exists(clean_path):
         raise HTTPException(
             status_code=400,
