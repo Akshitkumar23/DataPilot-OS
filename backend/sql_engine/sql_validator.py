@@ -34,11 +34,126 @@ FORBIDDEN_KEYWORDS = [
     "IMPORT",
 ]
 
+# Internal DuckDB, SQLite, and system catalogs protected under relation containment
+FORBIDDEN_CATALOGS = [
+    "duckdb_tables",
+    "duckdb_views",
+    "duckdb_columns",
+    "duckdb_indexes",
+    "duckdb_schemas",
+    "duckdb_databases",
+    "duckdb_types",
+    "duckdb_settings",
+    "duckdb_functions",
+    "duckdb_extensions",
+    "sqlite_master",
+    "sqlite_schema",
+    "sqlite_temp_master",
+    "sqlite_temp_schema",
+    "information_schema",
+    "pg_catalog",
+]
+
 # Regex pattern matching any forbidden statement as the primary command or within multiple statements
 FORBIDDEN_PATTERN = re.compile(
     r"(?:^|;\s*|\b)(" + "|".join(FORBIDDEN_KEYWORDS) + r")\b",
     re.IGNORECASE
 )
+
+
+def remove_sql_comments_respecting_quotes(sql: str) -> str:
+    """Removes single-line (--) and multi-line (/* */) comments while preserving quoted identifiers and literals."""
+    out = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if not in_single and not in_double:
+            if ch == "-" and nxt == "-":
+                j = i + 2
+                while j < n and sql[j] not in ("\r", "\n"):
+                    j += 1
+                i = j
+                continue
+            elif ch == "/" and nxt == "*":
+                j = i + 2
+                while j + 1 < n and not (sql[j] == "*" and sql[j + 1] == "/"):
+                    j += 1
+                i = j + 2
+                continue
+
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def split_sql_statements(sql: str) -> List[str]:
+    """Splits SQL string into statements by semicolon, ignoring semicolons within quotes."""
+    statements = []
+    current = []
+    in_single = False
+    in_double = False
+
+    for ch in sql:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            current.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            current.append(ch)
+            continue
+        if ch == ';' and not in_single and not in_double:
+            stmt = "".join(current).strip()
+            if stmt:
+                statements.append(stmt)
+            current = []
+            continue
+        current.append(ch)
+
+    stmt = "".join(current).strip()
+    if stmt:
+        statements.append(stmt)
+    return statements
+
+
+def mask_quoted_segments(sql: str) -> str:
+    """Replaces contents of string literals ('...') and double-quoted identifiers (\"...\") with whitespace to scan keywords safely."""
+    out = []
+    in_single = False
+    in_double = False
+
+    for ch in sql:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(" ")
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(" ")
+            continue
+        if in_single or in_double:
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class SQLValidator:
@@ -47,18 +162,20 @@ class SQLValidator:
     @classmethod
     def check_forbidden_operations(cls, sql: str) -> Optional[Tuple[str, str]]:
         """
-        Check if the SQL contains forbidden mutative or administration statements.
+        Check if the SQL contains forbidden mutative or administration statements,
+        or attempts exfiltration of internal DuckDB/SQLite catalogs.
         Returns (error_code, message) if forbidden, otherwise None.
         """
         clean = sql.strip()
-        # Remove comments (-- and /* */)
-        clean = re.sub(r"--.*$", "", clean, flags=re.MULTILINE)
-        clean = re.sub(r"/\*.*?\*/", "", clean, flags=re.DOTALL).strip()
+        clean = remove_sql_comments_respecting_quotes(clean).strip()
 
-        # Check for multiple statements separated by semicolon where any contains forbidden operations
-        statements = [s.strip() for s in clean.split(";") if s.strip()]
+        # Check for multiple statements separated by semicolon outside quotes
+        statements = split_sql_statements(clean)
         for stmt in statements:
-            tokens = re.findall(r"[A-Za-z_]+", stmt)
+            # Mask literals and identifiers to inspect bare keywords only
+            unquoted = mask_quoted_segments(stmt)
+
+            tokens = re.findall(r"[A-Za-z_]+", unquoted)
             if not tokens:
                 continue
             first_token = tokens[0].upper()
@@ -67,11 +184,18 @@ class SQLValidator:
                     "MUTATION_BLOCKED",
                     f"Forbidden SQL operation '{first_token}'. DataPilot SQL Studio is strictly analytical and read-only (SELECT, WITH, CTEs allowed; mutating commands are blocked)."
                 )
+
+            # Check for forbidden catalog exfiltration
+            for cat in FORBIDDEN_CATALOGS:
+                if re.search(r"\b" + re.escape(cat) + r"\b", unquoted, re.IGNORECASE):
+                    return (
+                        "FORBIDDEN_CATALOG_ACCESS",
+                        f"Access to internal system catalog table '{cat}' is blocked. DataPilot OS enforces strict relation containment."
+                    )
+
             # Scan for dangerous commands anywhere in statement
             for kw in FORBIDDEN_KEYWORDS:
-                if re.search(r"\b" + kw + r"\b", stmt, re.IGNORECASE):
-                    # Special exception: if 'CREATE' or 'REPLACE' is inside a comment or string literal, we already cleaned comments.
-                    # But if COPY is used (e.g. COPY ... TO ...), block it:
+                if re.search(r"\b" + kw + r"\b", unquoted, re.IGNORECASE):
                     if kw in ["COPY", "ATTACH", "DETACH", "INSTALL", "LOAD", "DROP", "DELETE", "UPDATE", "ALTER", "INSERT"]:
                         return (
                             "MUTATION_BLOCKED",

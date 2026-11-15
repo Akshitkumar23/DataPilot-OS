@@ -47,6 +47,14 @@ class SQLQueryResult(BaseModel):
     receipt_id: Optional[str] = None
     receipt: Optional[Dict[str, Any]] = None
 
+    @property
+    def success(self) -> bool:
+        return self.status == "SUCCEEDED"
+
+    @property
+    def data(self) -> List[Dict[str, Any]]:
+        return self.rows
+
 
 class SQLIntent(BaseModel):
     """Typed semantic intent contract for Natural-Language-to-SQL planning."""

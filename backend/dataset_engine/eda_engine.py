@@ -82,16 +82,21 @@ class EDAEngine:
             count = int(len(valid_s))
             null_count = int(series.isna().sum())
 
-            if count > 0:
-                mean_val = float(valid_s.mean())
-                median_val = float(valid_s.median())
-                std_val = float(valid_s.std(ddof=1)) if count > 1 else 0.0
-                var_val = float(valid_s.var(ddof=1)) if count > 1 else 0.0
-                min_val = float(valid_s.min())
-                max_val = float(valid_s.max())
-                q25_val = float(valid_s.quantile(0.25))
-                q50_val = float(valid_s.quantile(0.50))
-                q75_val = float(valid_s.quantile(0.75))
+            # Isolate finite numeric values to compute robust statistics without Inf/overflow crashes
+            numeric_valid = pd.to_numeric(valid_s, errors="coerce")
+            finite_s = numeric_valid[np.isfinite(numeric_valid)].dropna()
+            finite_count = int(len(finite_s))
+
+            if finite_count > 0:
+                mean_val = float(finite_s.mean())
+                median_val = float(finite_s.median())
+                std_val = float(finite_s.std(ddof=1)) if finite_count > 1 else 0.0
+                var_val = float(finite_s.var(ddof=1)) if finite_count > 1 else 0.0
+                min_val = float(finite_s.min())
+                max_val = float(finite_s.max())
+                q25_val = float(finite_s.quantile(0.25))
+                q50_val = float(finite_s.quantile(0.50))
+                q75_val = float(finite_s.quantile(0.75))
                 iqr_val = float(q75_val - q25_val)
             else:
                 mean_val = median_val = std_val = var_val = None
@@ -209,48 +214,115 @@ class EDAEngine:
 
         num_bins = max(2, min(int(n_bins or 10), 50))
 
-        # Handle constant series
-        if valid_s.nunique() <= 1:
-            val = float(valid_s.iloc[0])
+        finite_s = valid_s[np.isfinite(valid_s)]
+        if len(finite_s) == 0:
             bins = [{
                 "bin_index": 0,
-                "bin_start": val,
-                "bin_end": val,
-                "label": f"{val:.2f}",
+                "bin_start": None,
+                "bin_end": None,
+                "label": "Non-finite values (Inf/-Inf)",
+                "count": int(len(valid_s)),
+                "percentage": 100.0,
+            }]
+            mean_val = median_val = std_val = min_val = max_val = q25_val = q75_val = iqr_val = None
+            outlier_count = 0
+            zero_count = 0
+            zero_rate_pct = 0.0
+        elif finite_s.nunique() <= 1:
+            val = float(finite_s.iloc[0])
+            safe_val = sanitize_float(val)
+            bins = [{
+                "bin_index": 0,
+                "bin_start": safe_val,
+                "bin_end": safe_val,
+                "label": f"{val:.2f}" if safe_val is not None else "Constant",
                 "count": int(len(valid_s)),
                 "percentage": 100.0,
             }]
             counts = [len(valid_s)]
             bin_edges = [val, val]
+            mean_val = float(finite_s.mean())
+            median_val = float(finite_s.median())
+            std_val = 0.0
+            min_val = float(finite_s.min())
+            max_val = float(finite_s.max())
+            q25_val = float(finite_s.quantile(0.25))
+            q75_val = float(finite_s.quantile(0.75))
+            iqr_val = float(q75_val - q25_val)
+            outlier_count = 0
+            zero_count = int((finite_s == 0).sum())
+            zero_rate_pct = round(zero_count / len(valid_s) * 100, 2)
         else:
-            counts, bin_edges = np.histogram(valid_s, bins=num_bins)
-            bins = []
-            for i in range(len(counts)):
-                start = float(bin_edges[i])
-                end = float(bin_edges[i + 1])
-                bins.append({
-                    "bin_index": i,
-                    "bin_start": sanitize_float(round(start, 4)),
-                    "bin_end": sanitize_float(round(end, 4)),
-                    "label": f"{start:.2f} - {end:.2f}",
-                    "count": int(counts[i]),
-                    "percentage": round(float(counts[i] / len(valid_s) * 100), 2),
-                })
+            try:
+                counts, bin_edges = np.histogram(finite_s, bins=num_bins)
+                bins = []
+                for i in range(len(counts)):
+                    start = float(bin_edges[i])
+                    end = float(bin_edges[i + 1])
+                    bins.append({
+                        "bin_index": i,
+                        "bin_start": sanitize_float(round(start, 4)),
+                        "bin_end": sanitize_float(round(end, 4)),
+                        "label": f"{start:.2e} - {end:.2e}" if (abs(start) > 1e6 or abs(end) > 1e6) else f"{start:.2f} - {end:.2f}",
+                        "count": int(counts[i]),
+                        "percentage": round(float(counts[i] / len(valid_s) * 100), 2),
+                    })
+            except (ValueError, OverflowError):
+                bins = [{
+                    "bin_index": 0,
+                    "bin_start": sanitize_float(float(finite_s.min())),
+                    "bin_end": sanitize_float(float(finite_s.max())),
+                    "label": "Extreme range (span exceeds float64 limits)",
+                    "count": int(len(finite_s)),
+                    "percentage": round(float(len(finite_s) / len(valid_s) * 100), 2),
+                }]
 
-        mean_val = float(valid_s.mean())
-        median_val = float(valid_s.median())
-        std_val = float(valid_s.std(ddof=1)) if len(valid_s) > 1 else 0.0
-        min_val = float(valid_s.min())
-        max_val = float(valid_s.max())
-        q25_val = float(valid_s.quantile(0.25))
-        q75_val = float(valid_s.quantile(0.75))
-        iqr_val = float(q75_val - q25_val)
+            try:
+                mean_val = float(finite_s.mean())
+            except Exception:
+                mean_val = None
+            try:
+                median_val = float(finite_s.median())
+            except Exception:
+                median_val = None
+            try:
+                std_val = float(finite_s.std(ddof=1)) if len(finite_s) > 1 else 0.0
+            except Exception:
+                std_val = None
+            try:
+                min_val = float(finite_s.min())
+            except Exception:
+                min_val = None
+            try:
+                max_val = float(finite_s.max())
+            except Exception:
+                max_val = None
+            try:
+                q25_val = float(finite_s.quantile(0.25))
+            except Exception:
+                q25_val = None
+            try:
+                q75_val = float(finite_s.quantile(0.75))
+            except Exception:
+                q75_val = None
 
-        lower_bound = q25_val - 1.5 * iqr_val
-        upper_bound = q75_val + 1.5 * iqr_val
-        outlier_count = int(((valid_s < lower_bound) | (valid_s > upper_bound)).sum())
-        zero_count = int((valid_s == 0).sum())
-        zero_rate_pct = round(zero_count / len(valid_s) * 100, 2)
+            if q75_val is not None and q25_val is not None:
+                try:
+                    iqr_val = float(q75_val - q25_val)
+                except Exception:
+                    iqr_val = None
+            else:
+                iqr_val = None
+
+            if q25_val is not None and q75_val is not None and iqr_val is not None and not math.isinf(iqr_val):
+                lower_bound = q25_val - 1.5 * iqr_val
+                upper_bound = q75_val + 1.5 * iqr_val
+                outlier_count = int(((finite_s < lower_bound) | (finite_s > upper_bound)).sum())
+            else:
+                outlier_count = 0
+
+            zero_count = int((finite_s == 0).sum())
+            zero_rate_pct = round(zero_count / len(valid_s) * 100, 2)
 
         return sanitize_obj({
             "operation": "DISTRIBUTION_ANALYSIS",
@@ -387,10 +459,12 @@ class EDAEngine:
 
         results = []
         for col in subjects:
-            valid_s = df[col].dropna()
-            count = int(len(valid_s))
+            series = df[col].dropna()
+            numeric_s = pd.to_numeric(series, errors="coerce")
+            finite_s = numeric_s[np.isfinite(numeric_s)].dropna()
+            count = int(len(finite_s))
 
-            if count < 3 or valid_s.nunique() <= 1:
+            if count < 3 or finite_s.nunique() <= 1:
                 results.append({
                     "column": col,
                     "dtype": str(df[col].dtype),
@@ -404,8 +478,8 @@ class EDAEngine:
                 continue
 
             try:
-                skew_val = float(valid_s.skew())
-                kurt_val = float(valid_s.kurtosis())
+                skew_val = float(finite_s.skew())
+                kurt_val = float(finite_s.kurtosis())
             except Exception:
                 skew_val = None
                 kurt_val = None

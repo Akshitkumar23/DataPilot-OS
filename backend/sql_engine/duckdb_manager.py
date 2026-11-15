@@ -27,8 +27,19 @@ from backend.sql_engine.relation_catalog import relation_catalog
 
 def sanitize_value_for_json(val: Any) -> Any:
     """Recursively convert NumPy, Pandas, NaN, and datetime types into JSON-safe Python primitives."""
-    if val is None or pd.isna(val):
+    if val is None:
         return None
+    if isinstance(val, np.ndarray):
+        return [sanitize_value_for_json(x) for x in val.tolist()]
+    if isinstance(val, (list, tuple)):
+        return [sanitize_value_for_json(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): sanitize_value_for_json(v) for k, v in val.items()}
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
     if isinstance(val, (float, np.floating)):
         if math.isnan(val) or math.isinf(val):
             return None
@@ -39,10 +50,6 @@ def sanitize_value_for_json(val: Any) -> Any:
         return bool(val)
     if isinstance(val, (pd.Timestamp, datetime, date)):
         return val.isoformat()
-    if isinstance(val, (list, tuple)):
-        return [sanitize_value_for_json(x) for x in val]
-    if isinstance(val, dict):
-        return {str(k): sanitize_value_for_json(v) for k, v in val.items()}
     return str(val) if not isinstance(val, (str, int, float, bool)) else val
 
 

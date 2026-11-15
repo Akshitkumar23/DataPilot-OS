@@ -99,6 +99,10 @@ class DatasetLoader:
             result.file_hash = self.compute_file_hash(file_path)
             result.format = self.detect_format(file_path)
 
+            if result.file_size_bytes == 0:
+                result.error = "CORRUPT_OR_EMPTY_FILE: File is empty (0 bytes). Cannot load an empty dataset."
+                return None, result
+
             df = None
             if result.format == SupportedFormat.CSV:
                 df, enc, warns, err = self._load_csv(file_path)
@@ -216,7 +220,7 @@ class DatasetLoader:
             df = pd.read_parquet(file_path)
             return df, warnings, None
         except Exception as e:
-            return None, warnings, str(e)
+            return None, warnings, f"CORRUPT_OR_EMPTY_FILE: Parquet parsing failed: {e}"
 
     def _load_sqlite(self, file_path: str, table_name: Optional[str]) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str]]:
         warnings = []
