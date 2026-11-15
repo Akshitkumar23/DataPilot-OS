@@ -1,4 +1,4 @@
-const rawApi = import.meta.env.VITE_API_URL
+const rawApi = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL)
   || (typeof window !== 'undefined' && window.electron?.apiBaseUrl)
   || (typeof window !== 'undefined' && window.ENV_API_URL)
   || 'http://127.0.0.1:8011';
