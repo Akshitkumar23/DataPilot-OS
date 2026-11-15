@@ -1111,6 +1111,7 @@ function AppContent() {
                         workflowDispatch({ type: 'SET_PHASE', payload: presentation.status === 'SUCCEEDED' ? 'SUCCEEDED' : 'FAILED' });
                       }}
                       onZoomImage={setZoomedImage}
+                      onViewReceipt={handleOpenReceiptModal}
                     />
                   )}
 
