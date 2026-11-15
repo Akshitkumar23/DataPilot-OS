@@ -17,13 +17,18 @@ import time
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("datapilot.licensing")
 
 DEFAULT_MASTER_KEY = "datapilot_sovereign_master_key_airgap_offline_2026"
+
+
+class LicenseFormatError(ValueError):
+    """Raised when license token or file format is corrupted, invalid, or malformed."""
+    pass
 
 
 class LicenseTier(str, Enum):
@@ -50,8 +55,14 @@ class LicenseValidationResult(BaseModel):
     """Immutable result of a license cryptographic verification check."""
     valid: bool
     status: str
+    tampered: bool = False
+    reason: Optional[str] = None
     payload: Optional[LicensePayload] = None
     message: str
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.reason is None:
+            self.reason = self.status
 
 
 class HardwareFingerprintGenerator:
@@ -385,6 +396,8 @@ class NodeLicenseEngine:
             return LicenseValidationResult(
                 valid=False,
                 status="TAMPERED_SIGNATURE",
+                tampered=True,
+                reason="SIGNATURE_MISMATCH",
                 payload=None,
                 message="Cryptographic signature mismatch: license token has been altered or signed with an unauthorized key",
             )
@@ -396,8 +409,21 @@ class NodeLicenseEngine:
             return LicenseValidationResult(
                 valid=False,
                 status="INVALID_TIMESTAMP",
+                tampered=True,
+                reason="INVALID_TIMESTAMP",
                 payload=payload,
                 message=f"System clock anomaly detected: issued_at={payload.issued_at} is in the future relative to current={now}",
+            )
+
+        # 4b. Negative duration check (expires_at must be >= issued_at if non-perpetual)
+        if payload.expires_at > 0 and payload.expires_at < payload.issued_at:
+            return LicenseValidationResult(
+                valid=False,
+                status="INVALID_TIMESTAMP",
+                tampered=True,
+                reason="INVALID_TIMESTAMP",
+                payload=payload,
+                message=f"License timestamp anomaly: expires_at ({payload.expires_at}) is prior to issued_at ({payload.issued_at})",
             )
 
         # 5. Expiration check (expires_at == 0 indicates perpetual license)
@@ -405,6 +431,8 @@ class NodeLicenseEngine:
             return LicenseValidationResult(
                 valid=False,
                 status="EXPIRED",
+                tampered=False,
+                reason="LICENSE_EXPIRED",
                 payload=payload,
                 message=f"License expired at epoch {payload.expires_at} (current time {now})",
             )
@@ -416,16 +444,39 @@ class NodeLicenseEngine:
                 return LicenseValidationResult(
                     valid=False,
                     status="HARDWARE_MISMATCH",
+                    tampered=False,
+                    reason="NODE_FINGERPRINT_MISMATCH",
                     payload=payload,
-                    message=f"License bound to node {payload.node_fingerprint}, but current machine is {target_node}",
+                    message=f"HARDWARE_MISMATCH: License bound to node {payload.node_fingerprint}, but current machine is {target_node}",
                 )
 
         return LicenseValidationResult(
             valid=True,
             status="VALID",
+            tampered=False,
+            reason="VALID",
             payload=payload,
             message=f"Valid {payload.tier.value} license active for {payload.customer_name} ({payload.customer_id})",
         )
+
+    def verify_license(
+        self,
+        token: str,
+        current_fingerprint: Optional[str] = None,
+        secret_key: Optional[str] = None,
+        strict: bool = False,
+    ) -> LicenseValidationResult:
+        """
+        Cryptographically verify an offline license token.
+        When strict=True, malformed tokens raise LicenseFormatError instead of returning invalid result.
+        """
+        if strict:
+            if not isinstance(token, str) or "." not in token:
+                raise LicenseFormatError(f"Invalid license token format: {token}")
+        res = self.validate_license(token, current_fingerprint=current_fingerprint, secret_key=secret_key)
+        if strict and not res.valid and res.status == "MALFORMED_TOKEN":
+            raise LicenseFormatError(res.message)
+        return res
 
     def get_community_license(self) -> LicenseValidationResult:
         """
@@ -454,12 +505,13 @@ class NodeLicenseEngine:
         self,
         path: Optional[Union[str, Path]] = None,
         current_fingerprint: Optional[str] = None,
+        strict: bool = False,
     ) -> LicenseValidationResult:
         """
         Load and validate license file from the given path, the DATAPILOT_LICENSE_FILE
         environment variable, or default `.datapilot/node.license`.
         Missing file safely falls back to Community license.
-        Corrupted or tampered file fails loudly with explicit error.
+        Corrupted or tampered file fails loudly with explicit error (or LicenseFormatError when strict=True).
         """
         if path is None:
             env_path = os.getenv("DATAPILOT_LICENSE_FILE")
@@ -468,6 +520,8 @@ class NodeLicenseEngine:
             file_path = Path(path)
 
         if not file_path.exists() or not file_path.is_file():
+            if strict and path is not None:
+                raise LicenseFormatError(f"License file not found: {file_path}")
             logger.info("No license file found at %s. Falling back to Community license.", file_path)
             return self.get_community_license()
 
@@ -475,23 +529,32 @@ class NodeLicenseEngine:
             token = file_path.read_text(encoding="utf-8").strip()
         except Exception as err:
             logger.error("Unable to read license file %s: %s", file_path, err)
+            if strict:
+                raise LicenseFormatError(f"Could not read license file {file_path}: {err}") from err
             return LicenseValidationResult(
                 valid=False,
                 status="MALFORMED_TOKEN",
+                reason="MALFORMED_TOKEN",
                 payload=None,
                 message=f"Could not read license file: {err}",
             )
 
         if not token:
             logger.error("License file %s is empty", file_path)
+            if strict:
+                raise LicenseFormatError(f"License file {file_path} is empty")
             return LicenseValidationResult(
                 valid=False,
                 status="MALFORMED_TOKEN",
+                reason="MALFORMED_TOKEN",
                 payload=None,
                 message=f"License file {file_path} is empty",
             )
 
-        return self.validate_license(token, current_fingerprint=current_fingerprint)
+        res = self.validate_license(token, current_fingerprint=current_fingerprint)
+        if strict and not res.valid and res.status == "MALFORMED_TOKEN":
+            raise LicenseFormatError(res.message)
+        return res
 
     def save_license_file(self, token: str, path: Optional[Union[str, Path]] = None) -> Path:
         """
