@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
+import duckdb
 import pandas as pd
 from pydantic import BaseModel, Field
 
@@ -298,3 +299,315 @@ class MemoryGuard:
             threshold_ratio=round(ratio, 4),
             reason=reason
         )
+
+
+# ==============================================================================
+# DuckDB Zero-Copy Streaming Engine & Projection Pushdown
+# ==============================================================================
+
+class StreamingEngine:
+    """
+    Executes zero-copy analytical queries, projection pushdown, schema inspection,
+    and chunked iteration directly against disk-backed Parquet and CSV files using DuckDB.
+    Guarantees bounded RAM footprint and enables out-of-core disk spilling.
+    """
+
+    _FORBIDDEN_SQL_KEYWORDS: Set[str] = {
+        "DROP", "DELETE", "ALTER", "TRUNCATE", "INSERT", "UPDATE",
+        "EXEC", "EXECUTE", "CREATE", "GRANT", "REVOKE", "ATTACH", "COPY", "EXPORT"
+    }
+
+    def __init__(
+        self,
+        temp_directory: Optional[str] = None,
+        memory_limit: Optional[str] = None
+    ):
+        """
+        Initializes in-process DuckDB engine configured for out-of-core streaming.
+        """
+        self._lock = threading.Lock()
+        self.con = duckdb.connect(database=":memory:")
+
+        # 1. Configure out-of-core spill directory
+        if temp_directory is None:
+            self.temp_directory = os.path.join(tempfile.gettempdir(), "datapilot_duckdb_spill").replace("\\", "/")
+        else:
+            self.temp_directory = os.path.abspath(temp_directory).replace("\\", "/")
+
+        os.makedirs(self.temp_directory, exist_ok=True)
+        escaped_temp = self.temp_directory.replace("'", "''")
+        self.con.execute(f"SET temp_directory = '{escaped_temp}';")
+
+        # 2. Configure max memory ceiling
+        if memory_limit is None:
+            # Query host memory and set ceiling to 60% of available RAM or at least 2GB
+            guard = MemoryGuard()
+            mem_info = guard.get_memory_status()
+            ceiling_gb = max(2, int((mem_info.available_bytes * 0.60) / (1024 ** 3)))
+            self.memory_limit = f"{ceiling_gb}GB"
+        else:
+            self.memory_limit = memory_limit
+
+        self.con.execute(f"SET max_memory = '{self.memory_limit}';")
+
+    def _validate_file_path(self, file_path: str) -> str:
+        """
+        Validates that target file exists on disk, is not empty, and returns normalized path.
+        """
+        if not file_path or not isinstance(file_path, str):
+            raise ValueError(f"Invalid file path provided: {file_path}")
+
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"Dataset file does not exist on disk: {file_path}")
+
+        file_size = os.path.getsize(file_path)
+        if file_size == 0:
+            raise ValueError(f"Dataset file is empty or corrupted (0 bytes): {file_path}")
+
+        return os.path.abspath(file_path).replace("\\", "/")
+
+    def _detect_format(self, clean_path: str) -> str:
+        """
+        Identifies whether file is Parquet or CSV/text by extension and magic bytes.
+        """
+        _, ext = os.path.splitext(clean_path)
+        ext_lower = ext.lower().strip(".")
+        if ext_lower in ("parquet", "pq"):
+            return "parquet"
+        if ext_lower in ("csv", "tsv", "txt"):
+            return "csv"
+
+        # Inspect magic bytes for Parquet ('PAR1')
+        try:
+            with open(clean_path, "rb") as f:
+                header = f.read(4)
+                if header == b"PAR1":
+                    return "parquet"
+        except Exception:
+            pass
+
+        return "csv"
+
+    def _get_reader_expression(self, file_path: str, format_type: Optional[str] = None) -> str:
+        """
+        Generates DuckDB table reader expression (read_parquet or read_csv_auto).
+        """
+        clean_path = self._validate_file_path(file_path)
+        fmt = format_type or self._detect_format(clean_path)
+        escaped_path = clean_path.replace("'", "''")
+
+        if fmt == "parquet":
+            return f"read_parquet('{escaped_path}')"
+        return f"read_csv_auto('{escaped_path}')"
+
+    def _sanitize_column_identifier(self, col_name: str, allowed_columns: Set[str]) -> str:
+        """
+        Validates column against allowed schema and escapes identifier for SQL execution.
+        Prevents SQL injection via column name tampering.
+        """
+        if not col_name or not isinstance(col_name, str):
+            raise ValueError(f"Column name must be a non-empty string, got: {type(col_name)}")
+
+        col_clean = col_name.strip()
+        if col_clean not in allowed_columns:
+            raise ValueError(
+                f"Requested column '{col_clean}' does not exist in dataset schema. "
+                f"Available columns: {sorted(list(allowed_columns))}"
+            )
+
+        # Reject dangerous injection tokens in column names
+        if ";" in col_clean or "--" in col_clean or "/*" in col_clean:
+            raise ValueError(f"Potentially malicious column identifier rejected: '{col_clean}'")
+
+        escaped = col_clean.replace('"', '""')
+        return f'"{escaped}"'
+
+    def _sanitize_filter_clause(self, filter_clause: Optional[str]) -> Optional[str]:
+        """
+        Sanitizes WHERE predicate expression to block stacked statements or destructive SQL.
+        """
+        if not filter_clause or not filter_clause.strip():
+            return None
+
+        clean_filter = filter_clause.strip()
+
+        # Reject semicolons and comment tokens
+        if ";" in clean_filter:
+            raise ValueError(f"Semicolons are forbidden in filter predicate: '{filter_clause}'")
+        if "--" in clean_filter or "/*" in clean_filter:
+            raise ValueError(f"SQL comments are forbidden in filter predicate: '{filter_clause}'")
+
+        # Check for dangerous uppercase keywords
+        words = re.findall(r"\b[A-Za-z_]+\b", clean_filter)
+        for word in words:
+            if word.upper() in self._FORBIDDEN_SQL_KEYWORDS:
+                raise ValueError(
+                    f"Prohibited SQL keyword '{word.upper()}' detected in filter predicate: '{filter_clause}'"
+                )
+
+        return clean_filter
+
+    def inspect_schema(self, file_path: str) -> Dict[str, str]:
+        """
+        Inspects dataset schema without materializing data rows in memory.
+        Returns mapping of column name to DuckDB logical data type.
+        """
+        reader_expr = self._get_reader_expression(file_path)
+        query = f"DESCRIBE SELECT * FROM {reader_expr}"
+
+        try:
+            with self._lock:
+                result = self.con.execute(query).fetchall()
+            schema: Dict[str, str] = {}
+            for row in result:
+                # row format: (column_name, column_type, null, key, default, extra)
+                col_name = str(row[0])
+                col_type = str(row[1])
+                schema[col_name] = col_type
+            return schema
+        except Exception as e:
+            raise ValueError(f"Failed to inspect dataset schema for '{file_path}': {e}") from e
+
+    def stream_projection(
+        self,
+        file_path: str,
+        columns: List[str],
+        limit: Optional[int] = None,
+        offset: int = 0,
+        filter_clause: Optional[str] = None
+    ) -> pd.DataFrame:
+        """
+        Performs projection pushdown: scans and returns only requested columns from disk.
+        Supports pagination (limit, offset) and predicate pushdown (filter_clause).
+        """
+        if not columns or not isinstance(columns, (list, tuple)):
+            raise ValueError("Projection pushdown requires a non-empty list of column names")
+
+        # Retrieve authoritative schema to validate requested columns
+        schema = self.inspect_schema(file_path)
+        allowed_cols = set(schema.keys())
+
+        # Sanitize each requested column identifier
+        escaped_cols = [self._sanitize_column_identifier(c, allowed_cols) for c in columns]
+        cols_sql = ", ".join(escaped_cols)
+
+        reader_expr = self._get_reader_expression(file_path)
+        sql = f"SELECT {cols_sql} FROM {reader_expr}"
+
+        # Apply predicate pushdown
+        if filter_clause:
+            clean_filter = self._sanitize_filter_clause(filter_clause)
+            if clean_filter:
+                sql += f" WHERE {clean_filter}"
+
+        # Apply bounded pagination
+        if limit is not None:
+            if limit < 0 or offset < 0:
+                raise ValueError(f"Limit and offset must be non-negative: limit={limit}, offset={offset}")
+            sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
+        elif offset > 0:
+            if offset < 0:
+                raise ValueError(f"Offset must be non-negative: offset={offset}")
+            sql += f" OFFSET {int(offset)}"
+
+        try:
+            with self._lock:
+                return self.con.execute(sql).df()
+        except Exception as e:
+            raise ValueError(f"Failed executing streaming projection query: {e}") from e
+
+    def stream_chunks(
+        self,
+        file_path: str,
+        chunk_size: int = 50000,
+        columns: Optional[List[str]] = None
+    ) -> Iterator[pd.DataFrame]:
+        """
+        Memory-bounded streaming iterator yielding batched Pandas DataFrames directly from disk.
+        """
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive integer, got: {chunk_size}")
+
+        reader_expr = self._get_reader_expression(file_path)
+
+        if columns:
+            schema = self.inspect_schema(file_path)
+            allowed_cols = set(schema.keys())
+            escaped_cols = [self._sanitize_column_identifier(c, allowed_cols) for c in columns]
+            cols_sql = ", ".join(escaped_cols)
+        else:
+            cols_sql = "*"
+
+        sql = f"SELECT {cols_sql} FROM {reader_expr}"
+
+        with self._lock:
+            rel = self.con.query(sql)
+
+        # Primary execution via Arrow Reader (batch_size capped)
+        try:
+            reader = rel.to_arrow_reader(batch_size=chunk_size)
+            for batch in reader:
+                df_chunk = batch.to_pandas()
+                if not df_chunk.empty:
+                    yield df_chunk
+            return
+        except Exception:
+            pass
+
+        # Fallback vector-based chunking if Arrow reader is unavailable
+        buffer: List[pd.DataFrame] = []
+        buffered_rows = 0
+
+        while True:
+            # DuckDB default vector is 2048 rows
+            vectors_count = max(1, chunk_size // 2048)
+            with self._lock:
+                vec_df = rel.fetch_df_chunk(vectors_per_chunk=vectors_count)
+
+            if vec_df is None or vec_df.empty:
+                if buffer:
+                    combined = pd.concat(buffer, ignore_index=True)
+                    yield combined
+                break
+
+            buffer.append(vec_df)
+            buffered_rows += len(vec_df)
+
+            if buffered_rows >= chunk_size:
+                combined = pd.concat(buffer, ignore_index=True)
+                yield combined.iloc[:chunk_size]
+                remainder = combined.iloc[chunk_size:]
+                buffer = [remainder] if not remainder.empty else []
+                buffered_rows = len(remainder)
+
+    def convert_csv_to_parquet(
+        self,
+        csv_path: str,
+        parquet_output_path: str,
+        chunk_size: int = 100000
+    ) -> str:
+        """
+        Zero-copy conversion of CSV file into snappy-compressed Parquet with partitioned row groups.
+        """
+        clean_csv = self._validate_file_path(csv_path)
+        clean_parquet = os.path.abspath(parquet_output_path).replace("\\", "/")
+
+        parent_dir = os.path.dirname(clean_parquet)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        escaped_csv = clean_csv.replace("'", "''")
+        escaped_parquet = clean_parquet.replace("'", "''")
+
+        sql = (
+            f"COPY (SELECT * FROM read_csv_auto('{escaped_csv}')) "
+            f"TO '{escaped_parquet}' "
+            f"(FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE {int(chunk_size)});"
+        )
+
+        try:
+            with self._lock:
+                self.con.execute(sql)
+            return parquet_output_path
+        except Exception as e:
+            raise ValueError(f"CSV to Parquet conversion failed: {e}") from e
