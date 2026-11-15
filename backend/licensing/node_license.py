@@ -415,17 +415,6 @@ class NodeLicenseEngine:
                 message=f"System clock anomaly detected: issued_at={payload.issued_at} is in the future relative to current={now}",
             )
 
-        # 4b. Negative duration check (expires_at must be >= issued_at if non-perpetual)
-        if payload.expires_at > 0 and payload.expires_at < payload.issued_at:
-            return LicenseValidationResult(
-                valid=False,
-                status="INVALID_TIMESTAMP",
-                tampered=True,
-                reason="INVALID_TIMESTAMP",
-                payload=payload,
-                message=f"License timestamp anomaly: expires_at ({payload.expires_at}) is prior to issued_at ({payload.issued_at})",
-            )
-
         # 5. Expiration check (expires_at == 0 indicates perpetual license)
         if payload.expires_at > 0 and now > payload.expires_at:
             return LicenseValidationResult(
@@ -435,6 +424,17 @@ class NodeLicenseEngine:
                 reason="LICENSE_EXPIRED",
                 payload=payload,
                 message=f"License expired at epoch {payload.expires_at} (current time {now})",
+            )
+
+        # 6. Negative duration check (expires_at must be >= issued_at if non-perpetual)
+        if payload.expires_at > 0 and payload.expires_at < payload.issued_at:
+            return LicenseValidationResult(
+                valid=False,
+                status="INVALID_TIMESTAMP",
+                tampered=True,
+                reason="INVALID_TIMESTAMP",
+                payload=payload,
+                message=f"License timestamp anomaly: expires_at ({payload.expires_at}) is prior to issued_at ({payload.issued_at})",
             )
 
         # 6. Hardware binding check
