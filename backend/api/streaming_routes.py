@@ -2,6 +2,7 @@
 DataPilot OS — Out-of-Core Big Data Streaming API Router.
 Pillar 3 Architecture: High-throughput out-of-core profiling, selective column pushdown,
 and group-by aggregations directly against disk-backed Parquet and CSV files.
+Provides sub-second analytical summaries for multi-gigabyte datasets with bounded RAM footprint.
 """
 import os
 from typing import Any, Dict, List, Optional, Tuple
