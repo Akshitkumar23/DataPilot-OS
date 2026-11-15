@@ -468,6 +468,10 @@ class ReceiptHTMLExporter:
             inputs_html = '<div class="row-item dim">No input datasets recorded</div>'
 
         cols_summary = f"{len(receipt.schema_snapshot.columns)} columns tracked"
+        cols_tags_html = "".join(
+            f'<span class="tag">{html.escape(c)}: {html.escape(str(dtype))}</span>'
+            for c, dtype in receipt.schema_snapshot.columns.items()
+        )
 
         # Outputs rows
         outputs_html = ""
@@ -889,6 +893,10 @@ class ReceiptHTMLExporter:
       <div class="row-item">
         <div class="row-label">Schema Digest</div>
         <div class="mono hash">{schema_hash}</div>
+      </div>
+      <div class="row-item">
+        <div class="row-label">Tracked Columns &amp; Data Types</div>
+        <div style="margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px;">{cols_tags_html}</div>
       </div>
     </section>
 
