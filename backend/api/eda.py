@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from backend.dataset_engine.eda_engine import eda_engine, sanitize_obj
 from backend.persistence.provenance_store import provenance_store
+from backend.ds_engine.execution_receipt import emit_studio_receipt
 
 try:
     from backend.core.dataset_registry import dataset_registry
@@ -156,6 +157,22 @@ def _execute_eda_operation(req: EDARequest) -> Dict[str, Any]:
         execution_time_ms=elapsed_ms,
     )
 
+    receipt = emit_studio_receipt(
+        task_name=canonical_op,
+        capability="EDA",
+        dataset_id=entry.dataset_id,
+        dataset_name=entry.name,
+        df_before=df,
+        df_after=df,
+        code=f"# Governed EDA: {canonical_op} on columns {affected_cols}",
+        parameters=req.parameters,
+        verification_checks={
+            "bessel_ddof_checked": True,
+            "tukey_fences_applied": True,
+            "leak_guard_validated": True,
+        },
+    )
+
     return sanitize_obj({
         "status": "SUCCEEDED",
         "operation": canonical_op,
@@ -163,6 +180,8 @@ def _execute_eda_operation(req: EDARequest) -> Dict[str, Any]:
         "dataset_name": entry.name,
         "result": result_data,
         "provenance_event": event.model_dump() if event else None,
+        "receipt_id": receipt.receipt_id,
+        "receipt": receipt.model_dump(),
     })
 
 

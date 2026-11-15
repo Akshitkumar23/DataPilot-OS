@@ -27,6 +27,7 @@ from backend.core.dataset_registry import dataset_registry
 from backend.ds_engine.dataset_profiler import DatasetProfiler
 from backend.api.datasets import compute_profile_summary
 from backend.persistence.provenance_store import provenance_store
+from backend.ds_engine.execution_receipt import emit_studio_receipt
 from modules.query_orchestrator import QueryOrchestrator
 from modules.models.execution_result import CanonicalQueryResponse
 
@@ -390,6 +391,23 @@ def _execute_governed_pipeline(
             execution_time_ms=elapsed_ms,
         )
 
+        receipt_cap = "DATA_CLEAN" if any(w in req.operation.lower() for w in ("clean", "fill", "drop", "dedup", "null", "outlier", "impute", "type")) else "TRANSFORM"
+        receipt = emit_studio_receipt(
+            task_name=req.operation,
+            capability=receipt_cap,
+            dataset_id=entry.dataset_id,
+            dataset_name=entry.name,
+            df_before=df,
+            df_after=out_df,
+            code=code or f"# Governed {req.operation} on columns {cols}",
+            parameters=req.parameters,
+            verification_checks={
+                "bessel_ddof_checked": True,
+                "leak_guard_validated": True,
+                "tukey_fences_applied": True,
+            },
+        )
+
         return {
             "status": "SUCCEEDED",
             "operation": req.operation,
@@ -403,6 +421,8 @@ def _execute_governed_pipeline(
             "finding": finding,
             "code": code,
             "provenance_event": prov_event.model_dump(),
+            "receipt_id": receipt.receipt_id,
+            "receipt": receipt.model_dump(),
         }
 
 

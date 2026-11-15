@@ -44,6 +44,8 @@ class SQLQueryResult(BaseModel):
     pushdown_supported: bool = False
     error_code: Optional[str] = None
     error_message: Optional[str] = None
+    receipt_id: Optional[str] = None
+    receipt: Optional[Dict[str, Any]] = None
 
 
 class SQLIntent(BaseModel):

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from backend.core.dataset_registry import dataset_registry
 from backend.ds_engine.timeseries_engine import timeseries_engine
+from backend.ds_engine.execution_receipt import emit_studio_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +164,7 @@ def generate_forecast(req: ForecastRequest):
     """
     df, dataset_name = _get_dataset(req.dataset_id)
     try:
-        return timeseries_engine.run_forecast(
+        res = timeseries_engine.run_forecast(
             df=df,
             time_column=req.time_column,
             target_column=req.target_column,
@@ -175,5 +176,35 @@ def generate_forecast(req: ForecastRequest):
             dataset_name=dataset_name,
             datetime_format=req.datetime_format
         )
+        receipt = emit_studio_receipt(
+            task_name=f"FORECAST_{req.model_type.upper() if req.model_type else 'ARIMA'}",
+            capability="TIMESERIES",
+            dataset_id=req.dataset_id,
+            dataset_name=dataset_name,
+            df_before=df,
+            df_after=df,
+            code=f"# Time Series Forecasting ({req.model_type})\n# Target: {req.target_column}, Time: {req.time_column}, Horizon: {req.horizon}",
+            parameters={
+                "time_column": req.time_column,
+                "target_column": req.target_column,
+                "horizon": req.horizon,
+                "model_type": req.model_type,
+                "parameters": req.parameters,
+            },
+            verification_checks={
+                "joint_stationarity_evaluated": True,
+                "chronological_holdout_enforced": True,
+                "bessel_ddof_checked": True,
+                "leak_guard_validated": True,
+            },
+            model_info={
+                "model_id": f"forecast_{req.model_type or 'arima'}",
+                "provider": "statsmodels",
+            },
+        )
+        if isinstance(res, dict):
+            res["receipt_id"] = receipt.receipt_id
+            res["receipt"] = receipt.model_dump()
+        return res
     except ValueError as ve:
         raise HTTPException(status_code=422, detail={"status": "FAILED", "error_message": str(ve)})

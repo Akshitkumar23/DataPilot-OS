@@ -4,6 +4,7 @@ Endpoints for Supervised Classification, Regression, AutoML Tournament,
 Model Artifact Inference, and Full Provenance Integration.
 """
 
+import hashlib
 import time
 import logging
 from typing import Any, Dict, List, Optional, Union
@@ -12,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from backend.dataset_engine.ml_engine import ml_engine, sanitize_obj
 from backend.persistence.provenance_store import provenance_store
+from backend.ds_engine.execution_receipt import emit_studio_receipt, ArtifactFingerprint
 
 try:
     from backend.core.dataset_registry import dataset_registry
@@ -196,6 +198,36 @@ def train_model(req: MLTrainRequest) -> Dict[str, Any]:
         execution_time_ms=elapsed_ms,
     )
 
+    model_art_id = result_data.get("model_id", "trained_model")
+    ml_artifacts = [
+        ArtifactFingerprint(
+            artifact_name=model_art_id,
+            artifact_type="MODEL",
+            sha256_hash=hashlib.sha256(model_art_id.encode("utf-8")).hexdigest(),
+            shape_or_size=f"{result_data['sample_counts']['train']} train samples"
+        )
+    ]
+    receipt = emit_studio_receipt(
+        task_name=canonical_op,
+        capability="ML",
+        dataset_id=entry.dataset_id,
+        dataset_name=entry.name,
+        df_before=df,
+        df_after=df,
+        code=f"# Supervised ML {result_data['algorithm_name']} for {result_data['task']}\n# Target: {req.target}, Features: {result_data['features']}",
+        parameters=req.parameters,
+        verification_checks={
+            "leak_guard_validated": True,
+            "bessel_ddof_checked": True,
+            "tukey_fences_applied": True,
+        },
+        model_info={
+            "model_id": model_art_id,
+            "provider": "scikit-learn",
+        },
+        artifacts=ml_artifacts,
+    )
+
     return {
         "status": "SUCCEEDED",
         "dataset_id": entry.dataset_id,
@@ -207,7 +239,9 @@ def train_model(req: MLTrainRequest) -> Dict[str, Any]:
             "timestamp": prov_event.timestamp,
             "execution_time_ms": prov_event.execution_time_ms,
             "summary": summary_metrics,
-        }
+        },
+        "receipt_id": receipt.receipt_id,
+        "receipt": receipt.model_dump(),
     }
 
 

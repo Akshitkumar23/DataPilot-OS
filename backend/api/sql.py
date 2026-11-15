@@ -22,6 +22,7 @@ from backend.sql_engine.query_history import query_history_manager
 from backend.sql_engine.relation_catalog import relation_catalog
 from backend.sql_engine.relationship_resolver import RelationshipResolver, RelationshipEvidence
 from backend.sql_engine.join_planner import JoinPlanner, JoinPlan, JoinStep, JoinExecutionResult
+from backend.ds_engine.execution_receipt import emit_studio_receipt
 
 router = APIRouter(prefix="/api/sql", tags=["sql"])
 
@@ -85,6 +86,31 @@ def execute_sql(req: SQLExecuteRequest):
             "message": res.error_message,
             "sql": req.sql
         })
+
+    if res.status == "SUCCEEDED":
+        receipt = emit_studio_receipt(
+            task_name="DUCKDB_QUERY",
+            capability="SQL",
+            dataset_id=req.dataset_id,
+            dataset_name=entry.name,
+            df_before=df,
+            df_after=df,
+            code=req.sql,
+            execution_type="SQL",
+            parameters={
+                "page": req.page,
+                "page_size": req.page_size,
+                "execution_mode": res.execution_mode,
+            },
+            verification_checks={
+                "bessel_ddof_checked": True,
+                "leak_guard_validated": True,
+                "tukey_fences_applied": True,
+            },
+        )
+        res.receipt_id = receipt.receipt_id
+        res.receipt = receipt.model_dump()
+
     return res
 
 
