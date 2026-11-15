@@ -349,7 +349,8 @@ class PIIScanner:
         PIIType.PHONE: 40,
     }
 
-    def scan_text(self, text: str) -> List[PIIDetection]:
+    @classmethod
+    def scan_text(cls, text: str) -> List[PIIDetection]:
         """
         Scan text for all supported PII entities with secondary algorithmic validation.
         Resolves boundary collisions and returns detections ordered by start index.
@@ -360,7 +361,7 @@ class PIIScanner:
         candidates: List[PIIDetection] = []
 
         # 1. Emails
-        for match in self._RE_EMAIL.finditer(text):
+        for match in cls._RE_EMAIL.finditer(text):
             raw = match.group()
             if validate_email(raw):
                 candidates.append(
@@ -375,7 +376,7 @@ class PIIScanner:
                 )
 
         # 2. PAN
-        for match in self._RE_PAN.finditer(text):
+        for match in cls._RE_PAN.finditer(text):
             raw = match.group()
             if validate_pan(raw):
                 candidates.append(
@@ -390,7 +391,7 @@ class PIIScanner:
                 )
 
         # 3. Aadhaar
-        for match in self._RE_AADHAAR.finditer(text):
+        for match in cls._RE_AADHAAR.finditer(text):
             raw = match.group()
             if validate_verhoeff(raw):
                 candidates.append(
@@ -405,7 +406,7 @@ class PIIScanner:
                 )
 
         # 4. Credit Cards (validated with Luhn checksum)
-        for match in self._RE_CARD.finditer(text):
+        for match in cls._RE_CARD.finditer(text):
             raw = match.group()
             if validate_luhn(raw):
                 candidates.append(
@@ -420,7 +421,7 @@ class PIIScanner:
                 )
 
         # 5. SSN
-        for match in self._RE_SSN.finditer(text):
+        for match in cls._RE_SSN.finditer(text):
             raw = match.group()
             if validate_ssn(raw):
                 candidates.append(
@@ -435,7 +436,7 @@ class PIIScanner:
                 )
 
         # 6. IP Addresses
-        for match in self._RE_IP.finditer(text):
+        for match in cls._RE_IP.finditer(text):
             raw = match.group()
             if validate_ip_address(raw):
                 candidates.append(
@@ -450,7 +451,7 @@ class PIIScanner:
                 )
 
         # 7. Phone Numbers
-        for match in self._RE_PHONE.finditer(text):
+        for match in cls._RE_PHONE.finditer(text):
             raw = match.group()
             if validate_phone(raw):
                 candidates.append(
@@ -469,7 +470,7 @@ class PIIScanner:
 
         # Sort candidates by start_idx ascending, and priority descending
         candidates.sort(
-            key=lambda c: (c.start_idx, -self._TYPE_PRIORITY.get(c.entity_type, 0), -(c.end_idx - c.start_idx))
+            key=lambda c: (c.start_idx, -cls._TYPE_PRIORITY.get(c.entity_type, 0), -(c.end_idx - c.start_idx))
         )
 
         # Deconflict overlapping spans (higher priority entity wins)
@@ -483,8 +484,8 @@ class PIIScanner:
             # Check overlap
             if cand.start_idx < last.end_idx:
                 # Overlap detected: compare priorities
-                last_prio = self._TYPE_PRIORITY.get(last.entity_type, 0)
-                cand_prio = self._TYPE_PRIORITY.get(cand.entity_type, 0)
+                last_prio = cls._TYPE_PRIORITY.get(last.entity_type, 0)
+                cand_prio = cls._TYPE_PRIORITY.get(cand.entity_type, 0)
                 if cand_prio > last_prio:
                     resolved[-1] = cand
                 # If equal or less, retain existing
@@ -493,8 +494,9 @@ class PIIScanner:
 
         return resolved
 
+    @classmethod
     def scan_dataframe(
-        self,
+        cls,
         df: pd.DataFrame,
         sample_size: int = 100,
         threshold: float = 0.20,
@@ -529,7 +531,7 @@ class PIIScanner:
                 val_str = str(val).strip()
                 if not val_str:
                     continue
-                detections = self.scan_text(val_str)
+                detections = cls.scan_text(val_str)
                 if detections:
                     rows_with_pii += 1
                     for d in detections:
