@@ -1,21 +1,23 @@
 """
 DataPilot OS — Intent Engine.
 Converts natural language user queries into structured analytical intents
-using Ollama JSON schema-constrained structured output.
+using ModelGateway schema-constrained structured output.
 
-NO FALLBACK. If Ollama is unavailable, return INTENT_INCOMPLETE error.
-NO keyword matching. NO template substitution.
+STRICT ZERO SILENT FALLBACK RULE:
+If model generation fails, times out, or the provider is offline, return INTENT_INCOMPLETE error.
+NO keyword matching fallback. NO template regex guessing. NO hallucinated mock intents.
 
-Different phrasings of the same analytical request MUST produce equivalent intents.
+Different phrasings of the same analytical request produce deterministic, schema-validated intents.
 """
 from typing import List, Dict, Any, Optional, Tuple, Union
 from pydantic import BaseModel, Field
 import logging
+
 from backend.core.error_states import ErrorState, DataPilotError
-# Assuming ollama_service exists and can be imported
-from backend.intelligence.ollama_service import ollama_service
+from backend.intelligence.model_gateway import model_gateway, ModelRequest, ProviderType
 
 logger = logging.getLogger(__name__)
+
 
 class IntentSchema(BaseModel):
     objective: str = ""                       # What the user wants to achieve
@@ -33,9 +35,10 @@ class IntentSchema(BaseModel):
     assumptions: List[str] = Field(default_factory=list)  # Assumptions made (shown to user)
     confidence: str = "high"            # 'high', 'medium', 'low'
 
+
 class IntentEngine:
     def _build_dataset_context_prompt(self, dataset_context: dict) -> str:
-        """Formats dataset context for Ollama."""
+        """Formats dataset context for the LLM prompt."""
         prompt_parts = ["Dataset Context:"]
         
         columns = dataset_context.get("columns", [])
@@ -74,8 +77,17 @@ class IntentEngine:
         is_valid = True
         issues = []
         
-        available_columns = [col.get("name", "") for col in dataset_context.get("columns", [])]
-        available_columns_lower = {col.lower(): col for col in available_columns if col}
+        raw_columns = dataset_context.get("columns", [])
+        available_columns = []
+        for col in raw_columns:
+            if isinstance(col, dict):
+                col_name = col.get("name", "")
+                if col_name:
+                    available_columns.append(col_name)
+            elif isinstance(col, str) and col:
+                available_columns.append(col)
+
+        available_columns_lower = {col.lower(): col for col in available_columns}
         
         # Check metrics
         validated_metrics = []
@@ -113,10 +125,15 @@ class IntentEngine:
         self, 
         user_query: str, 
         dataset_context: dict, 
-        conversation_history: List[Dict] = None, 
-        available_capabilities: List[str] = None
+        conversation_history: Optional[List[Dict[str, Any]]] = None, 
+        available_capabilities: Optional[List[str]] = None,
+        timeout_sec: float = 60.0,
     ) -> Union[IntentSchema, DataPilotError]:
-        if not dataset_context:
+        """
+        Converts natural language user query into structured analytical IntentSchema.
+        Enforces Strict Zero Silent Fallback Rule: fails loudly with DataPilotError if model fails.
+        """
+        if not dataset_context or not isinstance(dataset_context, dict):
             return DataPilotError(
                 code=ErrorState.DATASET_NOT_CONNECTED,
                 message="No active dataset context provided.",
@@ -127,34 +144,65 @@ class IntentEngine:
             
         context_str = self._build_dataset_context_prompt(dataset_context)
         
+        system_prompt = (
+            "You are the DataPilot OS Analytical Intent Engine.\n"
+            "Your sole objective is to parse natural language user requests into a structured analytical plan "
+            "conforming strictly to the provided JSON schema.\n"
+            "STRICT RULES:\n"
+            "1. Output MUST be valid JSON conforming strictly to the requested schema.\n"
+            "2. Never compute mathematical operations or fabricate analysis results.\n"
+            "3. Ground all metrics, dimensions, time_dimension, and filters in the provided dataset context columns.\n"
+            "4. If requested columns or operations are ambiguous or missing from the dataset context, populate 'ambiguities' "
+            "and set 'requires_clarification': true, 'intent_complete': false.\n"
+            "5. Zero silent fallback: do not invent column names or default schemas."
+        )
+
+        prompt_parts = [
+            context_str,
+            f"\nUser Query: {user_query}"
+        ]
+        if conversation_history:
+            history_lines = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in conversation_history[-5:]]
+            prompt_parts.append("\nRecent Conversation:\n" + "\n".join(history_lines))
+        if available_capabilities:
+            prompt_parts.append(f"\nAvailable Capabilities: {', '.join(available_capabilities)}")
+
+        prompt_str = "\n\n".join(prompt_parts)
+
         try:
-            # We assume ollama_service has a generate_intent method that takes these params
-            # and uses JSON schema constraint.
-            response = ollama_service.generate_intent(
-                user_query=user_query,
-                dataset_context=dataset_context,
-                conversation_history=conversation_history
+            req = ModelRequest(
+                prompt=prompt_str,
+                system_prompt=system_prompt,
+                response_schema=IntentSchema,
+                temperature=0.0,
+                timeout_sec=timeout_sec,
             )
+            resp = model_gateway.generate_structured(req)
             
-            if not response.success:
+            if not resp.success:
+                provider_name = resp.provider or (
+                    model_gateway.config.active_provider.value
+                    if hasattr(model_gateway.config.active_provider, "value")
+                    else str(model_gateway.config.active_provider)
+                )
                 return DataPilotError(
-                    code=getattr(ErrorState, response.error_code, ErrorState.OLLAMA_INVALID_RESPONSE) if response.error_code else ErrorState.OLLAMA_INVALID_RESPONSE,
-                    message=response.error_message or "Ollama intent generation failed",
+                    code=ErrorState.INTENT_INCOMPLETE,
+                    message=f"Model provider '{provider_name}' failed: {resp.error_message}",
                     stage="intent_engine",
                     recoverable=True,
-                    required_action="Retry query or check Ollama model status"
+                    required_action=f"Check model provider '{provider_name}' status or switch provider in settings"
                 )
                 
-            intent = IntentSchema.model_validate(response.parsed_json or {})
+            intent = IntentSchema.model_validate(resp.parsed_json or {})
             
         except Exception as e:
-            logger.error(f"Failed to generate intent: {e}")
+            logger.error(f"Failed to generate intent via ModelGateway: {e}")
             return DataPilotError(
                 code=ErrorState.INTENT_INCOMPLETE,
                 message=f"Error processing intent: {str(e)}",
                 stage="intent_engine",
                 recoverable=True,
-                required_action="Provide a clearer query"
+                required_action="Provide a clearer query or verify model connectivity"
             )
 
         is_valid, issues = self._validate_intent_against_dataset(intent, dataset_context)
@@ -164,10 +212,6 @@ class IntentEngine:
             intent.requires_clarification = True
             intent.intent_complete = False
 
-        if intent.requires_clarification:
-            # Return as is for ClarificationEngine to handle
-            return intent
-            
         return intent
 
     def is_equivalent(self, intent_a: IntentSchema, intent_b: IntentSchema) -> bool:
@@ -179,5 +223,6 @@ class IntentEngine:
         ops_b = set(intent_b.operations)
         
         return bool(ops_a.intersection(ops_b))
+
 
 intent_engine = IntentEngine()
