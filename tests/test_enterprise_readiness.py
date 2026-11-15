@@ -39,8 +39,11 @@ from backend.ds_engine.streaming_engine import StreamingEngine
 
 @pytest.fixture
 def client():
-    """FastAPI TestClient fixture."""
+    """FastAPI TestClient fixture with transparent authentication."""
+    token = os.getenv("DATAPILOT_API_TOKEN", "")
     with TestClient(app) as test_client:
+        if token:
+            test_client.headers.update({"Authorization": f"Bearer {token}"})
         yield test_client
 
 

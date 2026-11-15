@@ -126,32 +126,90 @@ def chat_copilot(req: ChatRequest):
         )
         raise HTTPException(status_code=http_status, detail=payload.model_dump())
 
-    if req.dataset_id and context_dataset_id and req.dataset_id != context_dataset_id:
-        dataset_error("DATASET_CONTEXT_MISMATCH", "Selected dataset and query context disagree. Refresh the dataset selection.", 409)
-    resolved_id = req.dataset_id or context_dataset_id
-    try:
-        if not resolved_id and dataset_registry:
-            active_dataset = dataset_registry.get_active()
-            if active_dataset is not None:
-                resolved_id = getattr(active_dataset, "dataset_id", None)
-        if resolved_id:
-            if dataset_registry is None:
-                dataset_error("DATASET_REGISTRY_UNAVAILABLE", "Dataset registry is unavailable.", 503)
-            df = dataset_registry.get_dataframe(resolved_id)
-            if df is None:
-                dataset_error("DATASET_NOT_AVAILABLE", "The selected dataset could not be loaded. Reconnect it before retrying.", 404)
-            # Operators receive a request-local frame, not the shared registry cache.
-            df = df.copy(deep=True)
+    # Check for direct local dataset path in query
+    from backend.api.datasets import extract_dataset_path, connect_local_dataset
+    path_match = extract_dataset_path(query_raw)
+    resolved_id = None
+
+    if path_match:
+        extracted_path, remaining_query = path_match
+        try:
+            entry, df_loaded, connect_res = connect_local_dataset(extracted_path)
+            resolved_id = entry.dataset_id
+            df = df_loaded.copy(deep=True)
             context["dataset_id"] = resolved_id
-            entry = dataset_registry.get(resolved_id) if hasattr(dataset_registry, "get") else None
-            if entry and getattr(entry, "name", None):
-                context["dataset_name"] = entry.name
-                df.attrs["name"] = entry.name
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("[request_id=%s] DATASET_LOAD_FAILED", request_id)
-        dataset_error("DATASET_LOAD_FAILED", "The selected dataset could not be read. Check the dataset connection.", 503)
+            context["dataset_name"] = entry.name
+            df.attrs["name"] = entry.name
+
+            clean_rem = remaining_query.strip(" .,:;!?-")
+            is_connect_only = not clean_rem or clean_rem.lower() in {
+                "connect", "load", "open", "read", "connect this", "load this",
+                "connect dataset", "load dataset", "open dataset", "connect this dataset",
+                "load this dataset", "open this dataset"
+            }
+            if is_connect_only:
+                res_payload = {
+                    "message": f"Dataset '{entry.name}' successfully connected source-native.",
+                    "response": f"Dataset '{entry.name}' successfully connected source-native ({entry.row_count} rows, {entry.column_count} columns).",
+                    "answer": f"Dataset '{entry.name}' successfully connected source-native ({entry.row_count} rows, {entry.column_count} columns).",
+                    "dataset_id": entry.dataset_id,
+                    "dataset_name": entry.name,
+                    "file_path": entry.file_path,
+                    "row_count": entry.row_count,
+                    "column_count": entry.column_count,
+                    "is_source_native": entry.is_source_native,
+                    "source_storage": entry.source_storage,
+                    "columns": [c["name"] for c in connect_res.get("profile_summary", {}).get("columns", [])],
+                    "profile_summary": connect_res.get("profile_summary"),
+                }
+                response = CanonicalQueryResponse(
+                    request_id=request_id,
+                    status="SUCCEEDED",
+                    phase="SUCCEEDED",
+                    plan={
+                        "primary_intent": "CONNECT_DATASET",
+                        "file_path": entry.file_path,
+                        "dataset_id": entry.dataset_id
+                    },
+                    result=res_payload
+                )
+                _persist_workflow(req, response, request_id)
+                return response
+            else:
+                query_raw = clean_rem
+        except HTTPException as http_exc:
+            detail_obj = http_exc.detail if isinstance(http_exc.detail, dict) else {}
+            code = detail_obj.get("error_code") or ("DATASET_NOT_FOUND" if http_exc.status_code == 404 else "DATASET_INVALID")
+            msg = detail_obj.get("message") or str(http_exc.detail)
+            dataset_error(code, msg, http_exc.status_code)
+
+    if df is None:
+        if req.dataset_id and context_dataset_id and req.dataset_id != context_dataset_id:
+            dataset_error("DATASET_CONTEXT_MISMATCH", "Selected dataset and query context disagree. Refresh the dataset selection.", 409)
+        resolved_id = req.dataset_id or context_dataset_id
+        try:
+            if not resolved_id and dataset_registry:
+                active_dataset = dataset_registry.get_active()
+                if active_dataset is not None:
+                    resolved_id = getattr(active_dataset, "dataset_id", None)
+            if resolved_id:
+                if dataset_registry is None:
+                    dataset_error("DATASET_REGISTRY_UNAVAILABLE", "Dataset registry is unavailable.", 503)
+                df = dataset_registry.get_dataframe(resolved_id)
+                if df is None:
+                    dataset_error("DATASET_NOT_AVAILABLE", "The selected dataset could not be loaded. Reconnect it before retrying.", 404)
+                # Operators receive a request-local frame, not the shared registry cache.
+                df = df.copy(deep=True)
+                context["dataset_id"] = resolved_id
+                entry = dataset_registry.get(resolved_id) if hasattr(dataset_registry, "get") else None
+                if entry and getattr(entry, "name", None):
+                    context["dataset_name"] = entry.name
+                    df.attrs["name"] = entry.name
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("[request_id=%s] DATASET_LOAD_FAILED", request_id)
+            dataset_error("DATASET_LOAD_FAILED", "The selected dataset could not be read. Check the dataset connection.", 503)
     req = req.model_copy(update={"dataset_id": resolved_id, "context": context})
 
     # 2. Process via Canonical QueryOrchestrator

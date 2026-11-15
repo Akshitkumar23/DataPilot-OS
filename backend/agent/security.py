@@ -43,14 +43,17 @@ _SECRET_PATTERNS = [
     # Bearer tokens & JWTs
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9_\-\.]{16,})"),
     re.compile(r"(?i)(token[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9_\-\.]{16,})([\"']?)"),
+    re.compile(r"\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"),
     # Generic API Keys (sk-..., gsk-..., key-...)
-    re.compile(r"(?i)\b(sk-[A-Za-z0-9]{20,})\b"),
+    re.compile(r"(?i)\b(sk-[A-Za-z0-9_\-]{16,})\b"),
     re.compile(r"(?i)\b(ghp_[A-Za-z0-9]{20,})\b"),
     re.compile(r"(?i)\b(AIza[0-9A-Za-z-_]{35})\b"),
     # Passwords in URLs (e.g. postgresql://user:password@host)
     re.compile(r"://([^:]+):([^@]+)@"),
-    # Environment assignments (KEY=value, SECRET=value, PASSWORD=value)
-    re.compile(r"(?i)(password|passwd|secret|api_key|apikey|auth_token)\s*=\s*['\"]?([^'\"\s\r\n]{6,})['\"]?"),
+    # Environment assignments or JSON pairs (KEY=value, SECRET=value, PASSWORD: value)
+    re.compile(r"(?i)([\"']?(?:password|passwd|secret|api_key|apikey|auth_token)[\"']?\s*[:=]\s*[\"']?)([^\"'\s\r\n,;}{]{6,})([\"']?)"),
+    # Authorization header
+    re.compile(r"(?i)(authorization:\s*(?:bearer\s+|basic\s+|token\s+)?)([A-Za-z0-9_\-\.]{12,})"),
     # AWS Access Key ID & Secret Key
     re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
 ]
@@ -71,8 +74,10 @@ def redact_secrets(text: Optional[str]) -> str:
         # For labeled patterns with prefix
         elif "(?i)(bearer" in pattern.pattern or "(?i)(token" in pattern.pattern:
             redacted = pattern.sub(r"\1[REDACTED_TOKEN]\3" if r"\3" in pattern.pattern else r"\1[REDACTED_TOKEN]", redacted)
-        elif "(?i)(password" in pattern.pattern:
-            redacted = pattern.sub(r"\1=[REDACTED_SECRET]", redacted)
+        elif "authorization:" in pattern.pattern:
+            redacted = pattern.sub(r"\1[REDACTED_TOKEN]", redacted)
+        elif "(?:password|passwd" in pattern.pattern:
+            redacted = pattern.sub(r"\1[REDACTED_SECRET]\3", redacted)
         else:
             redacted = pattern.sub(r"[REDACTED_SECRET]", redacted)
 
@@ -133,6 +138,12 @@ def is_path_contained(target_path: str | Path, root_path: str | Path) -> bool:
         if not os.path.exists(root_str):
             return False
         canon_root = resolve_canonical_path(root_str)
+
+        # Fast-fail if drive letters or UNC roots are disjoint without network delays
+        root_drive, _ = os.path.splitdrive(canon_root)
+        target_drive, _ = os.path.splitdrive(target_str)
+        if target_drive and root_drive and target_drive.upper() != root_drive.upper():
+            return False
 
         # For target: if exists, resolve realpath directly
         if os.path.exists(target_str):

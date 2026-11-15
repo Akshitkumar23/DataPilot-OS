@@ -102,19 +102,43 @@ class OllamaService:
         avail_names = [m.name for m in status.available_models]
         
         selected_model = None
-        if self._active_model and any(m == self._active_model for m in avail_names):
-            selected_model = self._active_model
+        if self._active_model:
+            if any(m == self._active_model for m in avail_names):
+                selected_model = self._active_model
+            else:
+                return OllamaReadinessStatus(
+                    ready=False,
+                    ollama_url=self.OLLAMA_URL,
+                    model=self._active_model,
+                    model_available=False,
+                    error_code="CONFIGURED_MODEL_UNAVAILABLE",
+                    error_message=(
+                        f"Active model '{self._active_model}' is not available on Ollama server at {self.OLLAMA_URL}. "
+                        f"Available models: {avail_names}."
+                    ),
+                )
 
         if not selected_model:
             # An explicit planner setting is an operator decision and must
-            # take precedence over automatic capability ranking.  Previously
-            # OLLAMA_PLANNER_MODEL was ignored during readiness selection.
+            # take precedence over automatic capability ranking.
             requested_model = os.getenv("OLLAMA_PLANNER_MODEL") or os.getenv("OLLAMA_MODEL")
             if requested_model:
                 selected_model = next(
                     (m for m in avail_names if m == requested_model or m.startswith(requested_model.split(':')[0])),
                     None,
                 )
+                if not selected_model:
+                    return OllamaReadinessStatus(
+                        ready=False,
+                        ollama_url=self.OLLAMA_URL,
+                        model=requested_model,
+                        model_available=False,
+                        error_code="CONFIGURED_MODEL_UNAVAILABLE",
+                        error_message=(
+                            f"Configured model '{requested_model}' is not available on Ollama server at {self.OLLAMA_URL}. "
+                            f"Available models: {avail_names}. Pull the model via 'ollama pull {requested_model}'."
+                        ),
+                    )
 
         if not selected_model:
             # Search strictly within explicit compatible allowlist
@@ -124,9 +148,6 @@ class OllamaService:
                     selected_model = found
                     break
 
-        if not selected_model and avail_names:
-            selected_model = avail_names[0]
-
         if not selected_model:
             return OllamaReadinessStatus(
                 ready=False,
@@ -134,7 +155,10 @@ class OllamaService:
                 model=self.DEFAULT_MODEL,
                 model_available=False,
                 error_code="OLLAMA_MODEL_NOT_FOUND",
-                error_message=f"No models found on Ollama server at {self.OLLAMA_URL}."
+                error_message=(
+                    f"No compatible model found on Ollama server at {self.OLLAMA_URL}. "
+                    f"Available models: {avail_names}. Required one of: {EXPLICIT_COMPATIBLE_MODELS}."
+                ),
             )
 
         self._active_model = selected_model
@@ -256,9 +280,10 @@ class OllamaService:
             self.list_models()
             
         for model in self._model_cache:
-            if model.name == model_name:
-                self._active_model = model_name
+            if model.name == model_name or model.name.startswith(model_name + ":"):
+                self._active_model = model.name
                 return True
+        return False
                 
     def chat_completion(
         self,
@@ -358,6 +383,8 @@ class OllamaService:
             "top_p": request.top_p,
             "num_ctx": num_ctx,
             "num_predict": request.max_tokens,
+            "repeat_penalty": float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.1")),
+            "repeat_last_n": int(os.getenv("OLLAMA_REPEAT_LAST_N", "64")),
         }
         num_threads = os.getenv("OLLAMA_NUM_THREADS")
         if num_threads:

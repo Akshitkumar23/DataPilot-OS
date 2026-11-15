@@ -119,7 +119,15 @@ class ToolRegistry:
         except Exception:
             pass
 
-        return tool.handler(**kwargs)
+        try:
+            return tool.handler(**kwargs)
+        except Exception as exc:
+            return ToolResult(
+                success=False,
+                tool_name=tool_name,
+                error=f"Tool execution failed: {str(exc)}",
+                error_code="TOOL_EXECUTION_EXCEPTION",
+            )
 
 
 # Global singleton registry
@@ -181,6 +189,7 @@ def _initialize_default_tools():
             signature="read_file(path: str, line_start: int = None, line_end: int = None)",
             category=ToolCategory.READ_ONLY,
             handler=tools.read_file,
+            prompt_note="Use relative path (e.g. 'main.py', 'src/code.py').",
         )
     )
 
@@ -188,7 +197,7 @@ def _initialize_default_tools():
         AgentTool(
             name="search_files",
             description="Searches for files matching a glob pattern within the workspace.",
-            signature="search_files(workspace_path: str, pattern: str)",
+            signature="search_files(pattern: str = '*')",
             category=ToolCategory.READ_ONLY,
             handler=tools.search_files,
         )
@@ -198,7 +207,7 @@ def _initialize_default_tools():
         AgentTool(
             name="search_file_contents",
             description="Searches for text matches across files within the workspace.",
-            signature="search_file_contents(workspace_path: str, query: str)",
+            signature="search_file_contents(query: str)",
             category=ToolCategory.READ_ONLY,
             handler=tools.search_file_contents,
         )
@@ -221,6 +230,7 @@ def _initialize_default_tools():
             signature="create_file(path: str, content: str, overwrite: bool = False)",
             category=ToolCategory.WORKSPACE_WRITE,
             handler=tools.create_file,
+            prompt_note="Use relative path (e.g. 'notes.txt', 'src/new.py').",
         )
     )
 
@@ -231,7 +241,7 @@ def _initialize_default_tools():
             signature="apply_file_patch(path: str, new_content: str)",
             category=ToolCategory.WORKSPACE_WRITE,
             handler=tools.apply_file_patch,
-            prompt_note="expected_hash is optional and should be omitted unless an exact SHA-256 hex string is known",
+            prompt_note="Use relative path (e.g. 'src/module.py'). expected_hash is optional and should be omitted unless an exact SHA-256 hex string is known.",
         )
     )
 
@@ -259,10 +269,10 @@ def _initialize_default_tools():
         AgentTool(
             name="execute_command",
             description="Executes a command safely under the Windows subprocess runner with process tree termination.",
-            signature="execute_command(command: str, cwd: str = None, timeout_seconds: int = 30)",
+            signature="execute_command(command: str)",
             category=ToolCategory.EXECUTE_COMMAND,
             handler=tools.execute_command,
-            prompt_note="Use for running build/test tools, not for reading or listing files.",
+            prompt_note="Runs a command in the workspace. All outputs and exit codes are captured automatically.",
         )
     )
 
@@ -283,6 +293,37 @@ def _initialize_default_tools():
             signature="run_verification(task_id: str, checks: list)",
             category=ToolCategory.VERIFICATION,
             handler=tools.run_verification,
+            prompt_note="Internal runner; do not call as plan step. Define checks in verification_criteria.",
+        )
+    )
+
+    agent_tool_registry.register(
+        AgentTool(
+            name="inspect_project_structure",
+            description="Inspects an authorized workspace to identify project type, manifests, dependencies, and entry points.",
+            signature="inspect_project_structure()",
+            category=ToolCategory.READ_ONLY,
+            handler=tools.inspect_project_structure,
+        )
+    )
+
+    agent_tool_registry.register(
+        AgentTool(
+            name="trace_code_relationships",
+            description="Traces definitions, call sites, and imports for a function, class, or symbol across the workspace.",
+            signature="trace_code_relationships(target_symbol: str, target_file: str = None)",
+            category=ToolCategory.READ_ONLY,
+            handler=tools.trace_code_relationships,
+        )
+    )
+
+    agent_tool_registry.register(
+        AgentTool(
+            name="analyze_dataset",
+            description="Loads an authorized tabular dataset (.csv, .tsv, .parquet, .xlsx) source-native to profile its quality, inspect columns, or run analytical queries through DataPilot's data engine.",
+            signature="analyze_dataset(path: str, operation: str = 'profile', query: str = None)",
+            category=ToolCategory.READ_ONLY,
+            handler=tools.analyze_dataset,
         )
     )
 

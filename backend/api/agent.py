@@ -52,10 +52,12 @@ class PlanTaskRequest(BaseModel):
     workspace_path: Optional[str] = Field(None, description="Target workspace path")
     context_files: Optional[List[str]] = Field(default_factory=list, description="Known context files")
     model: Optional[str] = Field(None, description="Optional explicit Ollama model to use for planning")
+    adaptive: bool = Field(False, description="Whether plan is executed in an adaptive model-driven loop")
 
 
 class ExecuteTaskRequest(BaseModel):
     task_id: str = Field(..., description="Unique ID of task to execute")
+    adaptive: Optional[bool] = Field(None, description="Whether to execute as an adaptive model-driven agent loop")
 
 
 class StepApprovalRequest(BaseModel):
@@ -160,6 +162,7 @@ def plan_task(req: PlanTaskRequest):
             context_files=req.context_files,
             model=req.model,
         )
+        plan.summary["is_adaptive"] = req.adaptive
         task_orchestrator.register_plan(plan)
         return plan.model_dump()
     except PlannerError as pe:
@@ -186,7 +189,12 @@ def plan_task(req: PlanTaskRequest):
 def execute_task(req: ExecuteTaskRequest):
     """Executes or resumes a registered task plan."""
     try:
-        plan = task_orchestrator.execute_task(req.task_id)
+        existing = task_orchestrator.get_task(req.task_id)
+        run_adaptive = req.adaptive if req.adaptive is not None else bool(existing and existing.summary.get("is_adaptive"))
+        if run_adaptive:
+            plan = task_orchestrator.execute_agent_loop(req.task_id)
+        else:
+            plan = task_orchestrator.execute_task(req.task_id)
         return plan.model_dump()
     except ValueError as ve:
         envelope = create_error_envelope(code="TASK_NOT_FOUND", message=str(ve), stage="execution")
@@ -297,3 +305,34 @@ def get_audit_log(limit: int = Query(default=100, ge=1, le=1000), task_id: Optio
     """Retrieves redacted audit log records."""
     records = agent_audit.get_records(limit=limit, task_id=task_id)
     return {"records": records, "count": len(records)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unified Agent & Cross-Domain Coordination Endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+from backend.agent.coordinator import (
+    TaskDomain,
+    UnifiedTaskEnvelope,
+    UnifiedTaskReport,
+    unified_task_coordinator,
+)
+
+
+@router.post("/unified/task", response_model=UnifiedTaskReport)
+def execute_unified_task(envelope: UnifiedTaskEnvelope):
+    """Coordinates and executes a task across Workspace and Data Science domains."""
+    return unified_task_coordinator.coordinate_task(envelope)
+
+
+@router.get("/unified/capabilities")
+def get_unified_capabilities():
+    """Returns the unified discoverable capability catalog across all domains."""
+    return unified_task_coordinator.get_unified_capabilities()
+
+
+@router.get("/unified/evidence/{task_id}")
+def get_task_evidence(task_id: str):
+    """Retrieves the factual evidence ledger collected for a task."""
+    ledger = unified_task_coordinator.get_ledger(task_id)
+    return {"task_id": task_id, "evidence": ledger.export_summary()}

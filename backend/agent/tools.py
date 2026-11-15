@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
+import math
 import os
 import re
 import shlex
@@ -92,23 +93,32 @@ def detect_encoding_and_read(file_path: str, max_bytes: int = 1048576) -> Tuple[
 # ─────────────────────────────────────────────────────────────────────────────
 
 def list_directory(
-    path: str,
+    path: Optional[str] = None,
     recursive: bool = False,
     max_depth: int = 2,
     include_hidden: bool = False,
     limit: int = 500,
+    workspace_path: Optional[str] = None,
 ) -> ToolResult:
     """Lists files and folders within an authorized path with bounded traversal and disclosures."""
     try:
-        decision = enforce_operation_permission(AgentAction.LIST_DIR, target_path=path)
+        target_path = path or workspace_path or workspace_registry.get_active_workspace()
+        if not target_path:
+            return ToolResult(
+                success=False,
+                tool_name="list_directory",
+                error="Path cannot be empty and no active workspace set.",
+                error_code="EMPTY_PATH",
+            )
+        decision = enforce_operation_permission(AgentAction.LIST_DIR, target_path=target_path)
         resolved_path = decision.resolved_path
 
         if not os.path.exists(resolved_path):
             return ToolResult(
                 success=False,
                 tool_name="list_directory",
-                path=path,
-                error=f"Directory does not exist: {path}",
+                path=target_path,
+                error=f"Directory does not exist: {target_path}",
                 error_code="PATH_NOT_FOUND",
             )
 
@@ -341,10 +351,22 @@ def read_file(
 # 4. Search Files & Contents
 # ─────────────────────────────────────────────────────────────────────────────
 
-def search_files(workspace_path: str, pattern: str, max_results: int = 100) -> ToolResult:
+def search_files(
+    workspace_path: Optional[str] = None,
+    pattern: str = "*",
+    max_results: int = 100,
+) -> ToolResult:
     """Searches for files matching a filename wildcard or substring within an authorized workspace."""
     try:
-        decision = enforce_operation_permission(AgentAction.READ, target_path=workspace_path)
+        target_ws = workspace_path or workspace_registry.get_active_workspace()
+        if not target_ws:
+            return ToolResult(
+                success=False,
+                tool_name="search_files",
+                error="No authorized workspace set.",
+                error_code="NO_WORKSPACE",
+            )
+        decision = enforce_operation_permission(AgentAction.READ, target_path=target_ws)
         resolved_root = decision.resolved_path
 
         matches = []
@@ -363,7 +385,7 @@ def search_files(workspace_path: str, pattern: str, max_results: int = 100) -> T
                     matches.append({
                         "name": fname,
                         "path": clean_windows_path(full_p),
-                        "relative_path": clean_windows_path(os.path.relpath(full_p, resolved_root)),
+                        "relative_path": clean_windows_path(os.path.relpath(full_p, resolved_root)).replace("\\", "/"),
                     })
                     if len(matches) >= max_results:
                         break
@@ -384,14 +406,31 @@ def search_files(workspace_path: str, pattern: str, max_results: int = 100) -> T
 
 
 def search_file_contents(
-    workspace_path: str,
-    query: str,
+    workspace_path: Optional[str] = None,
+    query: str = "",
     max_results: int = 100,
     max_file_size: int = 524288,
 ) -> ToolResult:
     """Searches text contents across workspace files with line numbers and matched snippets."""
     try:
-        decision = enforce_operation_permission(AgentAction.READ, target_path=workspace_path)
+        if not query or not str(query).strip():
+            return ToolResult(
+                success=False,
+                tool_name="search_file_contents",
+                path=workspace_path,
+                error="Search query cannot be empty or whitespace.",
+                error_code="EMPTY_QUERY",
+            )
+
+        target_ws = workspace_path or workspace_registry.get_active_workspace()
+        if not target_ws:
+            return ToolResult(
+                success=False,
+                tool_name="search_file_contents",
+                error="No authorized workspace set.",
+                error_code="NO_WORKSPACE",
+            )
+        decision = enforce_operation_permission(AgentAction.READ, target_path=target_ws)
         resolved_root = decision.resolved_path
 
         matches = []
@@ -411,7 +450,7 @@ def search_file_contents(
                         if query_lower in line.lower():
                             matches.append({
                                 "file": clean_windows_path(full_p),
-                                "relative_path": clean_windows_path(os.path.relpath(full_p, resolved_root)),
+                                "relative_path": clean_windows_path(os.path.relpath(full_p, resolved_root)).replace("\\", "/"),
                                 "line_number": idx,
                                 "matched_snippet": line.strip()[:200],
                             })
@@ -1034,6 +1073,8 @@ def execute_command(
     command: str,
     args: Optional[List[str]] = None,
     cwd: Optional[str] = None,
+    path: Optional[str] = None,
+    workspace_path: Optional[str] = None,
     timeout_seconds: int = 30,
     max_output_chars: int = 50000,
     task_id: str = "default_cmd",
@@ -1048,7 +1089,7 @@ def execute_command(
         )
 
         authorized_workspaces = workspace_registry.get_authorized_workspaces()
-        target_cwd = cwd or workspace_registry.get_active_workspace()
+        target_cwd = cwd or path or workspace_path or workspace_registry.get_active_workspace()
 
         if not target_cwd:
             return ToolResult(
@@ -1338,6 +1379,14 @@ def execute_command(
             error_code=pde.code,
             metadata={"requires_approval": pde.requires_approval, "details": pde.approval_details},
         )
+    except SecurityContainmentError as sce:
+        return ToolResult(
+            success=False,
+            tool_name="execute_command",
+            path=str(target_cwd) if "target_cwd" in locals() else None,
+            error=sce.message,
+            error_code=sce.code,
+        )
     except Exception as exc:
         return ToolResult(success=False, tool_name="execute_command", error=str(exc), error_code="EXECUTION_ERROR")
 
@@ -1371,7 +1420,7 @@ def _kill_process_tree(pid: int) -> None:
 # 9. Verification Runner
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_verification(task_id: str, checks: List[Dict[str, Any]]) -> ToolResult:
+def run_verification(task_id: str, checks: List[Dict[str, Any]], trace_id: Optional[str] = None) -> ToolResult:
     """Runs targeted test assertions or command verifications and returns structured outcome."""
     results = []
     all_passed = True
@@ -1402,7 +1451,9 @@ def run_verification(task_id: str, checks: List[Dict[str, Any]]) -> ToolResult:
 
         elif check_type == "command_exit_zero":
             cmd = check.get("command", "")
-            res = execute_command(command=cmd, task_id=f"verify_{task_id}")
+            v_token = f"approval_verify_{uuid.uuid4().hex}"
+            workspace_registry.register_approval_token(v_token)
+            res = execute_command(command=cmd, task_id=f"verify_{task_id}", approval_token=v_token)
             passed = res.success and (res.output or {}).get("exit_code") == 0
             results.append({"description": desc, "passed": passed, "details": res.output})
             if not passed:
@@ -1410,10 +1461,11 @@ def run_verification(task_id: str, checks: List[Dict[str, Any]]) -> ToolResult:
 
     agent_audit.log(
         task_id=task_id,
+        trace_id=trace_id,
         operation="run_verification",
         status="SUCCESS" if all_passed else "FAILED",
         verification_status="PASSED" if all_passed else "FAILED",
-        details={"checks_total": len(checks), "all_passed": all_passed},
+        details={"checks_total": len(checks), "all_passed": all_passed, "checks": results},
     )
 
     return ToolResult(
@@ -1421,3 +1473,551 @@ def run_verification(task_id: str, checks: List[Dict[str, Any]]) -> ToolResult:
         tool_name="run_verification",
         output={"all_passed": all_passed, "checks": results},
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. Project Structure & Manifest Inspector
+# ─────────────────────────────────────────────────────────────────────────────
+
+def inspect_project_structure(workspace_path: Optional[str] = None, path: Optional[str] = None) -> ToolResult:
+    """Inspects an authorized workspace to identify project type, manifests, dependencies, and entry points."""
+    try:
+        authorized_roots = workspace_registry.get_authorized_workspaces()
+        target_ws = workspace_path or path or workspace_registry.get_active_workspace()
+        if not target_ws:
+            return ToolResult(
+                success=False,
+                tool_name="inspect_project_structure",
+                error="No authorized workspace set.",
+                error_code="NO_WORKSPACE",
+            )
+        canon_ws = revalidate_path_containment(target_ws, authorized_roots)
+    except SecurityContainmentError as sce:
+        return ToolResult(
+            success=False,
+            tool_name="inspect_project_structure",
+            path=workspace_path or target_ws,
+            error=sce.message,
+            error_code=sce.code,
+        )
+
+    if not os.path.isdir(canon_ws):
+        return ToolResult(
+            success=False,
+            tool_name="inspect_project_structure",
+            path=canon_ws,
+            error="Workspace path is not a directory",
+            error_code="NOT_A_DIRECTORY",
+        )
+
+    project_info: Dict[str, Any] = {
+        "workspace_path": canon_ws,
+        "project_types": [],
+        "manifests": {},
+        "entry_points": [],
+        "key_directories": [],
+        "test_frameworks": [],
+    }
+
+    try:
+        top_entries = os.listdir(canon_ws)
+    except Exception as e:
+        return ToolResult(
+            success=False,
+            tool_name="inspect_project_structure",
+            path=canon_ws,
+            error=f"Cannot list workspace: {e}",
+            error_code="DIRECTORY_READ_FAILED",
+        )
+
+    for entry in top_entries:
+        full_p = os.path.join(canon_ws, entry)
+        if os.path.isdir(full_p) and not is_excluded_directory(entry):
+            project_info["key_directories"].append(entry)
+
+    # 1. Python Detection
+    pyproject_p = os.path.join(canon_ws, "pyproject.toml")
+    requirements_p = os.path.join(canon_ws, "requirements.txt")
+    setup_py_p = os.path.join(canon_ws, "setup.py")
+
+    if os.path.isfile(pyproject_p) or os.path.isfile(requirements_p) or os.path.isfile(setup_py_p) or any(e.endswith(".py") for e in top_entries):
+        project_info["project_types"].append("python")
+        if os.path.isfile(pyproject_p):
+            try:
+                text, _, _ = detect_encoding_and_read(pyproject_p, max_bytes=65536)
+                deps = []
+                for line in text.splitlines():
+                    line_s = line.strip()
+                    if line_s.startswith('"') or line_s.startswith("'"):
+                        clean_dep = line_s.strip('"\' ,')
+                        if clean_dep and not clean_dep.startswith("["):
+                            deps.append(clean_dep)
+                project_info["manifests"]["pyproject.toml"] = {
+                    "exists": True,
+                    "sample_dependencies": deps[:15],
+                }
+            except Exception:
+                project_info["manifests"]["pyproject.toml"] = {"exists": True}
+
+        if os.path.isfile(requirements_p):
+            try:
+                text, _, _ = detect_encoding_and_read(requirements_p, max_bytes=65536)
+                reqs = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+                project_info["manifests"]["requirements.txt"] = {
+                    "count": len(reqs),
+                    "dependencies": reqs[:20],
+                }
+            except Exception:
+                project_info["manifests"]["requirements.txt"] = {"exists": True}
+
+        if os.path.isfile(os.path.join(canon_ws, "pytest.ini")) or any("test" in d.lower() for d in project_info["key_directories"]):
+            project_info["test_frameworks"].append("pytest")
+
+        for cand in ["main.py", "app.py", "server.py", "wsgi.py", "manage.py"]:
+            if os.path.isfile(os.path.join(canon_ws, cand)):
+                project_info["entry_points"].append(cand)
+            elif os.path.isfile(os.path.join(canon_ws, "src", cand)):
+                project_info["entry_points"].append(f"src/{cand}")
+
+    # 2. Node.js / JavaScript / TypeScript Detection
+    package_json_p = os.path.join(canon_ws, "package.json")
+    if os.path.isfile(package_json_p):
+        project_info["project_types"].append("node")
+        try:
+            import json as _json
+            text, _, _ = detect_encoding_and_read(package_json_p, max_bytes=65536)
+            pkg = _json.loads(text)
+            project_info["manifests"]["package.json"] = {
+                "name": pkg.get("name"),
+                "version": pkg.get("version"),
+                "main": pkg.get("main"),
+                "scripts": list(pkg.get("scripts", {}).keys()),
+                "dependencies_count": len(pkg.get("dependencies", {})),
+                "devDependencies_count": len(pkg.get("devDependencies", {})),
+            }
+            if pkg.get("main"):
+                project_info["entry_points"].append(pkg.get("main"))
+            if "scripts" in pkg:
+                if "test" in pkg["scripts"]:
+                    project_info["test_frameworks"].append("npm test")
+        except Exception:
+            project_info["manifests"]["package.json"] = {"exists": True}
+
+    # 3. Rust Detection
+    cargo_toml_p = os.path.join(canon_ws, "Cargo.toml")
+    if os.path.isfile(cargo_toml_p):
+        project_info["project_types"].append("rust")
+        project_info["manifests"]["Cargo.toml"] = {"exists": True}
+        if os.path.isfile(os.path.join(canon_ws, "src", "main.rs")):
+            project_info["entry_points"].append("src/main.rs")
+        elif os.path.isfile(os.path.join(canon_ws, "src", "lib.rs")):
+            project_info["entry_points"].append("src/lib.rs")
+
+    agent_audit.log(
+        task_id="",
+        operation="inspect_project_structure",
+        path=canon_ws,
+        status="SUCCESS",
+        details={"project_types": project_info["project_types"]},
+    )
+
+    return ToolResult(
+        success=True,
+        tool_name="inspect_project_structure",
+        path=canon_ws,
+        output=project_info,
+        metadata={"project_types": project_info["project_types"]},
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. Code Relationship & Symbol Reference Tracer
+# ─────────────────────────────────────────────────────────────────────────────
+
+def trace_code_relationships(
+    workspace_path: Optional[str] = None,
+    target_symbol: str = "",
+    target_file: Optional[str] = None,
+) -> ToolResult:
+    """Traces definitions, call sites, and imports for a function, class, or symbol across the workspace."""
+    try:
+        authorized_roots = workspace_registry.get_authorized_workspaces()
+        target_ws = workspace_path or workspace_registry.get_active_workspace()
+        if not target_ws:
+            return ToolResult(
+                success=False,
+                tool_name="trace_code_relationships",
+                error="No authorized workspace set.",
+                error_code="NO_WORKSPACE",
+            )
+        canon_ws = revalidate_path_containment(target_ws, authorized_roots)
+    except SecurityContainmentError as sce:
+        return ToolResult(
+            success=False,
+            tool_name="trace_code_relationships",
+            path=workspace_path or target_ws,
+            error=sce.message,
+            error_code=sce.code,
+        )
+
+    clean_symbol = target_symbol.strip()
+    if not clean_symbol:
+        return ToolResult(
+            success=False,
+            tool_name="trace_code_relationships",
+            error="Target symbol cannot be empty",
+            error_code="INVALID_ARGUMENTS",
+        )
+
+    import ast
+
+    definitions: List[Dict[str, Any]] = []
+    callers: List[Dict[str, Any]] = []
+    imports: List[Dict[str, Any]] = []
+
+    files_to_scan: List[str] = []
+    if target_file:
+        try:
+            canon_tf = revalidate_path_containment(target_file, authorized_roots)
+            if not os.path.exists(canon_tf) or not os.path.isfile(canon_tf):
+                return ToolResult(
+                    success=False,
+                    tool_name="trace_code_relationships",
+                    path=target_file,
+                    error=f"Target file does not exist or is not a file: {target_file}",
+                    error_code="FILE_NOT_FOUND",
+                )
+            files_to_scan.append(canon_tf)
+        except SecurityContainmentError as sce:
+            return ToolResult(
+                success=False,
+                tool_name="trace_code_relationships",
+                path=target_file,
+                error=sce.message,
+                error_code=sce.code,
+            )
+    else:
+        for root, dirs, files in os.walk(canon_ws):
+            dirs[:] = [d for d in dirs if not is_excluded_directory(d)]
+            for file in files:
+                ext = os.path.splitext(file)[1].lower()
+                if ext in (".py", ".js", ".jsx", ".ts", ".tsx"):
+                    files_to_scan.append(os.path.join(root, file))
+                if len(files_to_scan) >= 200:
+                    break
+            if len(files_to_scan) >= 200:
+                break
+
+    for file_path in files_to_scan:
+        rel_path = os.path.relpath(file_path, canon_ws).replace("\\", "/")
+        ext = os.path.splitext(file_path)[1].lower()
+
+        try:
+            content, _, _ = detect_encoding_and_read(file_path, max_bytes=524288)
+        except Exception:
+            continue
+
+        if ext == ".py":
+            try:
+                tree = ast.parse(content, filename=file_path)
+            except SyntaxError:
+                _scan_symbol_regex(content, clean_symbol, rel_path, definitions, callers, imports)
+                continue
+
+            class ASTVisitor(ast.NodeVisitor):
+                def __init__(self):
+                    self.current_function: Optional[str] = None
+                    self.current_class: Optional[str] = None
+
+                def visit_ClassDef(self, node):
+                    prev = self.current_class
+                    self.current_class = node.name
+                    if node.name == clean_symbol:
+                        definitions.append({
+                            "type": "class",
+                            "symbol": node.name,
+                            "file": rel_path,
+                            "line": node.lineno,
+                            "signature": f"class {node.name}",
+                        })
+                    self.generic_visit(node)
+                    self.current_class = prev
+
+                def visit_FunctionDef(self, node):
+                    prev = self.current_function
+                    self.current_function = node.name
+                    if node.name == clean_symbol:
+                        definitions.append({
+                            "type": "function",
+                            "symbol": node.name,
+                            "file": rel_path,
+                            "line": node.lineno,
+                            "enclosing_class": self.current_class,
+                        })
+                    self.generic_visit(node)
+                    self.current_function = prev
+
+                def visit_AsyncFunctionDef(self, node):
+                    self.visit_FunctionDef(node)
+
+                def visit_Call(self, node):
+                    called_name = None
+                    if isinstance(node.func, ast.Name):
+                        called_name = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        called_name = node.func.attr
+
+                    if called_name == clean_symbol:
+                        callers.append({
+                            "symbol": clean_symbol,
+                            "file": rel_path,
+                            "line": node.lineno,
+                            "caller_function": self.current_function or "<module>",
+                            "caller_class": self.current_class,
+                        })
+                    self.generic_visit(node)
+
+                def visit_Import(self, node):
+                    for alias in node.names:
+                        if alias.name == clean_symbol or alias.asname == clean_symbol:
+                            imports.append({
+                                "symbol": clean_symbol,
+                                "file": rel_path,
+                                "line": node.lineno,
+                                "module": alias.name,
+                            })
+
+                def visit_ImportFrom(self, node):
+                    for alias in node.names:
+                        if alias.name == clean_symbol or alias.asname == clean_symbol:
+                            imports.append({
+                                "symbol": clean_symbol,
+                                "file": rel_path,
+                                "line": node.lineno,
+                                "module": node.module or "",
+                            })
+
+            visitor = ASTVisitor()
+            visitor.visit(tree)
+
+        elif ext in (".js", ".jsx", ".ts", ".tsx"):
+            _scan_symbol_regex(content, clean_symbol, rel_path, definitions, callers, imports)
+
+    res_summary = {
+        "symbol": clean_symbol,
+        "definitions_count": len(definitions),
+        "callers_count": len(callers),
+        "imports_count": len(imports),
+        "definitions": definitions,
+        "callers": callers,
+        "imports": imports,
+    }
+
+    return ToolResult(
+        success=True,
+        tool_name="trace_code_relationships",
+        path=canon_ws,
+        output=res_summary,
+        metadata={"definitions_count": len(definitions), "callers_count": len(callers)},
+    )
+
+
+def _scan_symbol_regex(
+    content: str,
+    symbol: str,
+    rel_path: str,
+    definitions: List[Dict[str, Any]],
+    callers: List[Dict[str, Any]],
+    imports: List[Dict[str, Any]],
+) -> None:
+    lines = content.splitlines()
+    def_pat = re.compile(rf"\b(function|def|class|const|let|var)\s+{re.escape(symbol)}\b")
+    call_pat = re.compile(rf"\b{re.escape(symbol)}\s*\(")
+    import_pat = re.compile(rf"\b(import|from)\b.*?\b{re.escape(symbol)}\b")
+
+    for idx, line in enumerate(lines, 1):
+        if def_pat.search(line):
+            definitions.append({
+                "type": "definition",
+                "symbol": symbol,
+                "file": rel_path,
+                "line": idx,
+                "snippet": line.strip()[:100],
+            })
+        elif call_pat.search(line):
+            callers.append({
+                "symbol": symbol,
+                "file": rel_path,
+                "line": idx,
+                "snippet": line.strip()[:100],
+            })
+        elif import_pat.search(line):
+            imports.append({
+                "symbol": symbol,
+                "file": rel_path,
+                "line": idx,
+                "snippet": line.strip()[:100],
+            })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. Governed Data Engine Integration
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _sanitize_for_json(obj: Any) -> Any:
+    """Recursively converts NaN, Infinity, and -Infinity floats to None to ensure standard JSON compliance."""
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    elif isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [_sanitize_for_json(v) for v in obj]
+    elif isinstance(obj, tuple):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+def analyze_dataset(
+    path: str,
+    operation: str = "profile",
+    query: Optional[str] = None,
+) -> ToolResult:
+    """Loads an authorized tabular dataset (.csv, .tsv, .parquet, .xlsx, .json) source-native
+    to profile its quality, inspect columns, or run analytical queries through DataPilot's data engine.
+    """
+    try:
+        decision = enforce_operation_permission(AgentAction.READ, target_path=path)
+        resolved_path = decision.resolved_path
+        revalidate_path_containment(resolved_path, workspace_registry.get_authorized_workspaces())
+
+        if not os.path.exists(resolved_path) or not os.path.isfile(resolved_path):
+            return ToolResult(
+                success=False,
+                tool_name="analyze_dataset",
+                path=resolved_path,
+                error=f"Dataset file does not exist: {path}",
+                error_code="PATH_NOT_FOUND",
+            )
+
+        from backend.api.datasets import connect_local_dataset, compute_profile_summary
+        entry, df_loaded, _ = connect_local_dataset(resolved_path)
+
+        profile = compute_profile_summary(df_loaded, entry.dataset_id, entry.name)
+
+        clean_op = (operation or "").strip().lower()
+        analytical_result = None
+
+        needs_analytical_orchestration = False
+        if query:
+            q_lower = query.strip().lower()
+            analytical_keywords = ["calculate", "average", "avg", "sum", "mean", "median", "filter", "where", "group", "forecast", "predict", "trend", "correlate", "distribution"]
+            is_pure_visual = any(q_lower.startswith(v) for v in ["plot ", "chart ", "graph ", "visualize "]) and not any(k in q_lower for k in analytical_keywords)
+            if not is_pure_visual:
+                needs_analytical_orchestration = True
+        elif clean_op and clean_op not in ("profile", "inspect", "summary"):
+            needs_analytical_orchestration = True
+
+        if needs_analytical_orchestration:
+            try:
+                from modules.query_orchestrator import QueryOrchestrator
+                ds_res = QueryOrchestrator.process_query(
+                    query_raw=query or operation,
+                    df=df_loaded.copy(deep=True),
+                    context={"dataset_id": entry.dataset_id, "file_path": resolved_path},
+                )
+                existing_plotly = (ds_res.result or {}).get("plotly_spec")
+                plot_img = (ds_res.result or {}).get("plot_image")
+                analytical_result = {
+                    "status": ds_res.status,
+                    "response": (ds_res.result or {}).get("response") or (ds_res.result or {}).get("answer"),
+                    "data": (ds_res.result or {}).get("data"),
+                    "code": (ds_res.result or {}).get("code"),
+                    "plotly_spec": existing_plotly,
+                    "plot_image": plot_img,
+                }
+            except Exception as q_err:
+                analytical_result = {"status": "PARTIAL", "error": str(q_err)}
+
+        # Dynamically build visualization spec if visual intent or chart data is present
+        from backend.agent.visualization import build_visualization_spec
+        active_query = query or (operation if clean_op not in ("profile", "inspect", "summary") else None)
+        extracted_records = None
+        if analytical_result and isinstance(analytical_result.get("data"), dict):
+            extracted_records = analytical_result["data"].get("records")
+        elif analytical_result and isinstance(analytical_result.get("data"), list):
+            extracted_records = analytical_result["data"]
+
+        viz_spec = build_visualization_spec(
+            query=active_query,
+            df=df_loaded,
+            records=extracted_records,
+            source_dataset=resolved_path,
+            dataset_id=entry.dataset_id,
+            existing_plotly_spec=(analytical_result or {}).get("plotly_spec") if analytical_result else None,
+        )
+
+        if viz_spec is not None:
+            if analytical_result is None:
+                analytical_result = {
+                    "status": "SUCCEEDED" if viz_spec.is_valid else "FAILED",
+                    "response": viz_spec.title,
+                    "data": {"records": viz_spec.data_points},
+                    "code": None,
+                    "plotly_spec": viz_spec.plotly_spec,
+                    "plot_image": None,
+                    "visualization": viz_spec.model_dump(),
+                }
+            else:
+                analytical_result["visualization"] = viz_spec.model_dump()
+                if not analytical_result.get("plotly_spec") and viz_spec.plotly_spec:
+                    analytical_result["plotly_spec"] = viz_spec.plotly_spec
+        elif analytical_result is not None:
+            analytical_result["visualization"] = None
+
+        result_payload = {
+            "dataset_id": entry.dataset_id,
+            "file_path": resolved_path,
+            "row_count": profile["row_count"],
+            "column_count": profile["column_count"],
+            "columns": profile["columns"],
+            "missing_cells": profile["missing_cells"],
+            "missing_percentage": profile["missing_percentage"],
+            "duplicate_rows": profile["duplicate_rows"],
+            "duplicate_percentage": profile["duplicate_percentage"],
+            "schema_status": profile["schema_status"],
+            "analytical_result": analytical_result,
+        }
+
+        agent_audit.log(
+            task_id="tool_exec",
+            operation="analyze_dataset",
+            path=resolved_path,
+            status="SUCCESS",
+            details={"rows": profile["row_count"], "cols": profile["column_count"]},
+        )
+
+        return ToolResult(
+            success=True,
+            tool_name="analyze_dataset",
+            path=resolved_path,
+            output=_sanitize_for_json(result_payload),
+        )
+    except PermissionDeniedError as pde:
+        return ToolResult(
+            success=False,
+            tool_name="analyze_dataset",
+            path=path,
+            error=pde.message,
+            error_code=pde.code,
+            metadata={"requires_approval": pde.requires_approval},
+        )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="analyze_dataset",
+            path=path,
+            error=str(exc),
+            error_code="DATASET_ANALYSIS_FAILED",
+        )

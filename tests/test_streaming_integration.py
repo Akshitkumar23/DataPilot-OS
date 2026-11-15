@@ -29,10 +29,17 @@ from backend.main import app
 def client() -> Generator[TestClient, None, None]:
     """TestClient fixture with auth token set."""
     token = "test-token-phase-10"
+    old_token = os.environ.get("DATAPILOT_API_TOKEN")
     os.environ["DATAPILOT_API_TOKEN"] = token
-    with TestClient(app) as test_client:
-        test_client.headers.update({"Authorization": f"Bearer {token}"})
-        yield test_client
+    try:
+        with TestClient(app) as test_client:
+            test_client.headers.update({"Authorization": f"Bearer {token}"})
+            yield test_client
+    finally:
+        if old_token is not None:
+            os.environ["DATAPILOT_API_TOKEN"] = old_token
+        else:
+            os.environ.pop("DATAPILOT_API_TOKEN", None)
 
 
 @pytest.fixture(scope="module")

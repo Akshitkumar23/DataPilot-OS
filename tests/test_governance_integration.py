@@ -299,35 +299,42 @@ def test_dataset_auto_masking_via_environment_flag():
     Verifies that enabling DATAPILOT_AUTO_MASK_PII=1 causes compute_profile_summary
     to automatically tokenize PII columns in dataset_registry.
     """
+    old_mask = os.environ.get("DATAPILOT_AUTO_MASK_PII")
     os.environ["DATAPILOT_AUTO_MASK_PII"] = "1"
-    df = pd.DataFrame({
-        "contact_email": ["alice@vault.org", "bob@vault.org", "charlie@vault.org"],
-        "metric_score": [95, 88, 76],
-    })
-    entry = DatasetEntry(
-        dataset_id="ds_auto_mask",
-        name="Auto Mask Test",
-        file_path="memory://auto_mask.csv",
-        format="csv",
-        row_count=3,
-        column_count=2,
-        knowledge_model={},
-        loaded_at="2026-11-15T00:00:00Z",
-        file_hash="mock_auto_mask_hash_456",
-    )
-    dataset_registry.register("ds_auto_mask", entry)
-    dataset_registry.update_dataframe("ds_auto_mask", df)
+    try:
+        df = pd.DataFrame({
+            "contact_email": ["alice@vault.org", "bob@vault.org", "charlie@vault.org"],
+            "metric_score": [95, 88, 76],
+        })
+        entry = DatasetEntry(
+            dataset_id="ds_auto_mask",
+            name="Auto Mask Test",
+            file_path="memory://auto_mask.csv",
+            format="csv",
+            row_count=3,
+            column_count=2,
+            knowledge_model={},
+            loaded_at="2026-11-15T00:00:00Z",
+            file_hash="mock_auto_mask_hash_456",
+        )
+        dataset_registry.register("ds_auto_mask", entry)
+        dataset_registry.update_dataframe("ds_auto_mask", df)
 
-    compute_profile_summary(df, "ds_auto_mask", "Auto Mask Test")
+        compute_profile_summary(df, "ds_auto_mask", "Auto Mask Test")
 
-    masked_df = dataset_registry.get_dataframe("ds_auto_mask")
-    assert masked_df is not None
-    # All emails must be converted to PII_EMAIL_ tokens
-    for val in masked_df["contact_email"]:
-        assert str(val).startswith("PII_EMAIL_")
-        assert "@" not in str(val)
-    # Metric score must remain untouched numeric integers
-    assert list(masked_df["metric_score"]) == [95, 88, 76]
+        masked_df = dataset_registry.get_dataframe("ds_auto_mask")
+        assert masked_df is not None
+        # All emails must be converted to PII_EMAIL_ tokens
+        for val in masked_df["contact_email"]:
+            assert str(val).startswith("PII_EMAIL_")
+            assert "@" not in str(val)
+        # Metric score must remain untouched numeric integers
+        assert list(masked_df["metric_score"]) == [95, 88, 76]
+    finally:
+        if old_mask is not None:
+            os.environ["DATAPILOT_AUTO_MASK_PII"] = old_mask
+        else:
+            os.environ.pop("DATAPILOT_AUTO_MASK_PII", None)
 
 
 # ==============================================================================

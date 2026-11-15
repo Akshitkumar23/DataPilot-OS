@@ -312,7 +312,12 @@ class MemoryGuard:
         max_allowed_in_memory = int(available_ram * ratio)
 
         # Strategy decision
-        if estimated_in_memory_bytes > max_allowed_in_memory or mem_status.pressure_detected:
+        # Stream if estimated size exceeds the allowed RAM threshold, or if system is under severe pressure
+        # and the dataset is larger than trivial size (>5MB) or cannot safely fit.
+        needs_streaming = (estimated_in_memory_bytes > max_allowed_in_memory) or (
+            mem_status.pressure_detected and estimated_in_memory_bytes > min(5 * 1024 * 1024, max_allowed_in_memory)
+        )
+        if needs_streaming:
             if fmt in ("parquet", "pq"):
                 strategy = IngestStrategy.STREAMING_PARQUET
                 reason = (

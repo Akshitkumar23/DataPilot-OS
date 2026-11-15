@@ -42,6 +42,9 @@ class TaskOrchestrator:
         has_approval_needed = any(s.requires_approval and s.status == "PENDING" for s in plan.steps)
         if has_approval_needed:
             plan.status = "AWAITING_APPROVAL"
+            for s in plan.steps:
+                if s.requires_approval and s.status == "PENDING":
+                    s.status = "AWAITING_APPROVAL"
         return plan
 
     def get_task(self, task_id: str) -> Optional[WorkspaceTaskPlan]:
@@ -58,6 +61,9 @@ class TaskOrchestrator:
             plan.error = plan.clarification_needed or "Task requires clarification before execution."
             return plan
 
+        if plan.summary.get("is_adaptive") and not plan.steps:
+            return plan
+
         plan.status = "EXECUTING"
         files_inspected = set(plan.summary.get("files_inspected", []))
         files_changed = set(plan.summary.get("files_changed", []))
@@ -65,7 +71,7 @@ class TaskOrchestrator:
         unresolved_errors = list(plan.summary.get("unresolved_errors", []))
 
         for step in plan.steps:
-            if step.status in ("SUCCEEDED", "SKIPPED", "CANCELLED"):
+            if step.status in ("SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"):
                 continue
 
             # If step requires approval and hasn't been approved yet, pause
@@ -101,6 +107,42 @@ class TaskOrchestrator:
             if res.success:
                 step.status = "SUCCEEDED"
                 step.result = res.output
+                try:
+                    from backend.agent.coordinator import unified_task_coordinator
+                    from backend.agent.evidence import EvidenceConfidence
+                    ledger = unified_task_coordinator.get_ledger(plan.task_id, trace_id=getattr(plan, "trace_id", None))
+                    proposed_p = step.arguments.get("path") or step.arguments.get("workspace_path") or step.arguments.get("cwd")
+                    obs_payload = {
+                        "step_id": step.step_id,
+                        "result": step.result,
+                        "authorized_root": workspace_registry.get_active_workspace(),
+                        "proposed_path": proposed_p,
+                        "resolved_path": res.path,
+                    }
+                    ledger.record(
+                        fact_type=f"tool_{step.tool_name}",
+                        domain="WORKSPACE",
+                        source=str(res.path or proposed_p or step.arguments.get("command") or step.tool_name),
+                        observed_data=obs_payload,
+                        confidence=EvidenceConfidence.OBSERVED,
+                        step_id=step.step_id,
+                        trace_id=getattr(plan, "trace_id", None),
+                    )
+                except Exception as e:
+                    print("LEDGER EXCEPTION:", repr(e))
+                agent_audit.log(
+                    task_id=plan.task_id,
+                    trace_id=getattr(plan, "trace_id", None),
+                    step_id=step.step_id,
+                    operation=f"execute_tool_{step.tool_name}",
+                    status="SUCCESS",
+                    details={
+                        "tool_name": step.tool_name,
+                        "arguments": step.arguments,
+                        "resolved_path": res.path,
+                        "result": step.result,
+                    },
+                )
                 if category == ToolCategory.READ_ONLY:
                     if res.path:
                         files_inspected.add(res.path)
@@ -118,19 +160,90 @@ class TaskOrchestrator:
                     })
             else:
                 step.status = "FAILED"
+                step.result = res.output
                 step.error = res.error or res.error_code
+                try:
+                    from backend.agent.coordinator import unified_task_coordinator
+                    from backend.agent.evidence import EvidenceConfidence
+                    ledger = unified_task_coordinator.get_ledger(plan.task_id, trace_id=getattr(plan, "trace_id", None))
+                    proposed_p = step.arguments.get("path") or step.arguments.get("workspace_path") or step.arguments.get("cwd")
+                    obs_payload = {
+                        "step_id": step.step_id,
+                        "error": step.error,
+                        "result": step.result,
+                        "authorized_root": workspace_registry.get_active_workspace(),
+                        "proposed_path": proposed_p,
+                        "resolved_path": res.path,
+                    }
+                    ledger.record(
+                        fact_type=f"tool_failure_{step.tool_name}",
+                        domain="WORKSPACE",
+                        source=str(res.path or proposed_p or step.arguments.get("command") or step.tool_name),
+                        observed_data=obs_payload,
+                        confidence=EvidenceConfidence.OBSERVED,
+                        step_id=step.step_id,
+                        trace_id=getattr(plan, "trace_id", None),
+                    )
+                except Exception as e:
+                    print("LEDGER EXCEPTION:", repr(e))
+                agent_audit.log(
+                    task_id=plan.task_id,
+                    trace_id=getattr(plan, "trace_id", None),
+                    step_id=step.step_id,
+                    operation=f"execute_tool_{step.tool_name}",
+                    status="FAILED",
+                    details={
+                        "tool_name": step.tool_name,
+                        "arguments": step.arguments,
+                        "resolved_path": res.path,
+                        "error": step.error,
+                        "result": step.result,
+                    },
+                )
+                if category == ToolCategory.EXECUTE_COMMAND and res.output:
+                    commands_executed.append({
+                        "command": args.get("command"),
+                        "exit_code": (res.output or {}).get("exit_code"),
+                        "duration_ms": (res.output or {}).get("duration_ms"),
+                    })
                 unresolved_errors.append(f"Step {step.step_id} ({tool_name}) failed: {step.error}")
+                if plan.summary.get("is_adaptive"):
+                    # In adaptive mode, an intermediate step failure is an observation for the model.
+                    # Stop executing remaining speculative steps and yield back to the adaptive loop.
+                    self._update_summary(plan, files_inspected, files_changed, commands_executed, unresolved_errors)
+                    return plan
+
                 plan.status = "FAILED"
                 plan.error = step.error
                 self._update_summary(plan, files_inspected, files_changed, commands_executed, unresolved_errors)
                 return plan
 
+        # In adaptive loop, verification is handled at the TASK_COMPLETE loop termination gate
+        if plan.summary.get("is_adaptive"):
+            self._update_summary(plan, files_inspected, files_changed, commands_executed, unresolved_errors)
+            return plan
+
         # Run verification checks if steps succeeded
         checks_passed = []
         if plan.verification_criteria:
             plan.status = "VERIFYING"
-            v_res = tools.run_verification(task_id, plan.verification_criteria)
+            v_res = tools.run_verification(task_id, plan.verification_criteria, trace_id=getattr(plan, "trace_id", None))
             checks_passed = (v_res.output or {}).get("checks", [])
+            try:
+                from backend.agent.coordinator import unified_task_coordinator
+                from backend.agent.evidence import EvidenceConfidence
+                ledger = unified_task_coordinator.get_ledger(plan.task_id, trace_id=getattr(plan, "trace_id", None))
+                for chk in checks_passed:
+                    ledger.record(
+                        fact_type="verification_assertion",
+                        domain="WORKSPACE",
+                        source=chk.get("description", "verification"),
+                        observed_data=chk,
+                        confidence=EvidenceConfidence.OBSERVED,
+                        trace_id=getattr(plan, "trace_id", None),
+                    )
+            except Exception:
+                pass
             if not v_res.success:
                 failures = [c for c in (v_res.output or {}).get("checks", []) if not c.get("passed")]
                 repair_attempts = plan.summary.get("repair_attempts", 0)
@@ -164,6 +277,170 @@ class TaskOrchestrator:
         self._update_summary(plan, files_inspected, files_changed, commands_executed, unresolved_errors, checks_passed)
         return plan
 
+    def execute_agent_loop(self, task_id: str, max_turns: Optional[int] = None) -> WorkspaceTaskPlan:
+        """Executes an adaptive model-driven agent loop.
+        The agent iteratively:
+        1. Executes pending steps or asks the configured LLM to choose the next action based on observed evidence.
+        2. Validates the action against tool registry and security boundaries.
+        3. Pauses at approval gates for write/command operations under REVIEW policy.
+        4. Executes approved / read-only tools and records immutable evidence into EvidenceLedger.
+        5. Repeats until model decides TASK_COMPLETE, NEEDS_CLARIFICATION, approval pause, or turn limit reached.
+        6. Independently verifies the final state against verification criteria.
+        """
+        plan = self._tasks.get(task_id)
+        if not plan:
+            raise ValueError(f"Task '{task_id}' not found.")
+
+        if plan.is_ambiguous or plan.status == "NEEDS_CLARIFICATION":
+            plan.status = "NEEDS_CLARIFICATION"
+            plan.error = plan.clarification_needed or "Task requires clarification before execution."
+            return plan
+
+        plan.summary["is_adaptive"] = True
+        turn_budget = max_turns or plan.summary.get("turn_budget") or agent_config.MAX_AGENT_TURNS
+        plan.summary["turn_budget"] = turn_budget
+        turns_executed = plan.summary.get("turns_executed", 0)
+
+        # 1. Execute any currently pending steps first
+        plan = self.execute_task(task_id)
+        if plan.status in ("AWAITING_APPROVAL", "NEEDS_CLARIFICATION", "CANCELLED"):
+            return plan
+        if plan.status == "FAILED" and not plan.summary.get("is_adaptive"):
+            return plan
+
+        # 2. Enter model-driven adaptive loop
+        import backend.agent.planner as planner_module
+
+        while turns_executed < turn_budget:
+            turns_executed += 1
+            plan.summary["turns_executed"] = turns_executed
+
+            # Mark any unexecuted speculative steps from an initial plan as SKIPPED
+            for st in plan.steps:
+                if st.status == "PENDING":
+                    st.status = "SKIPPED"
+
+            try:
+                decision = planner_module.decide_next_action(plan, plan.steps)
+            except Exception as exc:
+                err_msg = getattr(exc, "message", str(exc))
+                plan.status = "FAILED"
+                plan.error = err_msg
+                plan.summary.setdefault("unresolved_errors", []).append(f"Model decision failed: {err_msg}")
+                agent_audit.log(
+                    task_id=plan.task_id,
+                    trace_id=getattr(plan, "trace_id", None),
+                    operation="decide_next_action",
+                    status="FAILED",
+                    details={"error": err_msg},
+                )
+                return plan
+
+            action_type = decision.get("action_type", "TASK_COMPLETE")
+
+            if action_type == "TASK_COMPLETE":
+                if decision.get("final_summary"):
+                    plan.summary["final_summary"] = decision["final_summary"]
+                if decision.get("verification_criteria"):
+                    existing_crit = plan.verification_criteria or []
+                    for c in decision["verification_criteria"]:
+                        if c not in existing_crit:
+                            existing_crit.append(c)
+                    plan.verification_criteria = existing_crit
+
+                # Run independent verification against all criteria
+                if plan.verification_criteria:
+                    v_res = tools.run_verification(task_id, plan.verification_criteria, trace_id=getattr(plan, "trace_id", None))
+                    try:
+                        from backend.agent.coordinator import unified_task_coordinator
+                        from backend.agent.evidence import EvidenceConfidence
+                        ledger = unified_task_coordinator.get_ledger(plan.task_id, trace_id=getattr(plan, "trace_id", None))
+                        for chk in (v_res.output or {}).get("checks", []):
+                            ledger.record(
+                                fact_type="verification_assertion",
+                                domain="WORKSPACE",
+                                source=chk.get("description", "verification"),
+                                observed_data=chk,
+                                confidence=EvidenceConfidence.OBSERVED,
+                                trace_id=getattr(plan, "trace_id", None),
+                            )
+                    except Exception:
+                        pass
+                    if not v_res.success:
+                        failed_details = [
+                            c.get("error") or c.get("description")
+                            for c in (v_res.output or {}).get("checks", [])
+                            if not c.get("passed", True)
+                        ]
+                        repair_attempts = plan.summary.get("repair_attempts", 0)
+                        if repair_attempts < agent_config.MAX_REPAIR_ATTEMPTS and turns_executed < turn_budget:
+                            plan.summary["repair_attempts"] = repair_attempts + 1
+                            v_step = TaskStep(
+                                step_id=f"step_verif_{len(plan.steps) + 1}_{uuid.uuid4().hex[:4]}",
+                                tool_name="verification_failure",
+                                arguments={"failed_checks": failed_details},
+                                explanation="Independent verification checks failed",
+                                status="FAILED",
+                                error="; ".join(failed_details),
+                            )
+                            plan.steps.append(v_step)
+                            continue
+                        else:
+                            plan.status = "FAILED"
+                            plan.error = "Final verification checks failed."
+                            plan.summary.setdefault("unresolved_errors", []).extend(
+                                [f"Verification failure: {d}" for d in failed_details if d]
+                            )
+                    else:
+                        plan.status = "COMPLETED"
+                else:
+                    plan.status = "COMPLETED"
+                break
+
+            if action_type == "NEEDS_CLARIFICATION":
+                plan.status = "NEEDS_CLARIFICATION"
+                plan.clarification_needed = decision.get("clarification_needed") or "The model requested clarification."
+                return plan
+
+            if action_type == "EXECUTE_TOOL":
+                tool_name = decision.get("tool_name")
+                raw_args = decision.get("arguments", {})
+                explanation = decision.get("explanation", "")
+
+                if not agent_tool_registry.is_valid_tool(tool_name):
+                    plan.summary["final_summary"] = decision.get("final_summary") or "Model concluded tasks."
+                    break
+
+                from backend.agent.planner import _prepare_step_arguments
+                args = _prepare_step_arguments(tool_name, raw_args, plan.workspace_path)
+
+                policy = workspace_registry.get_policy()
+                requires_approval = agent_tool_registry.evaluate_step_approval(tool_name, policy)
+
+                new_step = TaskStep(
+                    step_id=f"step_{len(plan.steps) + 1}_{uuid.uuid4().hex[:4]}",
+                    tool_name=tool_name,
+                    arguments=args,
+                    explanation=explanation,
+                    requires_approval=requires_approval,
+                    status="AWAITING_APPROVAL" if requires_approval else "PENDING",
+                )
+                plan.steps.append(new_step)
+
+                # Resume execution through execute_task to handle approval and rollback backups
+                plan = self.execute_task(task_id)
+                if plan.status in ("AWAITING_APPROVAL", "CANCELLED"):
+                    return plan
+
+        if turns_executed >= turn_budget and plan.status not in ("COMPLETED", "AWAITING_APPROVAL"):
+            logger.warning(f"Task {task_id}: Agent reached max turn budget ({turn_budget}).")
+            plan.summary["turn_limit_reached"] = True
+            plan.status = "FAILED"
+            if not plan.error:
+                plan.error = f"Agent reached max turn budget ({turn_budget}) without completing task."
+
+        return plan
+
     def approve_step(self, task_id: str, step_id: str) -> WorkspaceTaskPlan:
         """Approves a pending step by generating and consuming a valid approval token, then resuming execution."""
         plan = self._tasks.get(task_id)
@@ -185,7 +462,18 @@ class TaskOrchestrator:
         target_step.requires_approval = False
         target_step.status = "PENDING"
 
+        agent_audit.log(
+            task_id=task_id,
+            trace_id=getattr(plan, "trace_id", None),
+            step_id=step_id,
+            operation="approve_step",
+            approval_status="APPROVED",
+            status="SUCCESS",
+        )
+
         # Resume task execution
+        if plan.summary.get("is_adaptive"):
+            return self.execute_agent_loop(task_id)
         return self.execute_task(task_id)
 
     def reject_step(self, task_id: str, step_id: str, reason: str = "") -> WorkspaceTaskPlan:
@@ -208,6 +496,8 @@ class TaskOrchestrator:
 
         agent_audit.log(
             task_id=task_id,
+            trace_id=getattr(plan, "trace_id", None),
+            step_id=step_id,
             operation="reject_step",
             approval_status="REJECTED",
             status="HALTED",
@@ -229,11 +519,17 @@ class TaskOrchestrator:
 
         plan.status = "CANCELLED"
         plan.error = "Task cancelled by user."
-        agent_audit.log(task_id=task_id, operation="cancel_task", status="CANCELLED")
+        agent_audit.log(
+            task_id=task_id,
+            trace_id=getattr(plan, "trace_id", None),
+            operation="cancel_task",
+            status="CANCELLED",
+        )
         return plan
 
     def rollback_task(self, task_id: str) -> bool:
         """Rolls back filesystem changes made during this task using captured backups."""
+        plan = self._tasks.get(task_id)
         backups = self._backups.get(task_id)
         if not backups:
             return False
@@ -255,6 +551,7 @@ class TaskOrchestrator:
 
         agent_audit.log(
             task_id=task_id,
+            trace_id=getattr(plan, "trace_id", None) if plan else None,
             operation="rollback_task",
             status="SUCCESS" if rolled_back else "FAILED",
         )
@@ -273,14 +570,14 @@ class TaskOrchestrator:
         unresolved_errors: list,
         checks_passed: list = None,
     ) -> None:
-        plan.summary = {
+        plan.summary.update({
             "files_inspected": sorted(list(files_inspected)),
             "files_changed": sorted(list(files_changed)),
             "commands_executed": commands_executed,
             "checks_passed": checks_passed or plan.summary.get("checks_passed", []),
             "unresolved_errors": unresolved_errors,
             "repair_attempts": plan.summary.get("repair_attempts", 0),
-        }
+        })
 
 
 # Singleton orchestrator

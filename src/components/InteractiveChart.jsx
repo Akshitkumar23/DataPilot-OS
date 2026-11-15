@@ -242,7 +242,7 @@ export default function InteractiveChart({
   }
 
   return (
-    <div ref={containerRef} style={{ background: '#0c101d', border: '1px solid #1e293b', borderRadius: 8, padding: 12, display: 'flex', flexDirection: 'column', gap: 10, position: 'relative' }}>
+    <div ref={containerRef} data-testid="interactive-chart-container" className="interactive-chart-container" style={{ background: '#0c101d', border: '1px solid #1e293b', borderRadius: 8, padding: 12, display: 'flex', flexDirection: 'column', gap: 10, position: 'relative' }}>
       {/* Header bar with controls */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <span style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -342,6 +342,8 @@ export default function InteractiveChart({
       {/* SVG Vector Canvas */}
       <div style={{ overflow: 'hidden', position: 'relative', width: '100%', minHeight: height }}>
         <svg
+          data-testid="interactive-chart-svg"
+          className="interactive-chart-svg"
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           style={{ width: '100%', height: height, display: 'block' }}
           onMouseLeave={() => setHoveredPoint(null)}
@@ -463,6 +465,8 @@ export default function InteractiveChart({
                     return (
                       <rect
                         key={i}
+                        data-testid="chart-bar"
+                        className="chart-bar-rect"
                         x={px}
                         y={topY}
                         width={barWidth}
@@ -537,6 +541,8 @@ export default function InteractiveChart({
                   {isMarkers && points.map((p, i) => (
                     <circle
                       key={i}
+                      data-testid="chart-point"
+                      className="chart-point-circle"
                       cx={p.px}
                       cy={p.py}
                       r={hoveredPoint?.x === p.x && hoveredPoint?.series === trace.id ? 5 : 3}

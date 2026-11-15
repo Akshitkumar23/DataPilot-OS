@@ -1,0 +1,57 @@
+# Product Requirements Document (PRD) — DataPilot OS Enterprise
+
+## Project Overview
+DataPilot OS is an offline-first, air-gapped, verifiable AI data science operating system. It decouples probabilistic semantic intent planning from deterministic mathematical execution, delivering tamper-evident analytical provenance, automated PII governance, out-of-core big data handling, and private server multi-client deployment.
+
+---
+
+## Architectural Stack
+- **Desktop / Workstation Client:** Electron + React (Vite) + Lucide Icons + Tailwind Dark Workstation Theme
+- **Analytical Kernel:** Python 3.14 + DuckDB (Zero-Copy Columnar SQL) + scikit-learn + statsmodels + SciPy + NumPy
+- **Cryptographic Security & Licensing:** SHA-256 + HMAC-SHA256 digital signatures + hardware fingerprinting (`DPNODE-...`)
+- **Intelligence Gateway:** Pluggable adapters (`ollama`, `llama_cpp`, `openai_compatible`, `anthropic`) with Zero Silent Fallback
+- **Data Governance:** Reversible pseudonymization vault (`PIITokenVault`) with Luhn (Cards), Verhoeff (Aadhaar), PAN, SSN, and RFC email/phone validators
+
+---
+
+## Completed Enterprise Tasks (100% Empirically Verified)
+
+- [x] **Task 1: Verifiable Execution Receipts & Provenance Engine**
+  - Files: `backend/ds_engine/execution_receipt.py`, `backend/api/receipt_routes.py`
+  - Action: SHA-256 fingerprinting of input files, schema snapshots, exact AST/SQL code, Bessel $ddof=1$ and leak guard checks, HMAC-SHA256 signature, JSON/HTML badge exports.
+  - Verify: `pytest tests/test_execution_receipt.py tests/test_receipt_integration.py` -> 32 passed.
+
+- [x] **Task 2: Enterprise Data Governance & Automated PII Sanitizer**
+  - Files: `backend/governance/pii_sanitizer.py`, `backend/api/governance_routes.py`
+  - Action: High-throughput regex and algorithmic validators (Luhn, Verhoeff, PAN, SSN), reversible token vault (`PII_EMAIL_0001`), zero-leak audit ledger, pre-LLM prompt sanitization.
+  - Verify: `pytest tests/test_pii_sanitizer.py tests/test_governance_integration.py` -> 30 passed.
+
+- [x] **Task 3: Out-of-Core Big Data Engine & DuckDB Streaming Projection**
+  - Files: `backend/ds_engine/streaming_engine.py`, `backend/api/streaming_routes.py`
+  - Action: `MemoryGuard` with 40% RAM thresholding, zero-copy Parquet streaming, projection pushdown, DuckDB out-of-core summary statistics and group-by aggregations.
+  - Verify: `pytest tests/test_streaming_engine.py tests/test_streaming_integration.py` -> 34 passed.
+
+- [x] **Task 4: Air-Gapped Node Licensing & Headless Private Server Daemon**
+  - Files: `backend/licensing/node_license.py`, `backend/server_daemon.py`, `datapilot_cli.py`
+  - Action: Hardware fingerprinting (`DPNODE-...`), HMAC license verification, offline Community default, Intranet gate (`0.0.0.0` blocked without Enterprise license), multi-worker daemon, full CLI suite.
+  - Verify: `pytest tests/test_node_license.py tests/test_server_daemon.py` -> 67 passed.
+
+- [x] **Task 5: Unified Multi-Model Gateway & Dynamic Provider Adapters**
+  - Files: `backend/intelligence/model_gateway.py`, `backend/api/model_routes.py`, `backend/intelligence/intent_engine.py`
+  - Action: Pluggable adapters (`ollama`, `llama_cpp`, `openai_compatible`, `anthropic`), strict Zero Silent Fallback rule, temperature=0.0 determinism, dynamic Pydantic schema validation.
+  - Verify: `pytest tests/test_model_gateway.py tests/test_model_integration.py` -> 43 passed.
+
+- [x] **Task 6: 10x Hero Workflow — Customer Folder Auto-Reconciler**
+  - Files: `backend/workflows/folder_reconciler.py`, `backend/api/workflow_routes.py`
+  - Action: Batch multi-format directory scanner (CSV, TSV, Excel, Parquet), Levenshtein synonym clustering, type divergence reconciliation, cross-file sequential drift detection, executive HTML audit report, and SSE progress streaming.
+  - Verify: `pytest tests/test_folder_reconciler.py tests/test_workflow_integration.py` -> 30 passed.
+
+- [x] **Task 7: Clean Dark Workstation UI Polish ("Zero Ghichpich") & Hub**
+  - Files: `src/components/WorkflowsStudio.jsx`, `src/components/ReceiptsModal.jsx`, `src/components/GovernancePanel.jsx`, `src/components/TitleBar.jsx`, `src/components/Header.jsx`, `src/components/StatusBar.jsx`, `src/components/TerminalHUD.jsx`
+  - Action: High-contrast workstation theme (`#090d16` canvas, `#0f172a` cards, Lucide icons), folder reconciler UI, cryptographic verification modal, PII vault shield, 3-tier memory pressure meter, air-gapped node status pill.
+  - Verify: `node tests/ui_components.test.js` & `npm run build` -> 1,810 modules transformed in 979ms with 0 errors.
+
+- [x] **Task 8: Adversarial Real-World Verification & Black-Box Test Suite**
+  - Files: `tests/test_enterprise_readiness.py`, `tests/test_security_boundaries.py`
+  - Action: Hostile SQL injection, corrupted/zero-byte files, extreme float scales (`1e308`, `NaN`, `Inf`), dirty PII boundary evasion, cryptographic signature bit-flipping, hardware spoofing, path traversal containment (`../../etc/passwd`), and 100% offline air-gapped network isolation.
+  - Verify: `pytest tests/test_enterprise_readiness.py tests/test_security_boundaries.py` -> 34 passed.

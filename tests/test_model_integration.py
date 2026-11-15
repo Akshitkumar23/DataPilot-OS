@@ -107,8 +107,12 @@ def clean_model_gateway():
 
 @pytest.fixture
 def api_client():
-    """FastAPI TestClient fixture."""
-    return TestClient(app)
+    """FastAPI TestClient fixture with transparent authentication."""
+    client = TestClient(app)
+    token = os.getenv("DATAPILOT_API_TOKEN", "")
+    if token:
+        client.headers.update({"Authorization": f"Bearer {token}"})
+    return client
 
 
 # ---------------------------------------------------------------------------

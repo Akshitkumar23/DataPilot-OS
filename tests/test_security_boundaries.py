@@ -64,8 +64,11 @@ def local_fp() -> str:
 
 @pytest.fixture
 def client() -> Generator[TestClient, None, None]:
-    """FastAPI TestClient for black-box API boundary testing."""
+    """FastAPI TestClient for black-box API boundary testing with transparent authentication."""
+    token = os.getenv("DATAPILOT_API_TOKEN", "")
     with TestClient(app) as test_client:
+        if token:
+            test_client.headers.update({"Authorization": f"Bearer {token}"})
         yield test_client
 
 
