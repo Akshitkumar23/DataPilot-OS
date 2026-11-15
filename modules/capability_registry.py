@@ -327,9 +327,9 @@ class MetricAuditArgs(StrictBaseModel):
     typed filter has been applied.
     """
     metric: str = Field(description="Exact numeric metric column to audit.")
-    filters: List[Union[FilterCondition, Dict[str, Any]]] = Field(
-        min_length=1,
-        description="One or more typed predicates that define the audited subset."
+    filters: Optional[List[Union[FilterCondition, Dict[str, Any]]]] = Field(
+        default=None,
+        description="Optional typed predicates that define the audited subset."
     )
     chart_type: Literal["box", "none"] = Field(
         default="box",
@@ -1072,7 +1072,7 @@ class CapabilityRegistry:
             state["chart_type"] = ChartType(args.chart_type)
             state["arguments"] = args.model_dump(mode="json")
             filters = state.setdefault("filters", [])
-            for raw_filter in args.filters:
+            for raw_filter in (args.filters or []):
                 fs = CommandResolver.normalize_filter_spec(
                     raw_filter.model_dump() if hasattr(raw_filter, "model_dump") else raw_filter
                 )
@@ -1858,7 +1858,7 @@ class CapabilityRegistry:
 
         self.register_tool_spec(ToolSpec(
             name="eda_data",
-            description="Runs automated exploratory data analysis overview and distributions",
+            description="Runs automated exploratory data analysis overview, dataset summary, statistical profile, and distributions across the dataset",
             input_model=EDAArgs,
             objective=AnalysisObjective.DESCRIBE,
             analysis_modes=[AnalysisMode.DESCRIPTIVE],
@@ -1867,7 +1867,7 @@ class CapabilityRegistry:
             compiler_or_driver=eda_driver,
             adapter=adapt_eda,
             result_contract="dataframe",
-            synonyms=["eda", "explore_data"],
+            synonyms=["eda", "explore_data", "summary", "summarize", "overview", "describe", "insights", "profile", "dataset_summary", "data_summary", "about", "batao", "kya_hai"],
             category="eda",
             task_family=TaskFamily.GENERAL_EDA,
             allowed_predecessors=["filter_data", "clean_data"],
@@ -2394,7 +2394,7 @@ class CapabilityRegistry:
             allowed_predecessors=[],
             prerequisites=ToolPrerequisites(),
             planner_always_available=True,
-            planner_without_dataset_only=True,
+            planner_without_dataset_only=False,
             supported_chart_types=["none"],
             completion_policy=CompletionPolicy(
                 allowed_dataset_wide_mode=False,
