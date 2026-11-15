@@ -22,7 +22,18 @@ export default function Header({
   onToggleCollapse,
   theme,
   onToggleTheme,
-  onNavigateHome
+  onNavigateHome,
+  // System status & governance telemetry props
+  modelName,
+  modelStatus,
+  licenseTier,
+  nodeFingerprint,
+  isAirGapped,
+  piiShieldActive,
+  detectedPiiCount,
+  onOpenReceipts,
+  onOpenGovernance,
+  onOpenModelSettings,
 }) {
   return (
     <header className="app-header" style={{ display: 'flex', flexDirection: 'column', flexShrink: 0, width: '100%' }}>
@@ -36,6 +47,16 @@ export default function Header({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onNavigateHome={onNavigateHome}
+        modelName={modelName}
+        modelStatus={modelStatus}
+        licenseTier={licenseTier}
+        nodeFingerprint={nodeFingerprint}
+        isAirGapped={isAirGapped}
+        piiShieldActive={piiShieldActive}
+        detectedPiiCount={detectedPiiCount}
+        onOpenReceipts={onOpenReceipts}
+        onOpenGovernance={onOpenGovernance}
+        onOpenModelSettings={onOpenModelSettings}
       />
       <Ribbon
         activeModule={activeModule}

@@ -968,6 +968,8 @@ function AppContent() {
         theme={theme}
         onToggleTheme={toggleTheme}
         onNavigateHome={() => setActiveModule('home')}
+        onOpenReceipts={() => handleOpenReceiptModal()}
+        onOpenGovernance={() => setActiveModule('governance')}
       />
 
       <Ribbon
