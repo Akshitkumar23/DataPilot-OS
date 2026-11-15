@@ -225,6 +225,28 @@ class SemanticPlanner:
         )
 
     @classmethod
+    def plan_intent(
+        cls,
+        query_raw: str,
+        df: Optional[pd.DataFrame] = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        timeout_sec: float = OLLAMA_TIMEOUT,
+        planner_model: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Public semantic planning entry point with automated PII sanitization.
+        """
+        return cls.extract_semantic_intent(
+            query_raw=query_raw,
+            df=df,
+            conversation_history=conversation_history,
+            context=context,
+            timeout_sec=timeout_sec,
+            planner_model=planner_model,
+        )
+
+    @classmethod
     def extract_semantic_intent(
         cls,
         query_raw: str,
@@ -246,10 +268,40 @@ class SemanticPlanner:
         validation_failures: List[str] = []
         candidate_tool_name: Optional[str] = None
 
-        prompt = render_user_prompt(query_raw, df, conversation_history, context)
+        # Automated Governance: Intercept and sanitize user query before LLM prompt assembly
+        from backend.governance.pii_sanitizer import pii_vault
+        dataset_id = context.get("dataset_id") if context and isinstance(context, dict) else None
+        sanitized_query, query_entries = pii_vault.tokenize_text(
+            query_raw,
+            dataset_id=dataset_id,
+            field="user_query",
+        )
+        if query_entries:
+            logger.info(
+                f"PII_PROMPT_SANITIZED | Replaced {len(query_entries)} PII occurrences in query before LLM prompt dispatch"
+            )
+
+        # Sanitize user conversation history if present
+        sanitized_history = conversation_history
+        if conversation_history:
+            sanitized_history = []
+            for h in conversation_history:
+                h_copy = dict(h)
+                content = h_copy.get("content") or h_copy.get("text") or ""
+                if content:
+                    sanitized_content, _ = pii_vault.tokenize_text(
+                        content, dataset_id=dataset_id, field="conversation_history"
+                    )
+                    if "content" in h_copy:
+                        h_copy["content"] = sanitized_content
+                    if "text" in h_copy:
+                        h_copy["text"] = sanitized_content
+                sanitized_history.append(h_copy)
+
+        prompt = render_user_prompt(sanitized_query, df, sanitized_history, context)
 
         planner_specs = capability_registry.select_planner_tools(
-            query_raw,
+            sanitized_query,
             has_dataset=df is not None,
         )
         available_specs = eligible_tools(capability_registry, df is not None)
@@ -259,7 +311,7 @@ class SemanticPlanner:
         current_prompt = prompt
 
         for attempt in range(1, max_repair_attempts + 2):
-            system_prompt = render_runtime_system(planner_specs, available_specs, query_raw)
+            system_prompt = render_runtime_system(planner_specs, available_specs, sanitized_query)
 
             req = OllamaRequest(
                 prompt=current_prompt,

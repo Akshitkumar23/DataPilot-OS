@@ -6,8 +6,9 @@ Never silently joins datasets. Relationship proposals require user approval.
 import json
 import logging
 import os
+import re
 import shutil
-from typing import List, Optional, Any, Dict
+from typing import List, Optional, Any, Dict, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -150,6 +151,42 @@ def compute_profile_summary(df: pd.DataFrame, dataset_id: str, name: str) -> Dic
             "mixed_columns": [],
         }
 
+    # Automated PII profiling via Enterprise Governance Engine
+    try:
+        from backend.governance.pii_sanitizer import PIIScanner, pii_vault
+        pii_report = PIIScanner.scan_dataframe(df, sample_size=100)
+        pii_profile = {
+            "has_pii": any(r.is_pii_column for r in pii_report.values()),
+            "pii_columns": {
+                col: [t.value for t in r.detected_types]
+                for col, r in pii_report.items()
+                if r.is_pii_column
+            },
+            "column_reports": {
+                col: r.model_dump()
+                for col, r in pii_report.items()
+                if r.is_pii_column
+            },
+        }
+        if os.getenv("DATAPILOT_AUTO_MASK_PII", "0").lower() in ("1", "true", "yes"):
+            try:
+                from backend.core.dataset_registry import dataset_registry
+                sanitized_df, _ = pii_vault.tokenize_dataframe(df, dataset_id=dataset_id)
+                dataset_registry.update_dataframe(dataset_id, sanitized_df)
+            except Exception as mask_err:
+                logger.warning(f"DATAPILOT_AUTO_MASK_PII failed for dataset '{dataset_id}': {mask_err}")
+    except Exception as e:
+        logger.warning(f"PII scanning failed in compute_profile_summary: {e}")
+        pii_profile = {"has_pii": False, "pii_columns": {}, "column_reports": {}}
+
+    try:
+        from backend.core.dataset_registry import dataset_registry
+        entry = dataset_registry.get(dataset_id)
+        if entry and isinstance(entry.knowledge_model, dict):
+            entry.knowledge_model["pii_profile"] = pii_profile
+    except Exception:
+        pass
+
     return {
         "dataset_id": dataset_id,
         "name": name,
@@ -162,20 +199,123 @@ def compute_profile_summary(df: pd.DataFrame, dataset_id: str, name: str) -> Dic
         "duplicate_percentage": duplicate_percentage,
         "schema_status": schema_status,
         "columns": columns_info,
+        "pii_profile": pii_profile,
     }
 
 
-@router.post("/connect")
-def connect_dataset(request: ConnectRequest):
-    """Connect a dataset by file path. Runs full profiling. No silent data modification."""
-    if not DATASET_ENGINE_AVAILABLE:
-        return JSONResponse(status_code=503, content={
-            "error": True, "error_code": "DATASET_ENGINE_UNAVAILABLE",
-            "message": "Dataset engine not loaded.",
-            "required_action": "Check backend/dataset_engine/ modules for import errors."
-        })
+EXTS = r"csv|tsv|xlsx|xls|parquet|pq|json|sqlite|db"
 
-    target_path = request.file_path.strip('"').strip("'").strip()
+# 1. Quoted paths: "C:\My Path\data.csv" or 'D:\data.xlsx'
+QUOTED_PATH_RE = re.compile(
+    r'["\']([^"\'\r\n]+\.(?:' + EXTS + r'))["\']',
+    re.IGNORECASE,
+)
+
+# 2. Windows drive absolute paths: C:\data\sales.csv, d:/files/data.parquet
+WIN_DRIVE_PATH_RE = re.compile(
+    r'\b[A-Za-z]:[\\/][^\s<>:"|?*\r\n]+?\.(?:' + EXTS + r')\b',
+    re.IGNORECASE,
+)
+
+# 3. UNC network paths: \\server\share\data.csv
+UNC_PATH_RE = re.compile(
+    r'\\\\[^\s<>:"|?*\r\n]+?\.(?:' + EXTS + r')\b',
+    re.IGNORECASE,
+)
+
+# 4. POSIX absolute paths: /var/data/sales.csv
+POSIX_ABS_PATH_RE = re.compile(
+    r'(?:^|\s)(/[^\s<>:"|?*\r\n]+?\.(?:' + EXTS + r'))\b',
+    re.IGNORECASE,
+)
+
+# 5. Relative paths with folder separator: data/sales.parquet, sub\test.csv, ../../outside.csv
+REL_PATH_RE = re.compile(
+    r'(?<!\w)(?:(?:\.\.|\.)[\\/]|(?:[\w.-]+[\\/]))+[\w.-]+\.(?:' + EXTS + r')\b',
+    re.IGNORECASE,
+)
+
+# 6. Bare dataset file name: sales.csv
+BARE_FILE_RE = re.compile(
+    r'\b[\w.-]+\.(?:' + EXTS + r')\b',
+    re.IGNORECASE,
+)
+
+
+def extract_dataset_path(prompt: str) -> Optional[Tuple[str, str]]:
+    """
+    Extracts a local dataset path from a natural language prompt or direct path entry.
+    Returns (extracted_path, remaining_query_text) or None if no path is found.
+    """
+    clean_p = prompt.strip() if prompt else ""
+    if not clean_p:
+        return None
+
+    matched_path = None
+    matched_full = None
+
+    # Check in order of specificity
+    m_quoted = QUOTED_PATH_RE.search(clean_p)
+    if m_quoted:
+        matched_path = m_quoted.group(1).strip()
+        matched_full = m_quoted.group(0)
+    else:
+        m_win = WIN_DRIVE_PATH_RE.search(clean_p)
+        if m_win:
+            matched_path = m_win.group(0).strip()
+            matched_full = m_win.group(0)
+        else:
+            m_unc = UNC_PATH_RE.search(clean_p)
+            if m_unc:
+                matched_path = m_unc.group(0).strip()
+                matched_full = m_unc.group(0)
+            else:
+                m_posix = POSIX_ABS_PATH_RE.search(clean_p)
+                if m_posix:
+                    matched_path = m_posix.group(1).strip()
+                    matched_full = m_posix.group(1)
+                else:
+                    m_rel = REL_PATH_RE.search(clean_p)
+                    if m_rel:
+                        matched_path = m_rel.group(0).strip()
+                        matched_full = m_rel.group(0)
+                    else:
+                        m_bare = BARE_FILE_RE.search(clean_p)
+                        if m_bare:
+                            matched_path = m_bare.group(0).strip()
+                            matched_full = m_bare.group(0)
+
+    if not matched_path:
+        return None
+
+    # Remove matched path from prompt to get remaining natural language query
+    rem = clean_p.replace(matched_full, "", 1).strip(" :,-")
+    return matched_path, rem
+
+
+def connect_local_dataset(
+    file_path: str,
+    sheet_name: Optional[str] = None,
+    table_name: Optional[str] = None
+) -> Tuple[Any, pd.DataFrame, Dict[str, Any]]:
+    """
+    Connect a dataset by file path in-place (source-native zero-copy).
+    Runs full profiling without copying to uploads/.
+    Returns (entry: DatasetEntry, df: pd.DataFrame, response_dict: Dict[str, Any]).
+    Raises HTTPException on not found or invalid dataset.
+    """
+    if not DATASET_ENGINE_AVAILABLE:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": True,
+                "error_code": "DATASET_ENGINE_UNAVAILABLE",
+                "message": "Dataset engine not loaded.",
+                "required_action": "Check backend/dataset_engine/ modules for import errors."
+            }
+        )
+
+    target_path = file_path.strip('"').strip("'").strip()
     if not os.path.exists(target_path):
         candidates = [
             os.path.join(os.getcwd(), target_path),
@@ -188,35 +328,47 @@ def connect_dataset(request: ConnectRequest):
                 found = True
                 break
         if not found:
-            return JSONResponse(status_code=404, content={
-                "error": True, "error_code": "DATASET_INVALID",
-                "message": f"File not found: {request.file_path}",
-                "required_action": "Provide a valid file path to an existing dataset file."
-            })
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": True,
+                    "error_code": "DATASET_NOT_FOUND",
+                    "message": f"Dataset file not found: {file_path}",
+                    "required_action": "Provide a valid file path to an existing dataset file."
+                }
+            )
 
     try:
         df, load_result = dataset_loader.load(
             target_path,
-            sheet_name=request.sheet_name,
-            table_name=request.table_name
+            sheet_name=sheet_name,
+            table_name=table_name
         )
     except Exception as load_err:
-        return JSONResponse(status_code=400, content={
-            "error": True, "error_code": "DATASET_INVALID",
-            "message": f"Failed to load dataset: {str(load_err)}",
-            "required_action": "Check the file format and path."
-        })
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "DATASET_INVALID",
+                "message": f"Failed to load dataset: {str(load_err)}",
+                "required_action": "Check the file format and path."
+            }
+        )
 
     if not load_result.success or df is None:
-        return JSONResponse(status_code=400, content={
-            "error": True, "error_code": "DATASET_INVALID",
-            "message": load_result.error or "Failed to load dataset.",
-            "required_action": "Check the file format and try again."
-        })
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "DATASET_INVALID",
+                "message": load_result.error or "Failed to load dataset.",
+                "required_action": "Check the file format and try again."
+            }
+        )
 
-    import hashlib, uuid
+    import uuid
     dataset_id = f"ds_{uuid.uuid4().hex[:8]}"
-    name = os.path.basename(target_path or request.file_path)
+    name = os.path.basename(target_path or file_path)
 
     try:
         knowledge = _profiler.profile(
@@ -229,11 +381,15 @@ def connect_dataset(request: ConnectRequest):
         )
     except Exception as prof_err:
         logger.error(f"Dataset profiling failed: {prof_err}", exc_info=True)
-        return JSONResponse(status_code=500, content={
-            "error": True, "error_code": "DATASET_PROFILE_ERROR",
-            "message": f"Profiling failed: {str(prof_err)}",
-            "required_action": "Inspect dataset for unusual datatypes or corruption."
-        })
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": True,
+                "error_code": "DATASET_PROFILE_ERROR",
+                "message": f"Profiling failed: {str(prof_err)}",
+                "required_action": "Inspect dataset for unusual datatypes or corruption."
+            }
+        )
 
     from backend.core.dataset_registry import DatasetEntry
     is_native = not os.path.abspath(target_path).startswith(os.path.abspath(UPLOAD_DIR))
@@ -258,6 +414,7 @@ def connect_dataset(request: ConnectRequest):
         is_source_native=is_native,
         source_storage=storage_type
     )
+
     dataset_registry.register(dataset_id, entry)
     dataset_registry._dataframes_cache[dataset_id] = df
     dataset_registry.set_active(dataset_id)
@@ -277,7 +434,22 @@ def connect_dataset(request: ConnectRequest):
     res["available_sheets"] = load_result.available_sheets
     res["safe_display_path"] = entry.get_safe_path()
     res["source_descriptor"] = entry.get_source_descriptor()
-    return res
+
+    return entry, df, res
+
+
+@router.post("/connect")
+def connect_dataset(request: ConnectRequest):
+    """Connect a dataset by file path. Runs full profiling. No silent data modification."""
+    try:
+        entry, df, res = connect_local_dataset(
+            request.file_path,
+            sheet_name=request.sheet_name,
+            table_name=request.table_name
+        )
+        return res
+    except HTTPException as e:
+        return JSONResponse(status_code=e.status_code, content=e.detail)
 
 
 @router.get("/excel-sheets")
