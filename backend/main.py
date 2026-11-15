@@ -79,6 +79,7 @@ from backend.api.receipt_routes import router as receipts_router, receipt_repo
 from backend.api.governance_routes import router as governance_pii_router
 from backend.api.streaming_routes import router as streaming_router
 from backend.api.licensing_routes import router as licensing_router
+from backend.api.model_routes import router as model_router
 
 try:
     from backend.intelligence.ollama_service import ollama_service
@@ -181,6 +182,20 @@ def health_check():
     toolspec_count = len(capability_registry.list_tool_specs())
     toolspec_ready = toolspec_count >= 12
 
+    model_gateway_stat = {}
+    try:
+        from backend.intelligence.model_gateway import model_gateway
+        adapter = model_gateway.get_active_adapter()
+        gateway_health = adapter.check_health()
+        model_gateway_stat = {
+            "active_provider": model_gateway.config.active_provider.value,
+            "active_model": model_gateway.config.active_model,
+            "is_available": gateway_health.is_available,
+            "endpoint_url": gateway_health.endpoint_url,
+        }
+    except Exception as e:
+        model_gateway_stat = {"is_available": False, "error": str(e)}
+
     return {
         "status": "online" if (is_online and toolspec_ready) else "unavailable",
         "version": "2.0",
@@ -192,7 +207,8 @@ def health_check():
         "intent_planner_ready": is_online,
         "toolspec_ready": toolspec_ready,
         "toolspec_count": toolspec_count,
-        "ollama_status": readiness_stat
+        "ollama_status": readiness_stat,
+        "model_gateway_status": model_gateway_stat,
     }
 
 app.include_router(chat_router, dependencies=[Depends(verify_token)])
@@ -217,6 +233,7 @@ app.include_router(receipts_router, dependencies=[Depends(verify_token)])
 app.include_router(governance_pii_router, dependencies=[Depends(verify_token)])
 app.include_router(streaming_router, dependencies=[Depends(verify_token)])
 app.include_router(licensing_router)
+app.include_router(model_router, dependencies=[Depends(verify_token)])
 
 
 # Provide transparent flattened route inspection for verification harnesses
