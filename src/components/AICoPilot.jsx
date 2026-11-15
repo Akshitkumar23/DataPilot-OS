@@ -295,6 +295,7 @@ export default function AICoPilot({
       abortControllerRef.current.abort();
     }
     abortControllerRef.current = new AbortController();
+    const currentController = abortControllerRef.current;
 
     const userMsgId = `user-${Date.now()}`;
     addMessage({ id: userMsgId, sender: 'user', text: userText });
@@ -319,9 +320,22 @@ export default function AICoPilot({
           signal: abortControllerRef.current.signal
         });
         if (!res.ok) {
-          throw new Error(`Chat query failed (${res.status})`);
+          const rawErr = await res.json().catch(() => null);
+          const errDetail = (rawErr && typeof rawErr.detail === 'object' && rawErr.detail !== null)
+            ? rawErr.detail
+            : ((rawErr && typeof rawErr.message === 'object' && rawErr.message !== null)
+              ? rawErr.message
+              : (rawErr || {}));
+          if (errDetail && (errDetail.status === 'NEEDS_CLARIFICATION' || errDetail.decision === 'clarify' || errDetail.clarification)) {
+            data = errDetail;
+          } else {
+            const errCode = errDetail?.code || errDetail?.error?.code || 'QUERY_FAILED';
+            const errMsg = errDetail?.message || errDetail?.error?.message || `Chat query failed (${res.status})`;
+            throw new Error(`[${errCode}] ${errMsg}`);
+          }
+        } else {
+          data = await res.json();
         }
-        data = await res.json();
       }
 
       if (!data) {
@@ -329,13 +343,59 @@ export default function AICoPilot({
       }
 
       const resObj = data.result || data;
-      const responseMsg =
-        resObj.response ||
-        resObj.answer ||
-        resObj.reply ||
+      const isClarification = Boolean(
         data.clarification ||
-        (resObj.artifacts?.reports ? resObj.artifacts.reports[0] : null) ||
-        'Query processed successfully.';
+        data.status === 'NEEDS_CLARIFICATION' ||
+        data.decision === 'clarify' ||
+        resObj.clarification ||
+        resObj.status === 'NEEDS_CLARIFICATION' ||
+        resObj.decision === 'clarify' ||
+        data.error?.code === 'CLARIFICATION_REQUIRED' ||
+        data.error?.code === 'AMBIGUOUS_INTENT' ||
+        data.error?.code === 'AMBIGUOUS_COLUMN' ||
+        resObj.error?.code === 'CLARIFICATION_REQUIRED' ||
+        resObj.error?.code === 'AMBIGUOUS_INTENT' ||
+        resObj.error?.code === 'AMBIGUOUS_COLUMN' ||
+        (data.candidate_columns && data.candidate_columns.length > 0) ||
+        (data.candidateColumns && data.candidateColumns.length > 0) ||
+        (resObj.candidate_columns && resObj.candidate_columns.length > 0) ||
+        (resObj.candidateColumns && resObj.candidateColumns.length > 0) ||
+        (data.slot_filling && Object.keys(data.slot_filling).length > 0) ||
+        (resObj.slot_filling && Object.keys(resObj.slot_filling).length > 0)
+      );
+
+      const candidateCols =
+        data.candidate_columns ||
+        data.candidateColumns ||
+        data.error?.candidate_columns ||
+        resObj.candidate_columns ||
+        resObj.candidateColumns ||
+        resObj.error?.candidate_columns ||
+        [];
+
+      const slotFilling =
+        data.slot_filling ||
+        data.slotFilling ||
+        data.error?.slot_filling ||
+        resObj.slot_filling ||
+        resObj.slotFilling ||
+        resObj.error?.slot_filling ||
+        null;
+
+      const clarificationText =
+        data.clarification ||
+        resObj.clarification ||
+        (isClarification ? (data.error?.message || resObj.error?.message || resObj.response || resObj.answer || 'More information is required before this analysis can proceed.') : null);
+
+      const responseMsg = isClarification
+        ? (clarificationText || 'More information is required before this analysis can run.')
+        : (resObj.response ||
+          resObj.answer ||
+          resObj.reply ||
+          data.clarification ||
+          (resObj.artifacts?.reports ? resObj.artifacts.reports[0] : null) ||
+          'Query processed successfully.');
+
       const codeSnippet =
         resObj.code ||
         (resObj.artifacts?.code && resObj.artifacts.code.length > 0
@@ -401,16 +461,21 @@ export default function AICoPilot({
         executionTime: executionTime,
         intentData: intentData,
         errorState: errorState,
-        candidateColumns: data.candidate_columns || data.candidateColumns || data.error?.candidate_columns || [],
-        clarification: data.clarification || null,
-        slotFilling: data.slot_filling || data.slotFilling || data.error?.slot_filling || null,
-        inferredBindings: data.inferred_bindings || data.inferredBindings || [],
-        isDatasetWide: Boolean(data.is_dataset_wide || data.isDatasetWide),
-        decision: data.decision || null,
-        status: data.status || null
+        candidateColumns: candidateCols,
+        clarification: clarificationText,
+        slotFilling: slotFilling,
+        inferredBindings: data.inferred_bindings || data.inferredBindings || resObj.inferred_bindings || [],
+        isDatasetWide: Boolean(data.is_dataset_wide || data.isDatasetWide || resObj.is_dataset_wide),
+        decision: data.decision || resObj.decision || (isClarification ? 'clarify' : null),
+        status: data.status || resObj.status || (isClarification ? 'NEEDS_CLARIFICATION' : null)
       };
 
-      streamAiResponse(aiMsgObj);
+      if (isClarification) {
+        addMessage(aiMsgObj);
+        setIsThinking(false);
+      } else {
+        streamAiResponse(aiMsgObj);
+      }
     } catch (err) {
       if (err.name === 'AbortError') return;
       
@@ -442,6 +507,10 @@ export default function AICoPilot({
         errorState: { code: errorCode, message: errorMsg, action: errorAction }
       });
       setIsThinking(false);
+    } finally {
+      if (!abortControllerRef.current || abortControllerRef.current === currentController) {
+        setIsThinking(false);
+      }
     }
   };
 
@@ -943,7 +1012,7 @@ export default function AICoPilot({
               </div>
 
               {/* Clarification Prompt */}
-              {!isUser && (msg.decision === 'clarify' || msg.status === 'NEEDS_CLARIFICATION' || (msg.candidateColumns && msg.candidateColumns.length > 0) || msg.slotFilling) && (
+              {!isUser && (msg.decision === 'clarify' || msg.status === 'NEEDS_CLARIFICATION' || msg.clarification || (msg.candidateColumns && msg.candidateColumns.length > 0) || msg.slotFilling) && (
                 <ClarificationPrompt
                   prompt={msg.clarification || msg.text}
                   candidateColumns={msg.candidateColumns || []}

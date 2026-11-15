@@ -606,7 +606,8 @@ function AppContent() {
   }, [workflowDispatch]);
 
   const handleSubmitQuery = async (query) => {
-    logUserAction('USER_QUERY_SUBMITTED', { query, active_dataset: activeDataset?.name, dataset_id: datasetState?.activeDatasetId, active_module: activeModule });
+    const activeDsId = datasetState?.activeDatasetId || activeDataset?.dataset_id || activeDataset?.id || null;
+    logUserAction('USER_QUERY_SUBMITTED', { query, active_dataset: activeDataset?.name, dataset_id: activeDsId, active_module: activeModule });
     workflowDispatch({ type: 'SET_QUERY', payload: query });
     workflowDispatch({ type: 'SET_PHASE', payload: 'PLANNING' });
 
@@ -616,7 +617,7 @@ function AppContent() {
 
     const contextPayload = {
       active_module: activeModule || 'home',
-      dataset_id: datasetState?.activeDatasetId,
+      dataset_id: activeDsId,
       selected_columns: datasetState?.selectedColumns || [],
       filters: datasetState?.activeFilters || []
     };
@@ -627,7 +628,7 @@ function AppContent() {
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           query,
-          dataset_id: datasetState.activeDatasetId,
+          dataset_id: activeDsId,
           conversation_history: recentHistory,
           context: contextPayload
         })
@@ -636,26 +637,36 @@ function AppContent() {
       const rawBody = await res.json().catch(() => null);
       const payload = (rawBody && typeof rawBody.detail === 'object' && rawBody.detail !== null)
         ? rawBody.detail
-        : (rawBody || {});
+        : ((rawBody && typeof rawBody.message === 'object' && rawBody.message !== null)
+          ? rawBody.message
+          : (rawBody || {}));
 
       const normalized = normalizeResponseContract(payload);
       const statusVal = normalized.status || (res.ok ? STATUS_TYPES.SUCCEEDED : STATUS_TYPES.FAILED);
       const decisionVal = normalized.decision || (statusVal === STATUS_TYPES.SUCCEEDED ? DECISION_TYPES.EXECUTE : DECISION_TYPES.FAILED);
 
-      if (statusVal === STATUS_TYPES.NEEDS_CLARIFICATION || decisionVal === DECISION_TYPES.CLARIFY) {
-        const clarificationError = normalized.error || {
+      if (
+        statusVal === STATUS_TYPES.NEEDS_CLARIFICATION ||
+        decisionVal === DECISION_TYPES.CLARIFY ||
+        payload.status === 'NEEDS_CLARIFICATION' ||
+        payload.decision === 'clarify' ||
+        payload.error?.code === 'CLARIFICATION_REQUIRED' ||
+        payload.error?.code === 'AMBIGUOUS_INTENT' ||
+        payload.error?.code === 'AMBIGUOUS_COLUMN'
+      ) {
+        const clarificationError = normalized.error || payload.error || {
           code: 'CLARIFICATION_REQUIRED',
-          message: normalized.clarification || 'More information is required before this analysis can run.',
+          message: normalized.clarification || payload.clarification || 'More information is required before this analysis can run.',
           phase: payload.phase || 'PLAN_VALIDATION',
           stage: 'PLAN_VALIDATION'
         };
-        const clarificationMessage = normalized.clarification || clarificationError.message || 'More information is required.';
-        const candidateCols = normalized.candidateColumns || clarificationError.candidate_columns || [];
+        const clarificationMessage = normalized.clarification || payload.clarification || clarificationError.message || 'More information is required.';
+        const candidateCols = normalized.candidateColumns || payload.candidate_columns || clarificationError.candidate_columns || [];
 
         workflowDispatch({ type: 'SET_CLARIFICATION', payload: {
           message: clarificationMessage,
           candidate_columns: candidateCols,
-          options: clarificationError.suggested_options || []
+          options: clarificationError.suggested_options || payload.suggested_options || []
         }});
         workflowDispatch({ type: 'SET_ERROR', payload: clarificationMessage });
         workflowDispatch({ type: 'SET_PHASE', payload: payload.phase || 'PLAN_VALIDATION' });
@@ -669,7 +680,14 @@ function AppContent() {
             artifacts: { clarification: clarificationMessage }
           }
         });
-        return payload;
+        return {
+          ...payload,
+          status: STATUS_TYPES.NEEDS_CLARIFICATION,
+          decision: DECISION_TYPES.CLARIFY,
+          clarification: clarificationMessage,
+          candidate_columns: candidateCols,
+          slot_filling: payload.slot_filling || normalized.slotFilling || null
+        };
       }
 
       if (statusVal === STATUS_TYPES.UNSUPPORTED || decisionVal === DECISION_TYPES.UNSUPPORTED || statusVal === STATUS_TYPES.UNSAFE || decisionVal === DECISION_TYPES.UNSAFE) {
