@@ -152,8 +152,34 @@ class CapabilityRetriever:
         if has_dataset is False:
             always_available.sort(key=lambda s: 0 if s.name == "general_chat" else 1)
 
+        lower_q = query_text.lower()
+        is_general_dataset_inquiry = any(
+            kw in lower_q for kw in [
+                "summary", "summarize", "overview", "describe", "profile",
+                "insight", "about", "batao", "kya hai", "kya_hai", "explore"
+            ]
+        )
+        is_conversational = any(
+            kw in lower_q for kw in [
+                "hello", "hi", "hey", "what is", "what are", "how many", "explain", "help",
+                "who are you", "what can you", "tell me", "concept", "meaning", "why",
+                "batao", "kya", "kaisa", "dataset about"
+            ]
+        )
+
+        injected_specs: List[Any] = []
+        if is_general_dataset_inquiry and has_dataset is not False:
+            eda_spec = next((s for s in specs if s.name == "eda_data"), None)
+            if eda_spec:
+                injected_specs.append(eda_spec)
+
+        if (has_dataset is True and is_conversational) or has_dataset is False:
+            chat_spec = next((s for s in specs if s.name == "general_chat"), None)
+            if chat_spec and chat_spec not in injected_specs:
+                injected_specs.append(chat_spec)
+
         selected: List[Any] = []
-        for spec in ranked + always_available:
+        for spec in injected_specs + ranked + always_available:
             if spec.name not in {existing.name for existing in selected}:
                 selected.append(spec)
         if has_dataset is False:
