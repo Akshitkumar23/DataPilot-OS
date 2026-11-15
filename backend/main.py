@@ -65,6 +65,7 @@ from backend.api.production import router as production_router
 from backend.api.chat import router as chat_router
 from backend.api.graph import router as graph_router
 from backend.api.workflows import router as workflows_router
+from backend.api.workflow_routes import router as workflow_routes_router
 from backend.api.operations import router as operations_router
 from backend.api.governance import router as governance_router
 from backend.api.eda import router as eda_router
@@ -75,6 +76,7 @@ from backend.api.sql import router as sql_router
 from backend.api.reports import router as reports_router
 from backend.api.agent import router as agent_router
 from backend.api.receipt_routes import router as receipts_router, receipt_repo
+from backend.api.governance_routes import router as governance_pii_router
 
 try:
     from backend.intelligence.ollama_service import ollama_service
@@ -198,6 +200,7 @@ app.include_router(code_router, dependencies=[Depends(verify_token)])
 app.include_router(results_router, dependencies=[Depends(verify_token)])
 app.include_router(production_router, dependencies=[Depends(verify_token)])
 app.include_router(graph_router, dependencies=[Depends(verify_token)])
+app.include_router(workflow_routes_router, dependencies=[Depends(verify_token)])
 app.include_router(workflows_router, dependencies=[Depends(verify_token)])
 app.include_router(operations_router, dependencies=[Depends(verify_token)])
 app.include_router(governance_router, dependencies=[Depends(verify_token)])
@@ -209,6 +212,7 @@ app.include_router(sql_router, dependencies=[Depends(verify_token)])
 app.include_router(reports_router, dependencies=[Depends(verify_token)])
 app.include_router(agent_router, dependencies=[Depends(verify_token)])
 app.include_router(receipts_router, dependencies=[Depends(verify_token)])
+app.include_router(governance_pii_router, dependencies=[Depends(verify_token)])
 
 
 def _quarantined_endpoint(path_family: str) -> JSONResponse:
