@@ -146,6 +146,16 @@ class DatasetLoader:
             return None, result
 
     def _load_csv(self, file_path: str) -> Tuple[Optional[pd.DataFrame], Optional[str], List[str], Optional[str]]:
+        warnings = []
+        # Binary detection guard: text CSV files never contain null bytes
+        try:
+            with open(file_path, 'rb') as f:
+                header_sample = f.read(4096)
+                if b'\x00' in header_sample:
+                    return None, None, warnings, "CORRUPT_OR_EMPTY_FILE: Detected binary data in CSV file (null bytes). File is not a valid text CSV."
+        except Exception as e:
+            return None, None, warnings, f"CORRUPT_OR_EMPTY_FILE: Failed reading file: {e}"
+
         encodings = ['utf-8', 'latin-1', 'cp1252']
         warnings = []
         for enc in encodings:

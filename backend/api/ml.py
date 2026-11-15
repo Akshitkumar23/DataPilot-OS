@@ -401,8 +401,9 @@ def predict_model(model_id: str, req: MLPredictRequest) -> Dict[str, Any]:
         err_msg = str(val_err)
         err_code = err_msg.split(":", 1)[0].strip() if ":" in err_msg else "PREDICTION_FAILED"
         err_text = err_msg.split(":", 1)[1].strip() if ":" in err_msg else err_msg
+        status_code = 404 if err_code == "MODEL_NOT_FOUND" else 422
         raise HTTPException(
-            status_code=422,
+            status_code=status_code,
             detail={"error": True, "error_code": err_code, "message": err_text}
         )
 

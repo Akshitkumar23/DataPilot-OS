@@ -11,6 +11,7 @@ Black-box hostile testing covering:
 import os
 import json
 import uuid
+import concurrent.futures
 from pathlib import Path
 import pytest
 import numpy as np
@@ -23,6 +24,17 @@ from backend.sql_engine.duckdb_manager import GovernedDuckDBManager, sanitize_va
 from backend.dataset_engine.loader import dataset_loader
 from backend.dataset_engine.eda_engine import EDAEngine
 from backend.dataset_engine.ml_engine import ml_engine
+from backend.core.dataset_registry import dataset_registry, DatasetEntry
+from backend.ds_engine.dataset_profiler import DatasetProfiler
+from backend.governance.pii_sanitizer import (
+    PIIScanner,
+    PIITokenVault,
+    PIIType,
+    validate_luhn,
+    validate_verhoeff,
+    generate_verhoeff_check_digit
+)
+from backend.ds_engine.streaming_engine import StreamingEngine
 
 
 @pytest.fixture
@@ -337,3 +349,309 @@ def test_adversarial_single_row_dataset():
     with pytest.raises(ValueError) as excinfo:
         ml_engine.train_model(df_single, target="target", task="classification")
     assert "INSUFFICIENT_SAMPLES" in str(excinfo.value)
+
+
+# ==============================================================================
+# Suite 4: Dirty & Hostile Mixed PII Scenarios
+# ==============================================================================
+
+def test_adversarial_pii_near_miss_checksums():
+    """
+    Constructs text and tabular data containing numbers that look like credit cards or Aadhaar
+    but fail Luhn or Verhoeff checksums by 1 digit.
+    Verifies scanner does NOT falsely classify them as valid PII tokens.
+    """
+    # 1. Luhn near-miss credit card
+    valid_visa = "4532015112830366"
+    assert validate_luhn(valid_visa) is True
+    # Mutate last digit
+    near_miss_card = "4532015112830367"
+    assert validate_luhn(near_miss_card) is False
+
+    # 2. Verhoeff near-miss Aadhaar
+    prefix_11 = "23456789012"
+    valid_check = generate_verhoeff_check_digit(prefix_11)
+    valid_aadhaar = f"{prefix_11}{valid_check}"
+    assert validate_verhoeff(valid_aadhaar) is True
+    # Mutate check digit
+    wrong_check = str((int(valid_check) + 1) % 10)
+    near_miss_aadhaar = f"{prefix_11}{wrong_check}"
+    assert validate_verhoeff(near_miss_aadhaar) is False
+
+    # Text containing near misses
+    test_text = f"Reviewing invoice: card {near_miss_card} and identity token {near_miss_aadhaar}."
+    detections = PIIScanner.scan_text(test_text)
+    # Check that neither near miss was classified as CREDIT_CARD or AADHAAR
+    flagged_types = [d.entity_type for d in detections]
+    assert PIIType.CREDIT_CARD not in flagged_types, "Near-miss credit card must not pass Luhn validation"
+    assert PIIType.AADHAAR not in flagged_types, "Near-miss Aadhaar must not pass Verhoeff validation"
+
+    # Tabular near-miss scanning
+    df_near_miss = pd.DataFrame({
+        "card_candidate": [near_miss_card, "4000123456789011"],
+        "aadhaar_candidate": [near_miss_aadhaar, "345678901230"]
+    })
+    reports = PIIScanner.scan_dataframe(df_near_miss)
+    assert reports["card_candidate"].is_pii_column is False
+    assert reports["aadhaar_candidate"].is_pii_column is False
+
+
+def test_adversarial_pii_obfuscated_and_embedded_patterns():
+    """
+    Embeds real-format PII within dense unstructured text.
+    Asserts all entities are detected, pseudonymized with typed tokens,
+    and reversible via de-tokenization vault without leaking raw values into logs.
+    """
+    raw_text = (
+        "Customer support ticket #8492: please reach out to supervisor at "
+        "john.doe+support@sub.domain.corp or direct line +91-9876543210. "
+        "Verified Indian PAN for KYC: ABCDE1234F."
+    )
+
+    vault = PIITokenVault()
+    tokenized_text, audit_entries = vault.tokenize_text(raw_text, dataset_id="ds_kyc_2026")
+
+    # Verify all 3 entities are detected and replaced
+    assert "john.doe+support@sub.domain.corp" not in tokenized_text
+    assert "+91-9876543210" not in tokenized_text
+    assert "ABCDE1234F" not in tokenized_text
+
+    assert "PII_EMAIL_0001" in tokenized_text
+    assert "PII_PHONE_0001" in tokenized_text
+    assert "PII_PAN_0001" in tokenized_text
+
+    # Verify audit entries contain masked previews and salted SHA256 hashes, not plaintext secrets
+    assert len(audit_entries) == 3
+    for entry in audit_entries:
+        assert entry.salted_sha256 is not None
+        assert len(entry.salted_sha256) == 64
+        # Masked preview must have asterisks
+        assert "*" in entry.masked_preview
+        # Raw value must NOT match masked preview
+        assert entry.masked_preview != "ABCDE1234F"
+        assert entry.masked_preview != "+91-9876543210"
+
+    # Authorized detokenization must recreate original text bit-for-bit
+    restored_text = vault.detokenize_text(tokenized_text, authorized=True)
+    assert restored_text == raw_text
+
+    # Unauthorized detokenization must raise PermissionError
+    with pytest.raises(PermissionError):
+        vault.detokenize_text(tokenized_text, authorized=False)
+
+
+def test_adversarial_pii_boundary_inputs():
+    """
+    Feeds null strings, extreme string lengths (100,000 characters), and non-ASCII Unicode text to PII scanner.
+    Asserts execution completes in bounded time with zero crashes.
+    """
+    scanner = PIIScanner()
+
+    # 1. Null / None / Empty string
+    assert scanner.scan_text("") == []
+    assert scanner.scan_text(None) == []  # type: ignore
+
+    # 2. Extreme length string (100,000 chars of unstructured noise)
+    long_noise = "alpha bravo charlie delta echo " * 3500
+    assert len(long_noise) > 100000
+    res_long = scanner.scan_text(long_noise)
+    assert isinstance(res_long, list)
+
+    # 3. Non-ASCII Unicode and Emoji flood
+    unicode_flood = "\u0915\u0916\u0917\u0918\u0919\U0001F600\U0001F680\u4E16\u754C" * 2000
+    res_unicode = scanner.scan_text(unicode_flood)
+    assert isinstance(res_unicode, list)
+    assert len(res_unicode) == 0
+
+
+# ==============================================================================
+# Suite 5: Out-of-Order Execution & State Machine Chaos
+# ==============================================================================
+
+def test_adversarial_predict_before_fit(client: TestClient):
+    """
+    Calls ML prediction endpoint on a model artifact ID that has never been trained.
+    Verifies structured 400/404/422 response indicating model must be trained first.
+    """
+    fake_model_id = f"model_untrained_{uuid.uuid4().hex[:8]}"
+    resp = client.post(
+        f"/api/ml/models/{fake_model_id}/predict",
+        json={"rows": [{"feature_a": 10.5, "feature_b": 20.0}]}
+    )
+    assert resp.status_code in (400, 404, 422)
+    data = resp.json()
+    err_msg = str(data)
+    assert "MODEL_NOT_FOUND" in err_msg or "not exist" in err_msg.lower() or "error" in data
+
+
+def test_adversarial_query_nonexistent_dataset(client: TestClient):
+    """
+    Submits EDA, ML, transform, and SQL requests referencing a non-existent dataset ID ("ds_ghost_missing").
+    Asserts clean 404 response with structured error code.
+    """
+    ghost_id = "ds_ghost_missing_nonexistent"
+
+    # 1. EDA endpoint
+    eda_resp = client.get(f"/api/eda/descriptive-stats?dataset_id={ghost_id}")
+    assert eda_resp.status_code == 404
+
+    # 2. ML Train endpoint
+    ml_resp = client.post("/api/ml/train", json={"dataset_id": ghost_id, "target": "y"})
+    assert ml_resp.status_code == 404
+
+    # 3. Operations transform endpoint
+    op_resp = client.post("/api/operations/apply", json={"dataset_id": ghost_id, "operation": "drop_nulls", "params": {}})
+    assert op_resp.status_code == 404
+
+    # 4. SQL query endpoint
+    sql_resp = client.post("/api/sql/query", json={"dataset_id": ghost_id, "sql": "SELECT 1"})
+    assert sql_resp.status_code == 404
+
+
+def test_adversarial_receipt_for_unrecorded_task(client: TestClient):
+    """
+    Requests /api/receipts/verify or /api/receipts/export with a fabricated or unrecorded UUID.
+    Asserts 404 response.
+    """
+    fake_receipt_id = str(uuid.uuid4())
+
+    # 1. Verify endpoint lookup by receipt_id
+    ver_resp = client.post("/api/receipts/verify", json={"receipt_id": fake_receipt_id})
+    assert ver_resp.status_code == 404
+
+    # 2. Export endpoint lookup by receipt_id
+    exp_resp = client.post("/api/receipts/export", json={"receipt_id": fake_receipt_id, "format": "json"})
+    assert exp_resp.status_code == 404
+
+    # 3. GET receipt by ID
+    get_resp = client.get(f"/api/receipts/{fake_receipt_id}")
+    assert get_resp.status_code == 404
+
+
+def test_adversarial_delete_active_dataset_during_reference(client: TestClient):
+    """
+    Registers a dataset, sets it as active, unregisters it, and immediately triggers an EDA call.
+    Asserts proper state error without deadlock, race-condition freeze, or 500 crash.
+    """
+    ds_id = f"ds_ephemeral_{uuid.uuid4().hex[:8]}"
+    df = pd.DataFrame({"col1": [1, 2, 3], "col2": [10, 20, 30]})
+
+    prof = DatasetProfiler.profile(df, dataset_name="ephemeral.csv")
+    entry = DatasetEntry(
+        dataset_id=ds_id,
+        name="ephemeral.csv",
+        file_path="ephemeral.csv",
+        format="csv",
+        row_count=3,
+        column_count=2,
+        knowledge_model=prof.model_dump(),
+        loaded_at="2026-11-15T00:00:00",
+        file_hash=prof.dataset_hash,
+    )
+    dataset_registry.register(ds_id, entry)
+    dataset_registry.update_dataframe(ds_id, df)
+    dataset_registry.set_active(ds_id)
+
+    # Now unregister (delete from registry)
+    dataset_registry.unregister(ds_id)
+
+    # Immediately reference the deleted dataset
+    resp = client.get(f"/api/eda/descriptive-stats?dataset_id={ds_id}")
+    assert resp.status_code == 404
+
+
+# ==============================================================================
+# Suite 6: Concurrency & Stress Scenarios
+# ==============================================================================
+
+def test_adversarial_concurrent_cleaning_mutations():
+    """
+    Dispatches 10 parallel threads executing cleaning operations (fill_mean, drop_duplicates)
+    against the same dataset in dataset_registry using ThreadPoolExecutor.
+    Asserts thread safety, zero race-condition corruptions in dataset_registry, and clean execution.
+    """
+    df = pd.DataFrame({
+        "num_a": [1.0, 2.0, np.nan, 4.0, 5.0, 2.0, np.nan, 8.0, 9.0, 10.0] * 50,
+        "cat_b": ["x", "y", "z", "x", "y", "x", "z", "w", "w", "v"] * 50
+    })
+    ds_id = f"ds_conc_{uuid.uuid4().hex[:8]}"
+    prof = DatasetProfiler.profile(df, dataset_name="concurrent_test.csv")
+    entry = DatasetEntry(
+        dataset_id=ds_id,
+        name="concurrent_test.csv",
+        file_path="concurrent_test.csv",
+        format="csv",
+        row_count=len(df),
+        column_count=2,
+        knowledge_model=prof.model_dump(),
+        loaded_at="2026-11-15T00:00:00",
+        file_hash=prof.dataset_hash,
+    )
+    dataset_registry.register(ds_id, entry)
+    dataset_registry.update_dataframe(ds_id, df)
+
+    def run_cleaning_task(i: int):
+        current_df = dataset_registry.get_dataframe(ds_id)
+        if current_df is None:
+            return False, "DF not found"
+        if i % 2 == 0:
+            cleaned = current_df.drop_duplicates()
+        else:
+            cleaned = current_df.copy()
+            cleaned["num_a"] = cleaned["num_a"].fillna(cleaned["num_a"].mean())
+        dataset_registry.update_dataframe(ds_id, cleaned)
+        return True, len(cleaned)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        futures = [executor.submit(run_cleaning_task, i) for i in range(10)]
+        results = [f.result() for f in concurrent.futures.as_completed(futures)]
+
+    assert len(results) == 10
+    assert all(r[0] is True for r in results)
+    final_df = dataset_registry.get_dataframe(ds_id)
+    assert final_df is not None
+    assert len(final_df) > 0
+
+
+def test_adversarial_streaming_memory_pressure_resilience(tmp_path: Path):
+    """
+    Ingests a simulated multi-chunk dataset with tight memory ceiling.
+    Asserts streaming engine processes chunked projections without raising MemoryError.
+    """
+    parquet_path = tmp_path / "streaming_stress.parquet"
+    chunks = []
+    for chunk_idx in range(5):
+        df_chunk = pd.DataFrame({
+            "record_id": list(range(chunk_idx * 1000, (chunk_idx + 1) * 1000)),
+            "metric_val": np.random.randn(1000),
+            "category": [f"cat_{i % 5}" for i in range(1000)]
+        })
+        chunks.append(df_chunk)
+    full_df = pd.concat(chunks, ignore_index=True)
+    full_df.to_parquet(parquet_path)
+
+    # Initialize streaming engine with tight memory limit (32MB)
+    engine = StreamingEngine(memory_limit="32MB")
+    try:
+        # Stream projection with limit and offset
+        proj_df = engine.stream_projection(
+            file_path=str(parquet_path),
+            columns=["record_id", "metric_val"],
+            limit=250,
+            offset=100
+        )
+        assert len(proj_df) == 250
+        assert list(proj_df.columns) == ["record_id", "metric_val"]
+
+        # Stream chunked iteration
+        total_chunks_read = 0
+        total_rows_read = 0
+        for chunk in engine.stream_chunks(str(parquet_path), chunk_size=500, columns=["record_id"]):
+            total_chunks_read += 1
+            total_rows_read += len(chunk)
+
+        assert total_chunks_read == 10
+        assert total_rows_read == 5000
+    finally:
+        engine.con.close()
+

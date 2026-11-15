@@ -181,6 +181,8 @@ class DatasetRegistry:
             from backend.sql_engine.relation_catalog import relation_catalog
             relation_catalog.unregister_dataset(dataset_id)
 
+    unregister = remove
+
     def get_dataframe(self, dataset_id: str) -> Optional[pd.DataFrame]:
         with self._registry_lock:
             if dataset_id in self._dataframes_cache:
