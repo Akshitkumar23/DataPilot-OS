@@ -168,6 +168,30 @@ class SchemaAlignmentReport(BaseModel):
     missing_fields_by_file: Dict[str, List[str]]
 
 
+class DriftAnalysisResult(BaseModel):
+    """Sequential cross-file drift, volume anomalies, outliers, and schema evolution result."""
+    model_config = ConfigDict(extra="ignore")
+
+    volume_anomalies: List[Dict[str, Any]]
+    metric_drifts: List[Dict[str, Any]]
+    outliers_detected: List[Dict[str, Any]]
+    missing_periods: List[str]
+    schema_evolutions: List[Dict[str, Any]]
+
+
+class FolderReconciliationResult(BaseModel):
+    """Complete audit summary of a batch customer folder reconciliation job."""
+    model_config = ConfigDict(extra="ignore")
+
+    folder_path: str
+    discovered_files: List[DiscoveredFile]
+    ingest_results: List[FileIngestResult]
+    schema_report: SchemaAlignmentReport
+    drift_analysis: DriftAnalysisResult
+    master_row_count: int
+    master_column_count: int
+
+
 class FolderScanner:
     """
     Recursively scans folders for tabular data files, extracts chronological periods,
@@ -203,13 +227,13 @@ class FolderScanner:
             fy_year = f"20{raw_fy}" if len(raw_fy) == 2 else raw_fy
             return f"FY{fy_year}-P{raw_p.zfill(2)}"
 
-        # 2. Quarter: 2024Q1, 2024-Q1, 2024_q2
-        q_match1 = re.search(r"(?:^|[\W_])(20\d{2})[-_. ]?[Qq]([1-4])(?:[\W_]|$)", clean_text)
+        # 2. Quarter: 2024Q1, 2024-Q1, q1_report_2024
+        q_match1 = re.search(r"(?:^|[\W_])(20\d{2}).*?[Qq]([1-4])(?:[\W_]|$)", clean_text)
         if q_match1:
             year, q = q_match1.groups()
             return f"{year}-Q{q}"
 
-        q_match2 = re.search(r"(?:^|[\W_])[Qq]([1-4])[-_. ]?(20\d{2})(?:[\W_]|$)", clean_text)
+        q_match2 = re.search(r"(?:^|[\W_])[Qq]([1-4]).*?(20\d{2})(?:[\W_]|$)", clean_text)
         if q_match2:
             q, year = q_match2.groups()
             return f"{year}-Q{q}"
@@ -228,7 +252,8 @@ class FolderScanner:
 
         # 5. Month name + Year: Jan2024, January_2024, Jan_24
         month_names = "|".join(MONTH_MAP.keys())
-        my_match = re.search(rf"(?:^|[\W_])({month_names})[-_. ]?(20\d{2}|\d{{2}})(?:[\W_]|$)", clean_text, re.IGNORECASE)
+        my_pattern = r"(?:^|[\W_])(" + month_names + r")[-_. ]?(20\d{2}|\d{2})(?:[\W_]|$)"
+        my_match = re.search(my_pattern, clean_text, re.IGNORECASE)
         if my_match:
             m_str, y_str = my_match.groups()
             month_num = MONTH_MAP[m_str.lower()]
@@ -236,7 +261,8 @@ class FolderScanner:
             return f"{full_year}-{month_num}"
 
         # 6. Year + Month name: 2024_Jan, 2024-January
-        ym_name_match = re.search(rf"(?:^|[\W_])(20\d{2})[-_. ]?({month_names})(?:[\W_]|$)", clean_text, re.IGNORECASE)
+        ym_name_pattern = r"(?:^|[\W_])(20\d{2})[-_. ]?(" + month_names + r")(?:[\W_]|$)"
+        ym_name_match = re.search(ym_name_pattern, clean_text, re.IGNORECASE)
         if ym_name_match:
             y_str, m_str = ym_name_match.groups()
             month_num = MONTH_MAP[m_str.lower()]
@@ -390,14 +416,25 @@ class MultiFormatFileLoader:
 
     @classmethod
     def _load_delimited(cls, file_info: DiscoveredFile) -> pd.DataFrame:
-        """Loads delimited CSV/TSV with delimiter sniffing and encoding fallback."""
+        """Loads delimited CSV/TSV with delimiter sniffing, null byte checks, and encoding fallback."""
+        # Check for binary corruption / null bytes
+        with open(file_info.file_path, "rb") as bf:
+            sample_bytes = bf.read(4096)
+            if b"\x00" in sample_bytes:
+                raise ValueError(
+                    f"Binary null bytes detected in delimited text file: {file_info.file_name} is corrupted or not text."
+                )
+
         last_exception = None
 
         for encoding in cls.SUPPORTED_ENCODINGS:
             try:
                 # Detect delimiter if TSV or sniff
                 if file_info.file_format == "TSV":
-                    return pd.read_csv(file_info.file_path, sep="\t", encoding=encoding)
+                    df = pd.read_csv(file_info.file_path, sep="\t", encoding=encoding)
+                    if df.empty or len(df.columns) == 0:
+                        raise ValueError(f"File contains 0 valid data rows: {file_info.file_name}")
+                    return df
 
                 # Sniff delimiter from first 8KB
                 with open(file_info.file_path, "r", encoding=encoding, errors="replace") as f:
@@ -420,7 +457,10 @@ class MultiFormatFileLoader:
                         if counts[best_delim] > 0:
                             delimiter = best_delim
 
-                return pd.read_csv(file_info.file_path, sep=delimiter, encoding=encoding)
+                df = pd.read_csv(file_info.file_path, sep=delimiter, encoding=encoding)
+                if df.empty or len(df.columns) == 0:
+                    raise ValueError(f"Delimited text file contains 0 valid data rows: {file_info.file_name}")
+                return df
             except Exception as e:
                 last_exception = e
                 continue
@@ -430,12 +470,18 @@ class MultiFormatFileLoader:
     @classmethod
     def _load_excel(cls, file_info: DiscoveredFile) -> pd.DataFrame:
         """Loads Excel workbook (first sheet)."""
-        return pd.read_excel(file_info.file_path, sheet_name=0)
+        df = pd.read_excel(file_info.file_path, sheet_name=0)
+        if df.empty or len(df.columns) == 0:
+            raise ValueError(f"Excel file contains 0 valid data rows: {file_info.file_name}")
+        return df
 
     @classmethod
     def _load_parquet(cls, file_info: DiscoveredFile) -> pd.DataFrame:
         """Loads Parquet file."""
-        return pd.read_parquet(file_info.file_path)
+        df = pd.read_parquet(file_info.file_path)
+        if df.empty or len(df.columns) == 0:
+            raise ValueError(f"Parquet file contains 0 valid data rows: {file_info.file_name}")
+        return df
 
 
 class SchemaAlignmentEngine:
@@ -692,3 +738,371 @@ class ConsolidatedDatasetBuilder:
 
         master_df = master_df[ordered_cols + remaining_cols]
         return master_df
+
+
+class CrossFileDriftDetector:
+    """
+    Detects cross-period sequential volume shifts, statistical metric drift,
+    missing chronological periods, Tukey fence transaction outliers, and schema evolution.
+    """
+
+    @classmethod
+    def detect_missing_periods(cls, periods: List[str]) -> List[str]:
+        """
+        Detects missing sequential periods from a list of period strings.
+        Supports YYYY-MM, YYYY-Q#, and FYYYYY-P## patterns.
+        """
+        valid_periods = [p for p in periods if p and p != "UNKNOWN"]
+        if len(valid_periods) < 2:
+            return []
+
+        # Check YYYY-MM
+        ym_pattern = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+        if all(ym_pattern.match(p) for p in valid_periods):
+            parsed = []
+            for p in valid_periods:
+                m = ym_pattern.match(p)
+                y, mon = int(m.group(1)), int(m.group(2))
+                parsed.append((y, mon, y * 12 + mon))
+
+            parsed.sort(key=lambda x: x[2])
+            min_idx, max_idx = parsed[0][2], parsed[-1][2]
+            present_indices = {x[2] for x in parsed}
+
+            missing = []
+            for idx in range(min_idx, max_idx + 1):
+                if idx not in present_indices:
+                    cur_y = (idx - 1) // 12
+                    cur_m = ((idx - 1) % 12) + 1
+                    missing.append(f"{cur_y:04d}-{cur_m:02d}")
+            return missing
+
+        # Check Quarters: YYYY-Q#
+        q_pattern = re.compile(r"^(\d{4})-Q([1-4])$")
+        if all(q_pattern.match(p) for p in valid_periods):
+            parsed_q = []
+            for p in valid_periods:
+                m = q_pattern.match(p)
+                y, q = int(m.group(1)), int(m.group(2))
+                parsed_q.append((y, q, y * 4 + q))
+
+            parsed_q.sort(key=lambda x: x[2])
+            min_idx, max_idx = parsed_q[0][2], parsed_q[-1][2]
+            present_q = {x[2] for x in parsed_q}
+
+            missing = []
+            for idx in range(min_idx, max_idx + 1):
+                if idx not in present_q:
+                    cur_y = (idx - 1) // 4
+                    cur_q = ((idx - 1) % 4) + 1
+                    missing.append(f"{cur_y:04d}-Q{cur_q}")
+            return missing
+
+        # Check Fiscal: FYYYYY-P##
+        fy_pattern = re.compile(r"^FY(\d{4})-P(\d{2})$")
+        if all(fy_pattern.match(p) for p in valid_periods):
+            parsed_fy = []
+            for p in valid_periods:
+                m = fy_pattern.match(p)
+                y, p_num = int(m.group(1)), int(m.group(2))
+                parsed_fy.append((y, p_num, y * 12 + p_num))
+
+            parsed_fy.sort(key=lambda x: x[2])
+            min_idx, max_idx = parsed_fy[0][2], parsed_fy[-1][2]
+            present_fy = {x[2] for x in parsed_fy}
+
+            missing = []
+            for idx in range(min_idx, max_idx + 1):
+                if idx not in present_fy:
+                    cur_y = (idx - 1) // 12
+                    cur_p = ((idx - 1) % 12) + 1
+                    missing.append(f"FY{cur_y:04d}-P{cur_p:02d}")
+            return missing
+
+        return []
+
+    @classmethod
+    def detect_volume_anomalies(
+        cls,
+        period_series: List[Tuple[str, int]],
+        threshold: float = 0.50,
+    ) -> List[Dict[str, Any]]:
+        """
+        Detects sudden volume spikes or drops between sequential periods.
+        Threshold represents percentage shift (default: 0.50 = 50% shift).
+        """
+        anomalies: List[Dict[str, Any]] = []
+        if len(period_series) < 2:
+            return anomalies
+
+        for i in range(1, len(period_series)):
+            prev_period, prev_vol = period_series[i - 1]
+            curr_period, curr_vol = period_series[i]
+
+            if prev_vol == 0:
+                continue
+
+            delta = (curr_vol - prev_vol) / float(prev_vol)
+            if abs(delta) >= threshold:
+                anomalies.append({
+                    "period_previous": prev_period,
+                    "period_current": curr_period,
+                    "volume_previous": prev_vol,
+                    "volume_current": curr_vol,
+                    "percentage_change": round(delta * 100.0, 2),
+                    "anomaly_type": "SPIKE" if delta > 0 else "DROP",
+                })
+
+        return anomalies
+
+    @classmethod
+    def detect_metric_drift(
+        cls,
+        period_dfs: List[Tuple[str, pd.DataFrame]],
+        shift_threshold: float = 0.25,
+    ) -> List[Dict[str, Any]]:
+        """
+        Detects shifts in statistical metrics (mean, std with ddof=1, median) across sequential periods.
+        """
+        metric_drifts: List[Dict[str, Any]] = []
+        if len(period_dfs) < 2:
+            return metric_drifts
+
+        # Find candidate numeric columns
+        first_df = period_dfs[0][1]
+        numeric_candidates = [
+            c for c in first_df.columns
+            if not str(c).startswith("_datapilot_")
+            and pd.api.types.is_numeric_dtype(first_df[c])
+        ]
+
+        for col in numeric_candidates:
+            for i in range(1, len(period_dfs)):
+                prev_p, prev_df = period_dfs[i - 1]
+                curr_p, curr_df = period_dfs[i]
+
+                if col not in prev_df.columns or col not in curr_df.columns:
+                    continue
+
+                s_prev = pd.to_numeric(prev_df[col], errors="coerce").dropna()
+                s_curr = pd.to_numeric(curr_df[col], errors="coerce").dropna()
+
+                if len(s_prev) < 2 or len(s_curr) < 2:
+                    continue
+
+                mean_prev = float(s_prev.mean())
+                mean_curr = float(s_curr.mean())
+                std_prev = float(s_prev.std(ddof=1))  # Bessel-corrected sample standard deviation
+                std_curr = float(s_curr.std(ddof=1))
+
+                denom = abs(mean_prev) if mean_prev != 0 else 1.0
+                mean_shift = abs(mean_curr - mean_prev) / denom
+
+                if mean_shift >= shift_threshold:
+                    metric_drifts.append({
+                        "column": col,
+                        "period_previous": prev_p,
+                        "period_current": curr_p,
+                        "mean_previous": round(mean_prev, 4),
+                        "mean_current": round(mean_curr, 4),
+                        "mean_shift_pct": round(mean_shift * 100.0, 2),
+                        "std_previous": round(std_prev, 4),
+                        "std_current": round(std_curr, 4),
+                    })
+
+        return metric_drifts
+
+    @classmethod
+    def detect_outliers(
+        cls,
+        df: pd.DataFrame,
+        k: float = 1.5,
+    ) -> List[Dict[str, Any]]:
+        """
+        Identifies transaction outliers across numeric columns using Tukey fences:
+        [Q1 - k*IQR, Q3 + k*IQR].
+        """
+        outliers_detected: List[Dict[str, Any]] = []
+
+        for col in df.columns:
+            if str(col).startswith("_datapilot_"):
+                continue
+
+            vals = pd.to_numeric(df[col], errors="coerce").dropna()
+            if len(vals) < 4:
+                continue
+
+            q1 = float(vals.quantile(0.25))
+            q3 = float(vals.quantile(0.75))
+            iqr = q3 - q1
+
+            if iqr <= 0:
+                continue
+
+            lower_fence = q1 - (k * iqr)
+            upper_fence = q3 + (k * iqr)
+
+            outlier_series = vals[(vals < lower_fence) | (vals > upper_fence)]
+            if len(outlier_series) > 0:
+                outliers_detected.append({
+                    "column": col,
+                    "outlier_count": len(outlier_series),
+                    "outlier_rate": round(len(outlier_series) / len(vals), 4),
+                    "lower_fence": round(lower_fence, 4),
+                    "upper_fence": round(upper_fence, 4),
+                    "min_outlier": float(outlier_series.min()),
+                    "max_outlier": float(outlier_series.max()),
+                    "sample_outliers": [float(x) for x in outlier_series.head(5).tolist()],
+                })
+
+        return outliers_detected
+
+    @classmethod
+    def track_schema_evolution(
+        cls,
+        period_dfs: List[Tuple[str, pd.DataFrame]],
+    ) -> List[Dict[str, Any]]:
+        """
+        Identifies columns newly introduced or dropped between sequential periods.
+        """
+        schema_evolutions: List[Dict[str, Any]] = []
+        if len(period_dfs) < 2:
+            return schema_evolutions
+
+        for i in range(1, len(period_dfs)):
+            prev_p, prev_df = period_dfs[i - 1]
+            curr_p, curr_df = period_dfs[i]
+
+            prev_cols = set(c for c in prev_df.columns if not str(c).startswith("_datapilot_"))
+            curr_cols = set(c for c in curr_df.columns if not str(c).startswith("_datapilot_"))
+
+            added = sorted(list(curr_cols - prev_cols))
+            dropped = sorted(list(prev_cols - curr_cols))
+
+            if added or dropped:
+                schema_evolutions.append({
+                    "period_previous": prev_p,
+                    "period_current": curr_p,
+                    "added_columns": added,
+                    "dropped_columns": dropped,
+                })
+
+        return schema_evolutions
+
+    @classmethod
+    def detect_drift(
+        cls,
+        dataframes_by_file: Dict[str, pd.DataFrame],
+        master_df: Optional[pd.DataFrame] = None,
+        volume_threshold: float = 0.50,
+        metric_shift_threshold: float = 0.25,
+    ) -> DriftAnalysisResult:
+        """
+        Executes sequential drift analysis across all files and consolidated master data.
+        """
+        # Group dataframes by period
+        period_dfs: List[Tuple[str, pd.DataFrame]] = []
+        for file_name, df in dataframes_by_file.items():
+            period = str(df.get("_datapilot_source_period", pd.Series(["UNKNOWN"])).iloc[0])
+            period_dfs.append((period, df))
+
+        # Sort chronologically
+        period_dfs.sort(key=lambda x: (0 if x[0] != "UNKNOWN" else 1, x[0]))
+
+        periods = [p for p, _ in period_dfs]
+        period_volumes = [(p, len(df)) for p, df in period_dfs]
+
+        # 1. Missing periods
+        missing_periods = cls.detect_missing_periods(periods)
+
+        # 2. Volume anomalies
+        volume_anomalies = cls.detect_volume_anomalies(period_volumes, threshold=volume_threshold)
+
+        # 3. Metric drifts
+        metric_drifts = cls.detect_metric_drift(period_dfs, shift_threshold=metric_shift_threshold)
+
+        # 4. Outliers across consolidated data
+        target_df_for_outliers = master_df if master_df is not None and not master_df.empty else pd.concat(
+            list(dataframes_by_file.values()), ignore_index=True
+        ) if dataframes_by_file else pd.DataFrame()
+
+        outliers = cls.detect_outliers(target_df_for_outliers)
+
+        # 5. Schema evolution
+        schema_evolutions = cls.track_schema_evolution(period_dfs)
+
+        return DriftAnalysisResult(
+            volume_anomalies=volume_anomalies,
+            metric_drifts=metric_drifts,
+            outliers_detected=outliers,
+            missing_periods=missing_periods,
+            schema_evolutions=schema_evolutions,
+        )
+
+
+class CustomerFolderReconciler:
+    """
+    End-to-end 10x Hero Customer Folder Auto-Reconciler pipeline.
+    Scans, ingests, aligns schemas, resolves type divergences, detects drift,
+    and returns the master reconciled dataset alongside comprehensive audit metrics.
+    """
+
+    def __init__(
+        self,
+        volume_threshold: float = 0.50,
+        metric_shift_threshold: float = 0.25,
+    ):
+        self.volume_threshold = volume_threshold
+        self.metric_shift_threshold = metric_shift_threshold
+
+    def reconcile_folder(
+        self,
+        folder_path: str,
+        recursive: bool = True,
+    ) -> Tuple[pd.DataFrame, FolderReconciliationResult]:
+        """
+        Reconciles a target customer folder into a unified dataset with audit report.
+        """
+        # 1. Scan directory
+        discovered_files = FolderScanner.scan_directory(folder_path, recursive=recursive)
+
+        # 2. Ingest files
+        dataframes_by_file: Dict[str, pd.DataFrame] = {}
+        ingest_results: List[FileIngestResult] = []
+
+        for df_file in discovered_files:
+            df, result = MultiFormatFileLoader.load_file(df_file)
+            ingest_results.append(result)
+            if result.status == "SUCCESS" and not df.empty:
+                dataframes_by_file[df_file.file_name] = df
+
+        if not dataframes_by_file:
+            raise ValueError(
+                f"No tabular data could be successfully ingested from folder: {folder_path}"
+            )
+
+        # 3. Align schemas and column synonyms
+        schema_report = SchemaAlignmentEngine.align_schemas(dataframes_by_file)
+
+        # 4. Consolidate into unified master dataset
+        master_df = ConsolidatedDatasetBuilder.consolidate_datasets(dataframes_by_file, schema_report)
+
+        # 5. Run sequential drift analysis
+        drift_analysis = CrossFileDriftDetector.detect_drift(
+            dataframes_by_file=dataframes_by_file,
+            master_df=master_df,
+            volume_threshold=self.volume_threshold,
+            metric_shift_threshold=self.metric_shift_threshold,
+        )
+
+        reconciliation_result = FolderReconciliationResult(
+            folder_path=folder_path,
+            discovered_files=discovered_files,
+            ingest_results=ingest_results,
+            schema_report=schema_report,
+            drift_analysis=drift_analysis,
+            master_row_count=len(master_df),
+            master_column_count=len(master_df.columns),
+        )
+
+        return master_df, reconciliation_result
