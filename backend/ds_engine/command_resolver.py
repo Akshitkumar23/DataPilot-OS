@@ -828,7 +828,10 @@ class CommandResolver:
                     error_message=f"Tool '{tc.tool}' has no registered argument adapter in CapabilityRegistry."
                 )
             try:
-                validated_args = spec.input_model.model_validate(tc.arguments or {})
+                args_dict = dict(tc.arguments or {})
+                if "is_dataset_wide" in args_dict and not any(f.startswith("is_dataset_wide") for f in spec.input_model.model_fields):
+                    tc.is_dataset_wide = bool(args_dict.pop("is_dataset_wide")) or tc.is_dataset_wide
+                validated_args = spec.input_model.model_validate(args_dict)
             except Exception as val_err:
                 logger.warning(f"TOOL_ARGUMENT_VALIDATION_FAILED | Tool: '{t_name}' | Error: {val_err}")
                 return CommandResolutionResult(

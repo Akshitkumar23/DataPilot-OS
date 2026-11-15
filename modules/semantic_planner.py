@@ -563,7 +563,33 @@ class SemanticPlanner:
                                 c["arguments"].pop("columns", None)
                                 c["arguments"].pop("column", None)
 
-                if parsed.get("tool") == "clean_data" or (isinstance(parsed.get("commands"), list) and any(c.get("tool") == "clean_data" for c in parsed.get("commands", []))):
+                is_dataset_cleaning = False
+                if df is not None and isinstance(df, pd.DataFrame):
+                    q_lower = query_raw.lower().strip()
+                    if any(w in q_lower for w in ["clean data", "clean the data", "clean dataset", "clean the dataset"]) or q_lower == "clean":
+                        is_dataset_cleaning = True
+
+                if is_dataset_cleaning:
+                    t_name = str(parsed.get("tool", "")).lower().strip()
+                    if t_name in ("clean_data", "data_clean", "clarification_needed", ""):
+                        parsed["tool"] = "clean_data"
+                        parsed["is_dataset_wide"] = True
+                        if not isinstance(parsed.get("arguments"), dict):
+                            parsed["arguments"] = {}
+                        if not parsed["arguments"].get("method"):
+                            parsed["arguments"]["method"] = "drop_missing"
+                        parsed["arguments"]["is_dataset_wide"] = True
+                    elif isinstance(parsed.get("commands"), list):
+                        for c in parsed["commands"]:
+                            if isinstance(c, dict) and str(c.get("tool", "")).lower().strip() in ("clean_data", "data_clean", "clarification_needed", ""):
+                                c["tool"] = "clean_data"
+                                c["is_dataset_wide"] = True
+                                if not isinstance(c.get("arguments"), dict):
+                                    c["arguments"] = {}
+                                if not c["arguments"].get("method"):
+                                    c["arguments"]["method"] = "drop_missing"
+                                c["arguments"]["is_dataset_wide"] = True
+                elif parsed.get("tool") == "clean_data" or (isinstance(parsed.get("commands"), list) and any(c.get("tool") == "clean_data" for c in parsed.get("commands", []))):
                     calls_to_fix = parsed.get("commands") if isinstance(parsed.get("commands"), list) else [parsed]
                     for c in calls_to_fix:
                         if isinstance(c, dict) and c.get("tool") == "clean_data":
@@ -613,6 +639,9 @@ class SemanticPlanner:
                             if completion_decision.action == "clarify":
                                 if is_dataset_wide_overview and primary_tool in ("eda_data", "eda"):
                                     target_call["arguments"] = {"is_dataset_wide": True}
+                                    target_call["is_dataset_wide"] = True
+                                elif is_dataset_cleaning and primary_tool in ("clean_data", "data_clean"):
+                                    target_call["arguments"] = {"method": target_call.get("arguments", {}).get("method") or "drop_missing", "is_dataset_wide": True}
                                     target_call["is_dataset_wide"] = True
                                 else:
                                     planner_auditor.record(PlannerAuditRecord(
@@ -705,23 +734,26 @@ class SemanticPlanner:
                     # the same strict contract before displaying it; a second
                     # clarification remains a genuine user-facing question.
                     if resolution.is_ambiguous and attempt == 1 and df is not None:
-                        last_error_reason = resolution.ambiguity_reason or "The planner requested clarification."
-                        logger.warning(
-                            "SEMANTIC_PLANNER_CLARIFICATION_CONFIRMATION | Attempt #%s | Reason: %s",
-                            attempt,
-                            last_error_reason,
-                        )
-                        validation_failures.append(last_error_reason)
-                        previous_candidate = parsed
-                        current_prompt = (
-                            f"{prompt}\n\n"
-                            "CLARIFICATION CONFIRMATION: Re-read the entire original USER QUERY and live dataset schema. "
-                            "If it already states an exact column, metric, aggregation, grouping, date parse, ordering, "
-                            "horizon, filter, or chart, bind it to the registered tool arguments now. Return "
-                            "clarification_needed only when a required value is genuinely absent; otherwise return exactly "
-                            "one complete schema-valid analysis command. Never mix clarification_needed with analysis tools."
-                        )
-                        continue
+                        if (is_dataset_wide_overview and resolution.semantic_intent and resolution.semantic_intent.tool_name in ("eda_data", "eda")) or (is_dataset_cleaning and resolution.semantic_intent and resolution.semantic_intent.tool_name in ("clean_data", "data_clean")):
+                            resolution.is_ambiguous = False
+                        else:
+                            last_error_reason = resolution.ambiguity_reason or "The planner requested clarification."
+                            logger.warning(
+                                "SEMANTIC_PLANNER_CLARIFICATION_CONFIRMATION | Attempt #%s | Reason: %s",
+                                attempt,
+                                last_error_reason,
+                            )
+                            validation_failures.append(last_error_reason)
+                            previous_candidate = parsed
+                            current_prompt = (
+                                f"{prompt}\n\n"
+                                "CLARIFICATION CONFIRMATION: Re-read the entire original USER QUERY and live dataset schema. "
+                                "If it already states an exact column, metric, aggregation, grouping, date parse, ordering, "
+                                "horizon, filter, or chart, bind it to the registered tool arguments now. Return "
+                                "clarification_needed only when a required value is genuinely absent; otherwise return exactly "
+                                "one complete schema-valid analysis command. Never mix clarification_needed with analysis tools."
+                            )
+                            continue
 
                     if attempt > 1:
                         repair_budget_mgr.check_progress_and_record(

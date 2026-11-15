@@ -173,6 +173,12 @@ class CapabilityRetriever:
             if eda_spec:
                 injected_specs.append(eda_spec)
 
+        is_clean_inquiry = any(kw in lower_q for kw in ["clean", "cleaning", "cleanse"])
+        if is_clean_inquiry and has_dataset is not False:
+            clean_spec = next((s for s in specs if s.name == "clean_data"), None)
+            if clean_spec and clean_spec not in injected_specs:
+                injected_specs.append(clean_spec)
+
         if (has_dataset is True and is_conversational) or has_dataset is False:
             chat_spec = next((s for s in specs if s.name == "general_chat"), None)
             if chat_spec and chat_spec not in injected_specs:

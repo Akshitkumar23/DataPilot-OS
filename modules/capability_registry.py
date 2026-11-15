@@ -408,6 +408,7 @@ class CleanArgs(StrictBaseModel):
     aggregation: Optional[Literal["mean", "std", "min", "max", "sum"]] = Field(default=None, description="Rolling window aggregation statistic.")
     min_periods: Optional[int] = Field(default=None, ge=1, description="Minimum observations required in window.")
     new_name: Optional[str] = Field(default=None, description="Optional explicit name for newly created feature column.")
+    is_dataset_wide: Optional[bool] = None
     is_target: Optional[bool] = Field(default=None, description="Flag indicating if the feature being rolled is the supervised target (requires shift(1) leakage protection).")
     datetime_format: Optional[str] = Field(default=None, description="Optional explicit datetime format for parsing the temporal column.")
 
@@ -426,7 +427,7 @@ class CleanArgs(StrictBaseModel):
             if not selected and not self.time_column:
                 raise ValueError("Calendar feature extraction requires an explicit time_column or column.")
             return self
-        if self.method not in ("remove_duplicates", "drop_duplicates") and not selected:
+        if self.method not in ("remove_duplicates", "drop_duplicates", "drop_missing", "drop_nulls") and not selected and not self.is_dataset_wide:
             raise ValueError(f"Cleaning or transformation method '{self.method}' requires explicit columns.")
         return self
 
@@ -485,6 +486,7 @@ class EDAArgs(StrictBaseModel):
     chart: Optional[str] = None
     lag: Optional[int] = None
     lags: Optional[int] = None
+    is_dataset_wide: Optional[bool] = None
 
 class TrainModelArgs(StrictBaseModel):
     target_column: Optional[str] = Field(default=None, description="Exact existing label/target column to predict for supervised classification or regression.")

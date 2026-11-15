@@ -4518,12 +4518,15 @@ class DataCleaningOperator(BaseTypedOperator):
                 error_message=f"Cleaning column(s) {missing_columns} not found in dataset.",
                 manifest=ExecutionManifest(operator="data_cleaning", columns_used=columns, statistics_computed=[], chart_type="none", row_count_in=len(df), row_count_out=0),
             )
-        if method not in ("remove_duplicates", "drop_duplicates") and not columns:
+        if method not in ("remove_duplicates", "drop_duplicates", "drop_missing", "drop_nulls") and not columns:
             return OperatorOutput(
                 status="FAILED", error_code="CLEANING_COLUMNS_REQUIRED",
                 error_message=f"Cleaning method '{method}' requires explicit columns.",
                 manifest=ExecutionManifest(operator="data_cleaning", columns_used=[], statistics_computed=[], chart_type="none", row_count_in=len(df), row_count_out=0),
             )
+        if not columns and method in {"drop_missing", "drop_nulls"}:
+            cols_with_nulls = [c for c in df.columns if df[c].isnull().any()]
+            columns = cols_with_nulls if cols_with_nulls else list(df.columns)
         null_counts = df[columns].isnull().sum().to_dict() if columns else {}
         clean_df = df.copy(deep=True)
         duplicates_removed = 0
@@ -4535,8 +4538,9 @@ class DataCleaningOperator(BaseTypedOperator):
             duplicates_removed = before - len(clean_df)
             code_operation = f"clean_df = clean_df.drop_duplicates(subset={subset!r})"
         elif method in {"drop_missing", "drop_nulls"}:
-            clean_df = clean_df.dropna(subset=columns)
-            code_operation = f"clean_df = clean_df.dropna(subset={columns!r})"
+            subset = columns or None
+            clean_df = clean_df.dropna(subset=subset)
+            code_operation = f"clean_df = clean_df.dropna(subset={subset!r})"
         elif method in {"impute_mean", "impute_median"}:
             non_numeric = [column for column in columns if not pd.api.types.is_numeric_dtype(clean_df[column])]
             if non_numeric:
