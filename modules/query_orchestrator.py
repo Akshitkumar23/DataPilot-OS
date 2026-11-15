@@ -771,8 +771,34 @@ class QueryOrchestrator:
                 messages.append({"role": "user", "content": query_raw})
 
                 sys_prompt = "You are DataPilot OS, an intelligent data science assistant. Answer the user's conversational, conceptual, or educational question clearly and concisely in markdown."
-                gen_res = ollama_service.chat_completion(messages=messages, system_prompt=sys_prompt)
-                chat_response = gen_res.get("content", "") if isinstance(gen_res, dict) else str(gen_res)
+                if df is not None:
+                    ds_name = (context.get("dataset_name") or context.get("dataset_id") or "active dataset") if isinstance(context, dict) else "active dataset"
+                    cols_str = ", ".join(str(c) for c in df.columns)
+                    sys_prompt += (
+                        f"\n\nActive Dataset Context:\n"
+                        f"- Dataset Name: {ds_name}\n"
+                        f"- Shape: {df.shape[0]} rows × {df.shape[1]} columns\n"
+                        f"- Columns ({len(df.columns)}): {cols_str}\n"
+                        "Use this dataset context to accurately answer questions about the active dataset's shape, row count, column count, column names, overview, or domain."
+                    )
+                try:
+                    gen_res = ollama_service.chat_completion(messages=messages, system_prompt=sys_prompt)
+                    chat_response = gen_res.get("content", "") if isinstance(gen_res, dict) else str(gen_res)
+                except Exception as call_err:
+                    if df is not None:
+                        ds_name = (context.get("dataset_name") or context.get("dataset_id") or "active dataset") if isinstance(context, dict) else "active dataset"
+                        q_lower = query_raw.lower()
+                        if "row" in q_lower or "shape" in q_lower or "size" in q_lower:
+                            chat_response = f"The dataset **{ds_name}** contains **{df.shape[0]:,} rows** and **{df.shape[1]} columns**."
+                        elif "column" in q_lower or "feature" in q_lower:
+                            cols_list = ", ".join(f"`{c}`" for c in df.columns)
+                            chat_response = f"The dataset **{ds_name}** has **{df.shape[1]} columns**:\n\n{cols_list}"
+                        elif "about" in q_lower or "what is" in q_lower:
+                            chat_response = f"The dataset **{ds_name}** has {df.shape[0]:,} rows and {df.shape[1]} columns with features: {', '.join(str(c) for c in df.columns[:8])}."
+                        else:
+                            chat_response = f"Dataset **{ds_name}** has {df.shape[0]:,} rows × {df.shape[1]} columns."
+                    else:
+                        raise call_err
             except Exception as e:
                 return CanonicalQueryResponse(
                     request_id=request_id,
