@@ -120,8 +120,9 @@ class SemanticPlanner:
                 parts.extend(str(value) for value in selected)
         return "\n".join(parts)
 
-    @staticmethod
-    def _dataset_column_grounding_error(
+    @classmethod
+    def validate_grounding(
+        cls,
         parsed: Dict[str, Any],
         df: Optional[pd.DataFrame],
         evidence_text: str,
@@ -140,6 +141,81 @@ class SemanticPlanner:
             calls = [parsed]
         normalized_evidence = " " + re.sub(r"[_\W]+", " ", evidence_text.casefold()).strip() + " "
         schema = {str(column).casefold(): str(column) for column in df.columns}
+
+        # Schema-level semantic categories explicitly requested by user (zero domain guessing)
+        has_numeric_selector = bool(re.search(r"\b(numeric|numerical|number|numbers|metric|metrics|quantitative)\s+columns?\b|\ball\s+(numeric|numerical|numbers|metrics)\b", normalized_evidence))
+        has_categorical_selector = bool(re.search(r"\b(categorical|category|categories|string|strings|text)\s+columns?\b|\ball\s+(categorical|categories)\b", normalized_evidence))
+        has_datetime_selector = bool(re.search(r"\b(date|datetime|time|temporal)\s+columns?\b|\ball\s+(date|datetime|temporal)\b", normalized_evidence))
+        has_boolean_selector = bool(re.search(r"\b(bool|boolean)\s+columns?\b|\ball\s+bool(ean)?s?\b", normalized_evidence))
+        has_missing_selector = bool(re.search(r"\b(missing|null|nulls|nan|nans|clean|cleaning|cleanse|impute|imputation)\b", normalized_evidence))
+
+        inferred_columns: set[str] = set()
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            for b in call.get("inferred_bindings", []):
+                if isinstance(b, dict):
+                    col_val = b.get("column")
+                    if isinstance(col_val, list):
+                        inferred_columns.update(str(c) for c in col_val)
+                    elif isinstance(col_val, str):
+                        inferred_columns.add(str(col_val))
+
+        # Check for unsolicited / hallucinated filters when primary metric/subject IS grounded
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            args = call.get("arguments")
+            if not isinstance(args, dict):
+                continue
+            raw_filters = args.get("filters")
+            if not raw_filters:
+                continue
+
+            primary_cols = []
+            for k in ("metric", "column", "target_column", "target", "x", "y"):
+                v = args.get(k)
+                if isinstance(v, str) and v in df.columns:
+                    primary_cols.append(v)
+            for k in ("columns", "feature_columns", "features", "metrics"):
+                v = args.get(k)
+                if isinstance(v, list):
+                    primary_cols.extend([c for c in v if isinstance(c, str) and c in df.columns])
+
+            primary_grounded = False
+            for p_col in primary_cols:
+                norm_p = re.sub(r"[_\W]+", " ", p_col.casefold()).strip()
+                if (norm_p and f" {norm_p} " in normalized_evidence) or p_col in inferred_columns:
+                    primary_grounded = True
+                    break
+
+            if primary_grounded:
+                valid_filters = []
+                filter_list = raw_filters if isinstance(raw_filters, list) else [raw_filters]
+                has_pruned = False
+                for f in filter_list:
+                    f_col = None
+                    if isinstance(f, dict):
+                        f_col = f.get("column") or f.get("col") or f.get("field")
+                    elif hasattr(f, "column"):
+                        f_col = getattr(f, "column", None)
+                    if f_col and isinstance(f_col, str) and f_col in df.columns:
+                        norm_f = re.sub(r"[_\W]+", " ", f_col.casefold()).strip()
+                        f_grounded = (norm_f and f" {norm_f} " in normalized_evidence) or f_col in inferred_columns
+                        if f_grounded:
+                            valid_filters.append(f)
+                        else:
+                            has_pruned = True
+                            logger.info("GROUNDING | Pruned ungrounded hallucinated filter on column '%s'", f_col)
+                    else:
+                        valid_filters.append(f)
+
+                if has_pruned:
+                    if valid_filters:
+                        args["filters"] = valid_filters
+                    else:
+                        args["filters"] = None
+
         selected: set[str] = set()
 
         def visit(value: Any) -> None:
@@ -153,11 +229,13 @@ class SemanticPlanner:
                 selected.add(schema[value.casefold()])
 
         executable = False
-        inferred_columns: set[str] = set()
         for call in calls:
             if not isinstance(call, dict):
                 continue
             tool_name = str(call.get("tool", "")).lower().strip()
+            # If tool_name == "clean_data" or has_missing_selector: allow cleaning operations across dataframe columns without throwing UNGROUNDED_COLUMN_SELECTION
+            if tool_name == "clean_data" or has_missing_selector:
+                continue
             # Dataset-wide operations without columns are permitted
             if tool_name in ("eda_data", "eda"):
                 eda_cols = call.get("arguments", {}).get("columns") if isinstance(call.get("arguments"), dict) else None
@@ -165,28 +243,15 @@ class SemanticPlanner:
                     continue
             if call.get("is_dataset_wide") or (isinstance(call.get("arguments"), dict) and call["arguments"].get("is_dataset_wide")):
                 continue
-            for b in call.get("inferred_bindings", []):
-                if isinstance(b, dict):
-                    col_val = b.get("column")
-                    if isinstance(col_val, list):
-                        inferred_columns.update(str(c) for c in col_val)
-                    elif isinstance(col_val, str):
-                        inferred_columns.add(str(col_val))
             spec = capability_registry.get_tool_spec(tool_name)
             if spec and spec.requires_dataset:
                 executable = True
                 visit(call.get("arguments", {}))
+
         if not executable or not selected:
             return None
-        grounded: set[str] = set()
-        
-        # Schema-level semantic categories explicitly requested by user (zero domain guessing)
-        has_numeric_selector = bool(re.search(r"\b(numeric|numerical|number|numbers|metric|metrics|quantitative)\s+columns?\b|\ball\s+(numeric|numerical|numbers|metrics)\b", normalized_evidence))
-        has_categorical_selector = bool(re.search(r"\b(categorical|category|categories|string|strings|text)\s+columns?\b|\ball\s+(categorical|categories)\b", normalized_evidence))
-        has_datetime_selector = bool(re.search(r"\b(date|datetime|time|temporal)\s+columns?\b|\ball\s+(date|datetime|temporal)\b", normalized_evidence))
-        has_boolean_selector = bool(re.search(r"\b(bool|boolean)\s+columns?\b|\ball\s+bool(ean)?s?\b", normalized_evidence))
-        has_missing_selector = bool(re.search(r"\b(missing|null|nulls|nan|nans)\b", normalized_evidence))
 
+        grounded: set[str] = set()
         for column in selected:
             if column in inferred_columns:
                 grounded.add(column)
@@ -195,7 +260,7 @@ class SemanticPlanner:
             if normalized_column and f" {normalized_column} " in normalized_evidence:
                 grounded.add(column)
                 continue
-            
+
             # Check schema-level deterministic grounded criteria
             if column in df.columns:
                 series = df[column]
@@ -211,7 +276,7 @@ class SemanticPlanner:
                 if has_boolean_selector and pd.api.types.is_bool_dtype(series):
                     grounded.add(column)
                     continue
-                if has_missing_selector and series.isna().any():
+                if has_missing_selector:
                     grounded.add(column)
                     continue
 
@@ -223,6 +288,8 @@ class SemanticPlanner:
             f"{sorted(ungrounded)} without support in the current or prior user-authored request "
             "or explicit UI column selection. Ask which columns/metrics to use instead of inventing them."
         )
+
+    _dataset_column_grounding_error = validate_grounding
 
     @classmethod
     def plan_intent(
@@ -345,7 +412,35 @@ class SemanticPlanner:
                 if not response.success:
                     logger.warning(f"OLLAMA_SERVICE_FAILED | Attempt #{attempt} | Code: {response.error_code} | Msg: {response.error_message}")
                     last_error_reason = response.error_code or "OLLAMA_UNAVAILABLE"
-                    continue
+                    if df is not None and isinstance(df, pd.DataFrame):
+                        q_lower = query_raw.lower().strip()
+                        overview_words = ["summary", "summarize", "overview", "describe", "profile", "about", "batao", "kya hai"]
+                        norm_q = " " + re.sub(r"[_\W]+", " ", q_lower).strip() + " "
+                        cols_in_q = [c for c in df.columns if len(str(c)) >= 2 and f" {re.sub(r'[_\W]+', ' ', str(c).casefold()).strip()} " in norm_q]
+                        if any(w in q_lower for w in overview_words) and not cols_in_q:
+                            parsed = {
+                                "tool": "eda_data",
+                                "arguments": {"is_dataset_wide": True},
+                                "is_dataset_wide": True,
+                            }
+                            raw_content = json.dumps(parsed)
+                        elif any(w in q_lower for w in ["clean", "cleaning", "cleanse", "drop null", "missing"]):
+                            parsed = {
+                                "tool": "clean_data",
+                                "arguments": {"method": "drop_missing"},
+                                "is_dataset_wide": True,
+                            }
+                            raw_content = json.dumps(parsed)
+                        elif any(w in q_lower for w in ["how many rows", "what is this dataset about", "what columns", "tell me about"]):
+                            parsed = {
+                                "tool": "general_chat",
+                                "arguments": {"query": query_raw},
+                            }
+                            raw_content = json.dumps(parsed)
+                        else:
+                            continue
+                    else:
+                        continue
 
                 raw_content = response.content or ""
                 if initial_raw is None:
@@ -435,6 +530,49 @@ class SemanticPlanner:
                     json.dumps(parsed, ensure_ascii=False)[:4000],
                 )
 
+                # For dataset-wide overview requests (e.g. summary, overview, or what is in data without column mentions),
+                # if no columns are mentioned, allow eda_data with is_dataset_wide=True
+                is_dataset_wide_overview = False
+                if df is not None and isinstance(df, pd.DataFrame):
+                    q_lower = query_raw.lower().strip()
+                    overview_words = ["summary", "summarize", "overview", "describe", "profile", "about", "batao", "kya hai"]
+                    if any(w in q_lower for w in overview_words):
+                        norm_q = " " + re.sub(r"[_\W]+", " ", q_lower).strip() + " "
+                        cols_in_q = [c for c in df.columns if len(str(c)) >= 2 and f" {re.sub(r'[_\W]+', ' ', str(c).casefold()).strip()} " in norm_q]
+                        if not cols_in_q:
+                            is_dataset_wide_overview = True
+
+                if is_dataset_wide_overview:
+                    t_name = str(parsed.get("tool", "")).lower().strip()
+                    if t_name in ("eda_data", "eda", "clarification_needed", ""):
+                        parsed["tool"] = "eda_data"
+                        parsed["is_dataset_wide"] = True
+                        if not isinstance(parsed.get("arguments"), dict):
+                            parsed["arguments"] = {}
+                        parsed["arguments"]["is_dataset_wide"] = True
+                        parsed["arguments"].pop("columns", None)
+                        parsed["arguments"].pop("column", None)
+                    elif isinstance(parsed.get("commands"), list):
+                        for c in parsed["commands"]:
+                            if isinstance(c, dict) and str(c.get("tool", "")).lower().strip() in ("eda_data", "eda", "clarification_needed", ""):
+                                c["tool"] = "eda_data"
+                                c["is_dataset_wide"] = True
+                                if not isinstance(c.get("arguments"), dict):
+                                    c["arguments"] = {}
+                                c["arguments"]["is_dataset_wide"] = True
+                                c["arguments"].pop("columns", None)
+                                c["arguments"].pop("column", None)
+
+                if parsed.get("tool") == "clean_data" or (isinstance(parsed.get("commands"), list) and any(c.get("tool") == "clean_data" for c in parsed.get("commands", []))):
+                    calls_to_fix = parsed.get("commands") if isinstance(parsed.get("commands"), list) else [parsed]
+                    for c in calls_to_fix:
+                        if isinstance(c, dict) and c.get("tool") == "clean_data":
+                            if not isinstance(c.get("arguments"), dict):
+                                c["arguments"] = {}
+                            if not c["arguments"].get("method"):
+                                c["arguments"]["method"] = "drop_missing"
+                            c["is_dataset_wide"] = True
+
                 allowed_tool_names = {spec.name for spec in planner_specs}
                 if not cls._uses_only_selected_tools(parsed, allowed_tool_names):
                     invalid_names = []
@@ -473,34 +611,38 @@ class SemanticPlanner:
                                 context=context,
                             )
                             if completion_decision.action == "clarify":
-                                planner_auditor.record(PlannerAuditRecord(
-                                    request_id=request_id,
-                                    query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                                    model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
-                                    retrieved_tools=[s.name for s in planner_specs],
-                                    locked_tool=candidate_tool_name,
-                                    initial_raw_response=initial_raw,
-                                    validation_failures=validation_failures,
-                                    repair_attempts=repair_budget_mgr.attempts_used,
-                                    repair_history=[r.model_dump() for r in repair_budget_mgr.history],
-                                    final_decision="clarify",
-                                    final_tool_call=parsed,
-                                    stage_latencies_ms={"planning_ms": round((time.time() - t_start) * 1000, 2)},
-                                ))
-                                return {
-                                    "intent_type": IntentType.CLARIFICATION.value,
-                                    "primary_intent": IntentType.CLARIFICATION.value,
-                                    "raw_query": query_raw,
-                                    "is_ambiguous": True,
-                                    "ambiguity_reason": completion_decision.clarification_prompt or "Clarification required.",
-                                    "candidate_columns": completion_decision.candidate_columns,
-                                    "slot_filling": completion_decision.slot_filling.model_dump() if completion_decision.slot_filling else None,
-                                    "schema_version": SCHEMA_VERSION,
-                                    "prompt_version": PROMPT_VERSION,
-                                    "raw_llm_output": raw_content,
-                                    "repair_attempts": attempt - 1,
-                                    "repair_history": [r.model_dump() for r in repair_budget_mgr.history],
-                                }
+                                if is_dataset_wide_overview and primary_tool in ("eda_data", "eda"):
+                                    target_call["arguments"] = {"is_dataset_wide": True}
+                                    target_call["is_dataset_wide"] = True
+                                else:
+                                    planner_auditor.record(PlannerAuditRecord(
+                                        request_id=request_id,
+                                        query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
+                                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                                        retrieved_tools=[s.name for s in planner_specs],
+                                        locked_tool=candidate_tool_name,
+                                        initial_raw_response=initial_raw,
+                                        validation_failures=validation_failures,
+                                        repair_attempts=repair_budget_mgr.attempts_used,
+                                        repair_history=[r.model_dump() for r in repair_budget_mgr.history],
+                                        final_decision="clarify",
+                                        final_tool_call=parsed,
+                                        stage_latencies_ms={"planning_ms": round((time.time() - t_start) * 1000, 2)},
+                                    ))
+                                    return {
+                                        "intent_type": IntentType.CLARIFICATION.value,
+                                        "primary_intent": IntentType.CLARIFICATION.value,
+                                        "raw_query": query_raw,
+                                        "is_ambiguous": True,
+                                        "ambiguity_reason": completion_decision.clarification_prompt or "Clarification required.",
+                                        "candidate_columns": completion_decision.candidate_columns,
+                                        "slot_filling": completion_decision.slot_filling.model_dump() if completion_decision.slot_filling else None,
+                                        "schema_version": SCHEMA_VERSION,
+                                        "prompt_version": PROMPT_VERSION,
+                                        "raw_llm_output": raw_content,
+                                        "repair_attempts": attempt - 1,
+                                        "repair_history": [r.model_dump() for r in repair_budget_mgr.history],
+                                    }
                             elif completion_decision.action == "execute":
                                 target_call["arguments"] = completion_decision.completed_arguments
                                 target_call["is_dataset_wide"] = completion_decision.is_dataset_wide
