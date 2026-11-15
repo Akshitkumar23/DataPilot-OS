@@ -535,7 +535,10 @@ class SemanticPlanner:
                 is_dataset_wide_overview = False
                 if df is not None and isinstance(df, pd.DataFrame):
                     q_lower = query_raw.lower().strip()
-                    overview_words = ["summary", "summarize", "overview", "describe", "profile", "about", "batao", "kya hai"]
+                    overview_words = [
+                        "summary", "summarize", "overview", "describe", "profile",
+                        "about", "batao", "kya hai", "how many rows", "how many records", "row count"
+                    ]
                     if any(w in q_lower for w in overview_words):
                         norm_q = " " + re.sub(r"[_\W]+", " ", q_lower).strip() + " "
                         cols_in_q = [c for c in df.columns if len(str(c)) >= 2 and f" {re.sub(r'[_\W]+', ' ', str(c).casefold()).strip()} " in norm_q]
@@ -552,6 +555,7 @@ class SemanticPlanner:
                         parsed["arguments"]["is_dataset_wide"] = True
                         parsed["arguments"].pop("columns", None)
                         parsed["arguments"].pop("column", None)
+                        parsed["arguments"].pop("metrics", None)
                     elif isinstance(parsed.get("commands"), list):
                         for c in parsed["commands"]:
                             if isinstance(c, dict) and str(c.get("tool", "")).lower().strip() in ("eda_data", "eda", "clarification_needed", ""):
@@ -562,6 +566,7 @@ class SemanticPlanner:
                                 c["arguments"]["is_dataset_wide"] = True
                                 c["arguments"].pop("columns", None)
                                 c["arguments"].pop("column", None)
+                                c["arguments"].pop("metrics", None)
 
                 is_dataset_cleaning = False
                 if df is not None and isinstance(df, pd.DataFrame):
@@ -696,34 +701,57 @@ class SemanticPlanner:
 
                 # Preserve ordered plans. Ground each step on its actual intermediate
                 # dataframe in the orchestrator, never merge their argument state.
-                if (isinstance(parsed.get("commands"), list) and len(parsed["commands"]) > 1
-                        and all(capability_registry.get_tool_spec(c['tool']).requires_dataset for c in parsed['commands'])):
-                    calls = parsed["commands"]
-                    if len(calls) > 8:
-                        raise ValueError("INVALID_PLAN_SEQUENCE: maximum 8 steps")
-                    for call in calls:
-                        spec = capability_registry.get_tool_spec(call["tool"])
-                        if not spec.requires_dataset:
-                            raise ValueError("INVALID_PLAN_SEQUENCE: conversation cannot be mixed with execution")
-                        capability_registry.validate_tool_call(call["tool"], call.get("arguments", {}))
+                if isinstance(parsed.get("commands"), list) and len(parsed["commands"]) > 1:
+                    pruned_calls = []
+                    for c in parsed["commands"]:
+                        if not isinstance(c, dict) or not c.get("tool"):
+                            continue
+                        args = c.get("arguments")
+                        if isinstance(args, dict) and any(v is not None and v != "" and v != [] for v in args.values()):
+                            pruned_calls.append(c)
+                        elif c.get("is_dataset_wide"):
+                            pruned_calls.append(c)
 
-                    planner_auditor.record(PlannerAuditRecord(
-                        request_id=request_id,
-                        query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
-                        retrieved_tools=[s.name for s in planner_specs],
-                        locked_tool=candidate_tool_name,
-                        initial_raw_response=initial_raw,
-                        validation_failures=validation_failures,
-                        repair_attempts=repair_budget_mgr.attempts_used,
-                        repair_history=[r.model_dump() for r in repair_budget_mgr.history],
-                        final_decision="execute",
-                        final_tool_call=parsed,
-                        stage_latencies_ms={"planning_ms": round((time.time() - t_start) * 1000, 2)},
-                    ))
-                    return {"commands": calls, "schema_version": SCHEMA_VERSION,
-                            "raw_llm_output": raw_content, "repair_attempts": attempt - 1,
-                            "repair_history": [r.model_dump() for r in repair_budget_mgr.history]}
+                    if len(pruned_calls) == 1:
+                        parsed = pruned_calls[0]
+                    elif len(pruned_calls) > 1 and all(
+                        capability_registry.get_tool_spec(c['tool']) and capability_registry.get_tool_spec(c['tool']).requires_dataset
+                        for c in pruned_calls
+                    ):
+                        calls = pruned_calls
+                        if len(calls) > 8:
+                            raise ValueError("INVALID_PLAN_SEQUENCE: maximum 8 steps")
+                        for call in calls:
+                            spec = capability_registry.get_tool_spec(call["tool"])
+                            if not spec.requires_dataset:
+                                raise ValueError("INVALID_PLAN_SEQUENCE: conversation cannot be mixed with execution")
+                            capability_registry.validate_tool_call(call["tool"], call.get("arguments", {}))
+
+                        from backend.ds_engine.execution_graph import ExecutionGraphCompiler
+                        try:
+                            clean_cmds = [{"tool": c["tool"], "arguments": c.get("arguments", {})} for c in calls]
+                            ExecutionGraphCompiler.compile(clean_cmds, capability_registry)
+
+                            planner_auditor.record(PlannerAuditRecord(
+                                request_id=request_id,
+                                query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
+                                model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                                retrieved_tools=[s.name for s in planner_specs],
+                                locked_tool=candidate_tool_name,
+                                initial_raw_response=initial_raw,
+                                validation_failures=validation_failures,
+                                repair_attempts=repair_budget_mgr.attempts_used,
+                                repair_history=[r.model_dump() for r in repair_budget_mgr.history],
+                                final_decision="execute",
+                                final_tool_call=parsed,
+                                stage_latencies_ms={"planning_ms": round((time.time() - t_start) * 1000, 2)},
+                            ))
+                            return {"commands": calls, "schema_version": SCHEMA_VERSION,
+                                    "raw_llm_output": raw_content, "repair_attempts": attempt - 1,
+                                    "repair_history": [r.model_dump() for r in repair_budget_mgr.history]}
+                        except Exception as seq_err:
+                            logger.warning("MULTI_STEP_PLAN_INVALID: %s | Falling back to primary call.", seq_err)
+                            parsed = calls[0]
 
                 # Resolve minimal command or legacy dictionary into validated SemanticIntent
                 resolution = command_resolver.resolve_command(parsed, df=df, raw_query=query_raw)

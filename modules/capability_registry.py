@@ -2380,7 +2380,7 @@ class CapabilityRegistry:
 
         self.register_tool_spec(ToolSpec(
             name="general_chat",
-            description="Handles conceptual explanations, general data science questions, educational inquiries, and conversational greetings",
+            description="Handles conceptual explanations, general data science questions, educational inquiries, conversational greetings, and high-level conversational questions about the active dataset",
             input_model=GeneralChatArgs,
             objective=AnalysisObjective.CONVERSE,
             analysis_modes=[AnalysisMode.DESCRIPTIVE],
@@ -2390,7 +2390,7 @@ class CapabilityRegistry:
             adapter=adapt_chat,
             result_contract="text",
             side_effect_level="read_only",
-            synonyms=["chat", "general_response", "conversation"],
+            synonyms=["chat", "general_response", "conversation", "row_count", "dataset_info", "questions", "rows"],
             category="general_chat",
             task_family=TaskFamily.GENERAL_CHAT,
             allowed_predecessors=[],

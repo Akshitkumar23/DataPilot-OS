@@ -53,11 +53,12 @@ class ExecutionGraphCompiler:
         nodes: List[ExecutionGraphNode] = []
         previous = None
         for index, command in enumerate(commands, start=1):
-            if not isinstance(command, dict) or set(command) != {"tool", "arguments"}:
+            if not isinstance(command, dict) or "tool" not in command or not isinstance(command.get("arguments"), dict):
                 raise ValueError(
                     "INVALID_PLAN_SEQUENCE: Each step requires exactly tool and arguments."
                 )
             tool_name = command["tool"]
+            arguments = command["arguments"]
             spec = registry.get_tool_spec(tool_name)
             if spec is None:
                 raise ValueError(f"UNSUPPORTED_OPERATION: Unknown tool: {tool_name}")

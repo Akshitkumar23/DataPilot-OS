@@ -559,14 +559,28 @@ class CommandResolver:
             "target_column", "time_column", "sequence_column", "entity_id",
             "feature_columns", "features", "dimension", "dimensions",
         ]
+        tool_name = getattr(spec, "name", "")
+        if tool_name in ("eda_data", "eda"):
+            if getattr(validated_args, "is_dataset_wide", False):
+                col_arg_keys = []
+            else:
+                col_arg_keys = ["column", "columns", "target_column"]
+        elif tool_name in ("clean_data", "data_clean"):
+            if getattr(validated_args, "is_dataset_wide", False) or not getattr(validated_args, "columns", None):
+                col_arg_keys = []
+
         for key in col_arg_keys:
             val = getattr(validated_args, key, None)
             if val is not None:
                 if isinstance(val, str) and val.strip():
+                    if val.strip().lower() in ("count", "records", "rows") and getattr(validated_args, "aggregation", None) in ("count", "row_count"):
+                        continue
                     referenced_cols.append(val.strip())
                 elif isinstance(val, list):
                     for item in val:
                         if isinstance(item, str) and item.strip():
+                            if item.strip().lower() in ("count", "records", "rows") and getattr(validated_args, "aggregation", None) in ("count", "row_count"):
+                                continue
                             referenced_cols.append(item.strip())
 
         # Check nested filter items if present
