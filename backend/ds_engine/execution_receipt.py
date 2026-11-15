@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
@@ -1022,4 +1023,95 @@ class ReceiptHTMLExporter:
             status="SUCCESS"
         )
         return cls.render_badge(receipt, verified=True)
+
+
+class ReceiptRepository:
+    """Thread-safe in-memory and local disk storage for ExecutionReceipt instances."""
+
+    def __init__(self, storage_dir: Optional[str] = None):
+        self._lock = threading.Lock()
+        self._receipts: Dict[str, ExecutionReceipt] = {}
+        self._ordered_ids: List[str] = []
+        self._storage_dir = storage_dir or os.path.join(os.getcwd(), ".datapilot", "receipts")
+        self._init_storage()
+
+    def _init_storage(self) -> None:
+        try:
+            os.makedirs(self._storage_dir, exist_ok=True)
+        except Exception as e:
+            logger.debug(f"Could not initialize disk storage dir {self._storage_dir}: {e}")
+
+    def save_receipt(self, receipt: ExecutionReceipt) -> None:
+        """Stores a receipt in memory and persists to disk cache."""
+        with self._lock:
+            self._receipts[receipt.receipt_id] = receipt
+            if receipt.receipt_id in self._ordered_ids:
+                self._ordered_ids.remove(receipt.receipt_id)
+            self._ordered_ids.insert(0, receipt.receipt_id)
+
+            # Persist to disk cache
+            try:
+                os.makedirs(self._storage_dir, exist_ok=True)
+                file_path = os.path.join(self._storage_dir, f"{receipt.receipt_id}.receipt.json")
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(receipt.to_receipt_json())
+            except Exception as e:
+                logger.debug(f"Failed to persist receipt {receipt.receipt_id} to disk: {e}")
+
+    def get_receipt(self, receipt_id: str) -> Optional[ExecutionReceipt]:
+        """Retrieves receipt by ID from memory or disk cache."""
+        with self._lock:
+            if receipt_id in self._receipts:
+                return self._receipts[receipt_id]
+            # Try loading from disk
+            try:
+                file_path = os.path.join(self._storage_dir, f"{receipt_id}.receipt.json")
+                if os.path.exists(file_path):
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        receipt = ExecutionReceipt.from_receipt_json(f.read())
+                        self._receipts[receipt.receipt_id] = receipt
+                        if receipt.receipt_id not in self._ordered_ids:
+                            self._ordered_ids.append(receipt.receipt_id)
+                        return receipt
+            except Exception as e:
+                logger.debug(f"Failed to read receipt {receipt_id} from disk: {e}")
+            return None
+
+    def get_latest(self, dataset_id: Optional[str] = None) -> Optional[ExecutionReceipt]:
+        """Retrieves latest receipt, optionally filtered by dataset ID."""
+        with self._lock:
+            for rid in self._ordered_ids:
+                r = self._receipts.get(rid)
+                if not r:
+                    continue
+                if not dataset_id:
+                    return r
+                if any(inp.dataset_id == dataset_id for inp in r.inputs):
+                    return r
+            return None
+
+    def list_receipts(self, dataset_id: Optional[str] = None, limit: int = 50) -> List[ExecutionReceipt]:
+        """Returns list of recent receipts, newest first, optionally filtered by dataset ID."""
+        with self._lock:
+            results: List[ExecutionReceipt] = []
+            for rid in self._ordered_ids:
+                r = self._receipts.get(rid)
+                if not r:
+                    continue
+                if dataset_id and not any(inp.dataset_id == dataset_id for inp in r.inputs):
+                    continue
+                results.append(r)
+                if len(results) >= limit:
+                    break
+            return results
+
+    def clear(self) -> None:
+        """Clears memory state for clean test fixtures."""
+        with self._lock:
+            self._receipts.clear()
+            self._ordered_ids.clear()
+
+
+# Global singleton repository
+receipt_repo = ReceiptRepository()
 

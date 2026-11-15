@@ -74,6 +74,7 @@ from backend.api.timeseries import router as timeseries_router
 from backend.api.sql import router as sql_router
 from backend.api.reports import router as reports_router
 from backend.api.agent import router as agent_router
+from backend.api.receipt_routes import router as receipts_router, receipt_repo
 
 try:
     from backend.intelligence.ollama_service import ollama_service
@@ -207,6 +208,7 @@ app.include_router(timeseries_router, dependencies=[Depends(verify_token)])
 app.include_router(sql_router, dependencies=[Depends(verify_token)])
 app.include_router(reports_router, dependencies=[Depends(verify_token)])
 app.include_router(agent_router, dependencies=[Depends(verify_token)])
+app.include_router(receipts_router, dependencies=[Depends(verify_token)])
 
 
 def _quarantined_endpoint(path_family: str) -> JSONResponse:
