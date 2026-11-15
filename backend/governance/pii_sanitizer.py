@@ -143,33 +143,35 @@ def validate_verhoeff(number_str: str) -> bool:
 
 
 _PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
-_PAN_VALID_4TH = set("PCHFATBLJG")
 
 
 def validate_pan(pan_str: str) -> bool:
     """
     Validate Indian Permanent Account Number (10 alphanumeric uppercase characters:
-    5 uppercase letters, 4 digits, 1 uppercase letter).
+    5 uppercase letters, 4 digits, 1 uppercase letter, e.g. [A-Z]{5}[0-9]{4}[A-Z]).
     """
     if not isinstance(pan_str, str):
         return False
     cleaned = pan_str.strip().upper()
     if len(cleaned) != 10:
         return False
-    if not _PAN_REGEX.match(cleaned):
-        return False
-    return cleaned[3] in _PAN_VALID_4TH
+    return bool(_PAN_REGEX.match(cleaned))
+
+
+_SSN_PATTERN = re.compile(r"^(?:\d{3}-\d{2}-\d{4}|\d{3}\s\d{2}\s\d{4}|\d{9})$")
 
 
 def validate_ssn(ssn_str: str) -> bool:
     """
     Validate US Social Security Number format and reserved area/group/serial constraints.
+    Format must be 9 digits: either DDD-DD-DDDD, DDD DD DDDD, or DDDDDDDDD.
     """
     if not isinstance(ssn_str, str):
         return False
-    cleaned = re.sub(r"[\s\-]", "", ssn_str.strip())
-    if not cleaned.isdigit() or len(cleaned) != 9:
+    trimmed = ssn_str.strip()
+    if not _SSN_PATTERN.match(trimmed):
         return False
+    cleaned = re.sub(r"[\s\-]", "", trimmed)
     area = cleaned[:3]
     group = cleaned[3:5]
     serial = cleaned[5:9]
@@ -638,8 +640,9 @@ class PIITokenVault:
         field: Optional[str] = None,
     ) -> Tuple[str, List[PIIAuditEntry]]:
         """
-        Scan text for PII and substitute entities from right-to-left with typed tokens.
-        Returns the sanitized text string and the list of generated audit entries.
+        Scan text for PII and substitute entities with typed tokens.
+        Tokens are generated in the forward order of appearance in the text,
+        then substituted from right-to-left to preserve character indexing.
         """
         if not text or not isinstance(text, str):
             return text, []
@@ -648,21 +651,26 @@ class PIITokenVault:
         if not detections:
             return text, []
 
+        tokens: List[str] = []
         entries: List[PIIAuditEntry] = []
-        tokenized = text
 
-        # Right-to-left replacement to preserve exact character indexes
-        for d in reversed(detections):
+        # Allocate tokens in forward chronological order of appearance
+        for d in detections:
             token, entry = self.get_or_create_token(
                 raw_value=d.raw_value,
                 entity_type=d.entity_type,
                 field=field,
                 dataset_id=dataset_id,
             )
+            tokens.append(token)
             entries.append(entry)
-            tokenized = tokenized[:d.start_idx] + token + tokenized[d.end_idx:]
 
-        return tokenized, list(reversed(entries))
+        # Substitute right-to-left so slice replacements don't alter earlier indices
+        tokenized = text
+        for d, tok in zip(reversed(detections), reversed(tokens)):
+            tokenized = tokenized[:d.start_idx] + tok + tokenized[d.end_idx:]
+
+        return tokenized, entries
 
     def detokenize_text(self, tokenized_text: str, authorized: bool = True) -> str:
         """
