@@ -328,7 +328,7 @@ class PIIScanner:
     _RE_EMAIL = re.compile(
         r"(?i)\b[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b"
     )
-    _RE_PAN = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+    _RE_PAN = re.compile(r"\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b")
     _RE_SSN = re.compile(r"\b\d{3}[ -]\d{2}[ -]\d{4}\b")
     _RE_AADHAAR = re.compile(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b")
     # Credit cards: 13-19 digits, possibly separated by spaces or hyphens
