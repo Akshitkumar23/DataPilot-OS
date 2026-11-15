@@ -500,14 +500,15 @@ class StreamingEngine:
             if clean_filter:
                 sql += f" WHERE {clean_filter}"
 
-        # Apply bounded pagination
+        # Validate pagination bounds
+        if limit is not None and limit < 0:
+            raise ValueError(f"Limit must be non-negative, got: {limit}")
+        if offset < 0:
+            raise ValueError(f"Offset must be non-negative, got: {offset}")
+
         if limit is not None:
-            if limit < 0 or offset < 0:
-                raise ValueError(f"Limit and offset must be non-negative: limit={limit}, offset={offset}")
             sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
         elif offset > 0:
-            if offset < 0:
-                raise ValueError(f"Offset must be non-negative: offset={offset}")
             sql += f" OFFSET {int(offset)}"
 
         try:
