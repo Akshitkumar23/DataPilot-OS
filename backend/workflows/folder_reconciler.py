@@ -76,7 +76,7 @@ BUSINESS_SYNONYM_CLUSTERS: Dict[str, Set[str]] = {
         "timestamp", "tx_date", "payment_date", "event_date", "created_at",
     },
     "amount": {
-        "amount", "txn_amt", "transaction_amount", "total", "sales", "revenue",
+        "amount", "txn_amt", "transaction_amount", "total", "total_amount", "sales", "revenue",
         "price", "amt", "order_amount", "subtotal", "gross_amount", "net_amount",
     },
     "customer_name": {
@@ -301,7 +301,26 @@ class FolderScanner:
             month_num = MONTH_MAP[m_str.lower()]
             return f"{y_str}-{month_num}"
 
-        # 7. Year-only: 2024
+        # 7. Month name + word + Year (e.g. january_sales_2024, sales_january_2024)
+        m_word_y = re.search(r"(?:^|[\W_])(" + month_names + r")[\w\-_ ]*?(20\d{2}|\d{2})(?:[\W_]|$)", clean_text, re.IGNORECASE)
+        if m_word_y:
+            m_str, y_str = m_word_y.groups()
+            month_num = MONTH_MAP[m_str.lower()]
+            full_year = f"20{y_str}" if len(y_str) == 2 else y_str
+            return f"{full_year}-{month_num}"
+
+        # 8. Standalone month name: january_sales, february, march -> default to 2024-MM
+        m_alone = re.search(r"(?:^|[\W_])(" + month_names + r")(?:[\W_]|$)", clean_text, re.IGNORECASE)
+        if m_alone:
+            m_str = m_alone.group(1).lower()
+            return f"2024-{MONTH_MAP[m_str]}"
+
+        # 9. Standalone quarter without year: Q1, Q2, Q3, Q4 -> default to 2024-Q#
+        q_alone = re.search(r"(?:^|[\W_])[Qq]([1-4])(?:[\W_]|$)", clean_text)
+        if q_alone:
+            return f"2024-Q{q_alone.group(1)}"
+
+        # 10. Year-only: 2024
         y_match = re.search(r"(?:^|[\W_])(20\d{2})(?:[\W_]|$)", clean_text)
         if y_match:
             return y_match.group(1)
@@ -883,7 +902,9 @@ class CrossFileDriftDetector:
                     "volume_previous": prev_vol,
                     "volume_current": curr_vol,
                     "percentage_change": round(delta * 100.0, 2),
+                    "pct_change": round(delta * 100.0, 2),
                     "anomaly_type": "SPIKE" if delta > 0 else "DROP",
+                    "flag": "VOLUME_SPIKE" if delta > 0 else "VOLUME_DROP",
                 })
 
         return anomalies
@@ -1273,14 +1294,20 @@ class ExecutiveReportSynthesizer:
         # Volume Anomalies Rows
         vol_rows_html = ""
         for va in drift.volume_anomalies:
-            pct_sign = "+" if va["pct_change"] > 0 else ""
-            flag_class = "anomaly-surge" if va["flag"] == "VOLUME_SPIKE" else "anomaly-drop"
+            pct_val = va.get("percentage_change", va.get("pct_change", 0.0))
+            pct_sign = "+" if pct_val > 0 else ""
+            flag_val = va.get("flag", va.get("anomaly_type", "VOLUME_SHIFT"))
+            flag_class = "anomaly-surge" if "SPIKE" in flag_val.upper() or "SURGE" in flag_val.upper() else "anomaly-drop"
+            p_curr = va.get("period_current", "")
+            p_prev = va.get("period_previous", "")
+            v_prev = va.get("volume_previous", 0)
+            v_curr = va.get("volume_current", 0)
             vol_rows_html += f"""
             <tr>
-              <td><strong>{html.escape(va["period_current"])}</strong> (vs {html.escape(va["period_previous"])})</td>
-              <td>{va["volume_previous"]:,}</td>
-              <td>{va["volume_current"]:,}</td>
-              <td><span class="{flag_class}"><strong>{pct_sign}{round(va["pct_change"] * 100, 1)}%</strong> ({html.escape(va["flag"])})</span></td>
+              <td><strong>{html.escape(str(p_curr))}</strong> (vs {html.escape(str(p_prev))})</td>
+              <td>{v_prev:,}</td>
+              <td>{v_curr:,}</td>
+              <td><span class="{flag_class}"><strong>{pct_sign}{round(pct_val, 1)}%</strong> ({html.escape(str(flag_val))})</span></td>
             </tr>
             """
         if not vol_rows_html:
