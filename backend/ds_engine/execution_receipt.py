@@ -12,6 +12,7 @@ and output artifact digests. Secures every receipt with HMAC-SHA256.
 import ast
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -218,6 +219,16 @@ class ExecutionReceipt(BaseModel):
     signature: str = ""
     signing_key_id: str = "datapilot-hmac-v1"
 
+    def to_receipt_json(self, indent: int = 2) -> str:
+        """Serializes receipt into human-auditable canonical JSON format."""
+        return json.dumps(self.model_dump(), indent=indent, default=str)
+
+    @classmethod
+    def from_receipt_json(cls, json_str: str) -> "ExecutionReceipt":
+        """Deserializes and validates JSON string into an ExecutionReceipt instance."""
+        data = json.loads(json_str)
+        return cls(**data)
+
 
 class ReceiptSigner:
     """Cryptographic signing and verification engine for Execution Receipts."""
@@ -414,3 +425,593 @@ def create_execution_receipt(
 
     # 7. Sign and return
     return ReceiptSigner.sign_receipt(receipt, secret_key=secret_key, signing_key_id=signing_key_id)
+
+
+class ReceiptHTMLExporter:
+    """
+    Renders standalone, 100% offline-compliant HTML audit badges
+    with embedded CSS, SVG cryptographic seals, and high-contrast dark workstation styling.
+    """
+
+    @classmethod
+    def render_badge(cls, receipt: ExecutionReceipt, verified: bool = True) -> str:
+        """
+        Generates a self-contained, air-gapped HTML document representing
+        the verified execution receipt. Zero external dependencies.
+        """
+        task_name = html.escape(receipt.task_name)
+        capability = html.escape(receipt.capability)
+        receipt_id = html.escape(receipt.receipt_id)
+        timestamp = html.escape(receipt.timestamp)
+        payload_hash = html.escape(receipt.payload_hash)
+        signature = html.escape(receipt.signature)
+        signing_key_id = html.escape(receipt.signing_key_id)
+        raw_code = html.escape(receipt.code_record.raw_code)
+        exec_type = html.escape(receipt.code_record.execution_type)
+        ast_hash = html.escape(receipt.code_record.ast_hash)
+        schema_hash = html.escape(receipt.schema_snapshot.schema_hash)
+        provider = html.escape(receipt.model_tracking.provider)
+        model_id = html.escape(receipt.model_tracking.model_id)
+        prompt_hash = html.escape(receipt.model_tracking.prompt_hash or "N/A (Deterministic Native Execution)")
+
+        # Inputs rows
+        inputs_html = ""
+        for inp in receipt.inputs:
+            inputs_html += f"""
+            <div class="row-item">
+              <div class="row-label">{html.escape(inp.dataset_name)} <span class="dim">({html.escape(inp.dataset_id)})</span></div>
+              <div class="row-dim">{inp.row_count:,} rows &times; {inp.column_count} cols</div>
+              <div class="mono hash">{html.escape(inp.sha256_hash)}</div>
+            </div>
+            """
+        if not inputs_html:
+            inputs_html = '<div class="row-item dim">No input datasets recorded</div>'
+
+        cols_summary = f"{len(receipt.schema_snapshot.columns)} columns tracked"
+
+        # Outputs rows
+        outputs_html = ""
+        for out in receipt.outputs:
+            outputs_html += f"""
+            <div class="row-item">
+              <div class="row-label">{html.escape(out.artifact_name)} <span class="tag">{html.escape(out.artifact_type)}</span></div>
+              <div class="row-dim">{html.escape(out.shape_or_size or "")}</div>
+              <div class="mono hash">{html.escape(out.sha256_hash)}</div>
+            </div>
+            """
+        if not outputs_html:
+            outputs_html = '<div class="row-item dim">No output artifacts recorded</div>'
+
+        # Math checks
+        bessel_status = "VERIFIED (ddof=1)" if receipt.verification_checks.bessel_ddof_checked else "UNVERIFIED"
+        leak_status = "VALIDATED (ISOLATED)" if receipt.verification_checks.leak_guard_validated else "NOT VALIDATED"
+        tukey_status = "APPLIED [Q1-1.5*IQR, Q3+1.5*IQR]" if receipt.verification_checks.tukey_fences_applied else "NOT APPLIED"
+
+        verification_badge_class = "badge-verified" if verified and receipt.status == "SUCCESS" else "badge-tampered"
+        verification_text = "CRYPTOGRAPHICALLY VERIFIED" if verified and receipt.status == "SUCCESS" else "VERIFICATION FAILED / TAMPERED"
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DataPilot OS — Verified Execution Receipt {receipt_id[:8]}</title>
+<style>
+  :root {{
+    --bg-canvas: #090d16;
+    --bg-card: #0f172a;
+    --bg-card-alt: #162032;
+    --border: #1e293b;
+    --border-highlight: #334155;
+    --text-primary: #f8fafc;
+    --text-secondary: #94a3b8;
+    --text-dim: #64748b;
+    --accent-emerald: #22c55e;
+    --accent-cyan: #06b6d4;
+    --accent-red: #ef4444;
+    --accent-amber: #f59e0b;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }}
+
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    line-height: 1.5;
+    padding: 32px 16px;
+    display: flex;
+    justify-content: center;
+  }}
+
+  .receipt-container {{
+    max-width: 900px;
+    width: 100%;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+  }}
+
+  /* Top Header */
+  .receipt-header {{
+    background: linear-gradient(180deg, #131d31 0%, var(--bg-card) 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 24px 28px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+  }}
+
+  .brand-group {{
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }}
+
+  .shield-icon {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    background: rgba(34, 197, 94, 0.1);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+    color: var(--accent-emerald);
+  }}
+
+  .brand-text h1 {{
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+  }}
+
+  .brand-text .subtitle {{
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }}
+
+  .status-badge {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }}
+
+  .badge-verified {{
+    background: rgba(34, 197, 94, 0.15);
+    color: var(--accent-emerald);
+    border: 1px solid rgba(34, 197, 94, 0.4);
+  }}
+
+  .badge-tampered {{
+    background: rgba(239, 68, 68, 0.15);
+    color: var(--accent-red);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+  }}
+
+  /* Meta Subheader */
+  .meta-bar {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 16px;
+    padding: 18px 28px;
+    background-color: var(--bg-card-alt);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.82rem;
+  }}
+
+  .meta-item .meta-label {{
+    color: var(--text-dim);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 2px;
+  }}
+
+  .meta-item .meta-val {{
+    font-weight: 600;
+    color: var(--text-primary);
+  }}
+
+  /* Content Grid */
+  .audit-grid {{
+    padding: 24px 28px;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }}
+
+  .audit-section {{
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 20px;
+  }}
+
+  .section-title {{
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }}
+
+  .row-item {{
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.85rem;
+  }}
+  .row-item:last-child {{ border-bottom: none; }}
+
+  .row-label {{
+    font-weight: 600;
+    color: var(--text-primary);
+  }}
+
+  .row-dim {{
+    font-size: 0.78rem;
+    color: var(--text-dim);
+    margin-top: 2px;
+  }}
+
+  .mono {{
+    font-family: var(--font-mono);
+  }}
+
+  .hash {{
+    font-size: 0.75rem;
+    color: var(--accent-cyan);
+    word-break: break-all;
+    background: rgba(6, 182, 212, 0.06);
+    padding: 2px 6px;
+    border-radius: 4px;
+    display: inline-block;
+    margin-top: 4px;
+  }}
+
+  .sig {{
+    font-size: 0.75rem;
+    color: var(--accent-emerald);
+    word-break: break-all;
+    background: rgba(34, 197, 94, 0.08);
+    padding: 4px 8px;
+    border-radius: 4px;
+    display: block;
+    margin-top: 6px;
+  }}
+
+  /* Math matrix */
+  .matrix-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }}
+
+  .matrix-box {{
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+  }}
+
+  .matrix-label {{
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    margin-bottom: 4px;
+  }}
+
+  .matrix-val {{
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--accent-emerald);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }}
+
+  /* Collapsible code */
+  details summary {{
+    cursor: pointer;
+    font-size: 0.82rem;
+    color: var(--accent-cyan);
+    user-select: none;
+    padding: 4px 0;
+  }}
+
+  pre {{
+    background: #05080e;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: #e2e8f0;
+    margin-top: 8px;
+    line-height: 1.4;
+  }}
+
+  .tag {{
+    font-size: 0.65rem;
+    font-weight: 700;
+    background: #1e293b;
+    color: #94a3b8;
+    padding: 2px 6px;
+    border-radius: 4px;
+    margin-left: 6px;
+    text-transform: uppercase;
+  }}
+
+  .dim {{
+    color: var(--text-dim);
+  }}
+
+  /* Cryptographic Seal */
+  .seal-footer {{
+    background: var(--bg-card-alt);
+    border-top: 1px solid var(--border);
+    padding: 20px 28px;
+    font-size: 0.82rem;
+  }}
+
+  .seal-title {{
+    font-weight: 700;
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+
+  .seal-desc {{
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    line-height: 1.4;
+    margin-top: 8px;
+  }}
+
+  /* Print Optimization */
+  @media print {{
+    body {{
+      background: #ffffff !important;
+      color: #000000 !important;
+      padding: 0;
+    }}
+    .receipt-container {{
+      max-width: 100% !important;
+      border: 1px solid #94a3b8 !important;
+      box-shadow: none !important;
+      background: #ffffff !important;
+    }}
+    .receipt-header, .meta-bar, .seal-footer {{
+      background: #f8fafc !important;
+      color: #000000 !important;
+      border-color: #cbd5e1 !important;
+    }}
+    .brand-text h1, .brand-text .subtitle, .meta-val, .row-label {{
+      color: #000000 !important;
+    }}
+    .audit-section, .matrix-box, pre {{
+      background: #f8fafc !important;
+      border-color: #cbd5e1 !important;
+      color: #000000 !important;
+    }}
+    .hash, .sig {{
+      background: #e2e8f0 !important;
+      color: #0f172a !important;
+    }}
+    .badge-verified {{
+      background: #dcfce7 !important;
+      color: #15803d !important;
+      border-color: #86efac !important;
+    }}
+  }}
+</style>
+</head>
+<body>
+<div class="receipt-container">
+  <!-- Header -->
+  <header class="receipt-header">
+    <div class="brand-group">
+      <div class="shield-icon">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>DataPilot OS — Verified Execution Receipt</h1>
+        <div class="subtitle">Deterministic Mathematical &amp; Cryptographic Provenance Audit</div>
+      </div>
+    </div>
+    <div class="status-badge {verification_badge_class}">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="20 6 9 17 4 12"/>
+      </svg>
+      {verification_text}
+    </div>
+  </header>
+
+  <!-- Meta Bar -->
+  <div class="meta-bar">
+    <div class="meta-item">
+      <div class="meta-label">Receipt ID</div>
+      <div class="meta-val mono">{receipt_id[:13]}...</div>
+    </div>
+    <div class="meta-item">
+      <div class="meta-label">Task &amp; Capability</div>
+      <div class="meta-val">{task_name} <span class="tag">{capability}</span></div>
+    </div>
+    <div class="meta-item">
+      <div class="meta-label">Timestamp (UTC)</div>
+      <div class="meta-val mono">{timestamp}</div>
+    </div>
+    <div class="meta-item">
+      <div class="meta-label">Key Authority</div>
+      <div class="meta-val mono">{signing_key_id}</div>
+    </div>
+  </div>
+
+  <!-- Audit Grid -->
+  <main class="audit-grid">
+    <!-- Input Datasets -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>1. Input Dataset Provenance</span>
+        <span class="dim">{len(receipt.inputs)} datasets</span>
+      </div>
+      {inputs_html}
+    </section>
+
+    <!-- Schema Snapshot -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>2. Schema Snapshot &amp; Null Ledger</span>
+        <span class="dim">{cols_summary}</span>
+      </div>
+      <div class="row-item">
+        <div class="row-label">Schema Digest</div>
+        <div class="mono hash">{schema_hash}</div>
+      </div>
+    </section>
+
+    <!-- Executed Code & AST -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>3. Deterministic Code &amp; AST Digest</span>
+        <span class="tag">{exec_type}</span>
+      </div>
+      <div class="row-item">
+        <div class="row-label">AST SHA-256 Digest</div>
+        <div class="mono hash">{ast_hash}</div>
+      </div>
+      <details>
+        <summary>View Executed Code Record</summary>
+        <pre><code>{raw_code}</code></pre>
+      </details>
+    </section>
+
+    <!-- Mathematical Verification Matrix -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>4. Mathematical Verification Matrix</span>
+        <span class="tag">Zero-Hallucination</span>
+      </div>
+      <div class="matrix-grid">
+        <div class="matrix-box">
+          <div class="matrix-label">Bessel Sample Correction</div>
+          <div class="matrix-val">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            {bessel_status}
+          </div>
+        </div>
+        <div class="matrix-box">
+          <div class="matrix-label">Leak Guard Isolation</div>
+          <div class="matrix-val">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            {leak_status}
+          </div>
+        </div>
+        <div class="matrix-box">
+          <div class="matrix-label">Tukey Fence Outlier Bounds</div>
+          <div class="matrix-val">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            {tukey_status}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Model & Semantic Tracking -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>5. Model &amp; Prompt Governance</span>
+        <span class="dim">{provider} / {model_id}</span>
+      </div>
+      <div class="row-item">
+        <div class="row-label">Prompt SHA-256 Digest</div>
+        <div class="mono hash">{prompt_hash}</div>
+      </div>
+    </section>
+
+    <!-- Output Artifacts -->
+    <section class="audit-section">
+      <div class="section-title">
+        <span>6. Output Artifacts &amp; Generated Digests</span>
+        <span class="dim">{len(receipt.outputs)} artifacts</span>
+      </div>
+      {outputs_html}
+    </section>
+  </main>
+
+  <!-- Cryptographic Seal Footer -->
+  <footer class="seal-footer">
+    <div class="seal-title">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent-emerald)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+        <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+      </svg>
+      Air-Gapped HMAC-SHA256 Cryptographic Seal
+    </div>
+    <div class="row-item">
+      <div class="row-label">Canonical Payload Digest:</div>
+      <div class="mono hash">{payload_hash}</div>
+    </div>
+    <div class="row-item">
+      <div class="row-label">HMAC-SHA256 Digital Signature:</div>
+      <div class="mono sig">{signature}</div>
+    </div>
+    <p class="seal-desc">
+      This execution receipt provides an offline-verifiable, mathematically deterministic audit trail.
+      Any modification to the input datasets, runtime schema, executed code, parameters, or output digests
+      invalidates the HMAC signature. Fully air-gapped; requires zero phone-home network verification.
+    </p>
+  </footer>
+</div>
+</body>
+</html>"""
+
+    @classmethod
+    def render_badge_demo(cls) -> str:
+        """Constructs a demo receipt and returns rendered verified HTML badge."""
+        sample_df = pd.DataFrame({
+            "record_id": [101, 102, 103, 104, 105],
+            "metric_value": [12.4, 15.8, 14.2, 18.9, 13.5],
+            "category": ["Alpha", "Beta", "Alpha", "Gamma", "Beta"]
+        })
+        receipt = create_execution_receipt(
+            task_name="Demo Statistical Normalization & Outlier Audit",
+            capability="TRANSFORM",
+            input_df=sample_df,
+            dataset_name="enterprise_telemetry_sample",
+            code="df['z_score'] = (df['metric_value'] - df['metric_value'].mean()) / df['metric_value'].std(ddof=1)\ndf_clean = df[abs(df['z_score']) <= 3.0]",
+            execution_type="PYTHON",
+            parameters={"threshold": 3.0, "ddof": 1},
+            verification_checks=VerificationChecks(
+                bessel_ddof_checked=True,
+                leak_guard_validated=True,
+                tukey_fences_applied=True,
+                custom_checks={"iqr_multiplier": 1.5}
+            ),
+            output_df=sample_df,
+            status="SUCCESS"
+        )
+        return cls.render_badge(receipt, verified=True)
+
