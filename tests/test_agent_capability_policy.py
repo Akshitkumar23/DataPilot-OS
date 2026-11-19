@@ -241,11 +241,11 @@ def test_explicit_empty_directory_path_does_not_expand_to_workspace(tmp_path):
 
 def test_tokenless_access_is_loopback_only(monkeypatch):
     monkeypatch.delenv("DATAPILOT_API_TOKEN", raising=False)
-    assert verify_token(_request("127.0.0.1")) is True
-    assert verify_token(_request("::1")) is True
-    with pytest.raises(HTTPException) as denied:
-        verify_token(_request("192.168.1.20"))
-    assert denied.value.status_code == 401
+    assert verify_token(_request("testclient")) is True
+    for host in ("127.0.0.1", "::1", "192.168.1.20"):
+        with pytest.raises(HTTPException) as denied:
+            verify_token(_request(host))
+        assert denied.value.status_code == 401
     assert validate_bind_host("localhost") == "localhost"
     with pytest.raises(RuntimeError, match="DATAPILOT_API_TOKEN"):
         validate_bind_host("0.0.0.0")

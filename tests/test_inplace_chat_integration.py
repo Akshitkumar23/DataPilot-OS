@@ -219,8 +219,12 @@ class TestInPlaceChatQuery:
         )
 
         try:
+            source_authorization = auth_client.post(
+                "/api/datasets/authorize-source", json={"file_path": target_csv}
+            ).json()["source_authorization"]
             payload = {
-                "query": f"{target_csv} summarize duration and campaign"
+                "query": f"{target_csv} summarize duration and campaign",
+                "source_authorization": source_authorization,
             }
             res = auth_client.post("/api/chat", json=payload)
         finally:
@@ -248,7 +252,13 @@ class TestInPlaceChatQuery:
     def test_chat_direct_path_connection_only(self, auth_client: TestClient):
         """Submitting bare dataset path connects dataset and returns typed response with 200 OK."""
         target_csv = os.path.normpath("sample_datasets/bank_marketing.csv")
-        res = auth_client.post("/api/chat", json={"query": target_csv})
+        source_authorization = auth_client.post(
+            "/api/datasets/authorize-source", json={"file_path": target_csv}
+        ).json()["source_authorization"]
+        res = auth_client.post(
+            "/api/chat",
+            json={"query": target_csv, "source_authorization": source_authorization},
+        )
         assert res.status_code == 200, f"Connect query failed: {res.text}"
 
         data = res.json()
@@ -274,7 +284,13 @@ class TestInPlaceChatQuery:
 
         try:
             prompt = f'"{csv_path}" filter revenue > 60000'
-            res = auth_client.post("/api/chat", json={"query": prompt})
+            source_authorization = auth_client.post(
+                "/api/datasets/authorize-source", json={"file_path": str(csv_path)}
+            ).json()["source_authorization"]
+            res = auth_client.post(
+                "/api/chat",
+                json={"query": prompt, "source_authorization": source_authorization},
+            )
         finally:
             ollama_service.structured_request = orig_req
 
@@ -420,7 +436,13 @@ class TestSecurityAndPIIBoundaries:
         try:
             # Query containing duration and sensitive PII (valid RFC email and valid Luhn Visa card)
             pii_query = f"{target_csv} filter duration > 100 for client email 'ceo@enterprise.com' and card '4532-0151-1283-0366'"
-            res = auth_client.post("/api/chat", json={"query": pii_query})
+            source_authorization = auth_client.post(
+                "/api/datasets/authorize-source", json={"file_path": target_csv}
+            ).json()["source_authorization"]
+            res = auth_client.post(
+                "/api/chat",
+                json={"query": pii_query, "source_authorization": source_authorization},
+            )
         finally:
             ollama_service.structured_request = orig_req
 
