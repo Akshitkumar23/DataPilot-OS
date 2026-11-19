@@ -108,7 +108,10 @@ class TestZeroCopyInPlaceConnection:
 
         payload = {
             "source_type": "local_file",
-            "file_path": target_path
+            "file_path": target_path,
+            "source_authorization": auth_client.post(
+                "/api/datasets/authorize-source", json={"file_path": target_path}
+            ).json()["source_authorization"],
         }
         res = auth_client.post("/api/datasets/connect", json=payload)
         assert res.status_code == 200, f"Connect failed: {res.text}"
@@ -143,7 +146,10 @@ class TestZeroCopyInPlaceConnection:
 
         payload = {
             "source_type": "local_file",
-            "file_path": target_path
+            "file_path": target_path,
+            "source_authorization": auth_client.post(
+                "/api/datasets/authorize-source", json={"file_path": target_path}
+            ).json()["source_authorization"],
         }
         res = auth_client.post("/api/datasets/connect", json=payload)
         assert res.status_code == 200, f"Connect failed: {res.text}"
@@ -232,7 +238,7 @@ class TestInPlaceChatQuery:
         # Assert dataset connected in-place and made active
         active = dataset_registry.get_active()
         assert active is not None
-        assert os.path.normpath(active.file_path) == os.path.normpath(target_csv)
+        assert os.path.realpath(active.file_path) == os.path.realpath(target_csv)
         assert active.is_source_native is True
 
         # Assert zero-copy: no files added to uploads/

@@ -359,10 +359,24 @@ function AppContent() {
       // 1. Try file_path connection if it's a real desktop string path and not fakepath
       if (filePath && !isFakePath) {
         try {
+          const authorizationRes = await fetch(`${API}/api/datasets/authorize-source`, {
+            method: 'POST',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ file_path: filePath }),
+          });
+          if (!authorizationRes.ok) {
+            const errJson = await authorizationRes.json().catch(() => null);
+            throw new Error(formatApiError(errJson, authorizationRes.status) || 'Source authorization failed');
+          }
+          const authorization = await authorizationRes.json();
           const res = await fetch(`${API}/api/datasets/connect`, {
             method: 'POST',
             headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ file_path: filePath, source_type: sourceType }),
+            body: JSON.stringify({
+              file_path: filePath,
+              source_type: sourceType,
+              source_authorization: authorization.source_authorization,
+            }),
           });
           if (res.ok) {
             data = await res.json();

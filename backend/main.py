@@ -127,7 +127,6 @@ if _extra_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -157,9 +156,10 @@ def verify_token(request: Request):
     api_token = os.getenv('DATAPILOT_API_TOKEN', '').strip()
     if not api_token:
         client_host = request.client.host if request.client else ""
-        if _is_loopback_host(client_host):
+        # In-process tests have no external browser/process trust boundary.
+        if client_host == "testclient":
             return True
-        raise HTTPException(status_code=401, detail='Authentication required for non-loopback clients')
+        raise HTTPException(status_code=401, detail='Desktop API token is required')
     auth = request.headers.get('Authorization', '').strip()
     if not auth or not auth.lower().startswith('bearer '):
         raise HTTPException(status_code=401, detail='Unauthorized: Missing or invalid Bearer token')

@@ -8,7 +8,10 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
+import threading
+import time
 import urllib.parse
 from typing import List, Optional, Any, Dict, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
@@ -144,6 +147,7 @@ class ConnectRequest(BaseModel):
     file_path: str
     sheet_name: Optional[str] = None
     table_name: Optional[str] = None
+    source_authorization: Optional[str] = None
 
     @model_validator(mode="after")
     def auto_detect_source_type(self) -> "ConnectRequest":
@@ -151,6 +155,73 @@ class ConnectRequest(BaseModel):
             ext = os.path.splitext(self.file_path)[1].lower().lstrip(".")
             self.source_type = ext if ext else "csv"
         return self
+
+
+class SourceAuthorizationRequest(BaseModel):
+    file_path: str
+
+
+_source_authorizations: Dict[str, Tuple[str, float]] = {}
+_source_authorizations_lock = threading.Lock()
+_SOURCE_AUTHORIZATION_TTL_SECONDS = 120
+
+
+def _resolve_dataset_file(file_path: str) -> str:
+    """Resolve an existing dataset path without reading its contents."""
+    target_path = sanitize_dataset_path(file_path)
+    candidates = [
+        target_path,
+        os.path.normpath(target_path),
+        target_path.replace("/", "\\"),
+        target_path.replace("\\", "/"),
+        target_path.replace("\\\\", "\\"),
+    ]
+    candidates.extend(os.path.abspath(value) for value in tuple(candidates))
+    candidates.extend(os.path.expanduser(value) for value in tuple(candidates))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.realpath(candidate)
+    raise HTTPException(
+        status_code=404,
+        detail={
+            "error": True,
+            "error_code": "DATASET_NOT_FOUND",
+            "message": f"Dataset file not found: {file_path}",
+            "required_action": "Provide a valid file path to an existing dataset file.",
+        },
+    )
+
+
+def issue_source_authorization(file_path: str) -> Dict[str, str]:
+    """Issue a short-lived, one-use authorization for an exact canonical source path."""
+    canonical = _resolve_dataset_file(file_path)
+    token = secrets.token_urlsafe(32)
+    with _source_authorizations_lock:
+        now = time.monotonic()
+        expired = [key for key, (_, deadline) in _source_authorizations.items() if deadline <= now]
+        for key in expired:
+            _source_authorizations.pop(key, None)
+        _source_authorizations[token] = (os.path.normcase(canonical), now + _SOURCE_AUTHORIZATION_TTL_SECONDS)
+    return {"source_authorization": token, "safe_display_path": os.path.basename(canonical)}
+
+
+def _consume_source_authorization(token: Optional[str], canonical_path: str) -> None:
+    if not token:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": True,
+                "error_code": "SOURCE_AUTHORIZATION_REQUIRED",
+                "message": "Authorize the selected local source before connecting it.",
+                "required_action": "Select the file again or explicitly authorize the typed path.",
+            },
+        )
+    with _source_authorizations_lock:
+        authorization = _source_authorizations.pop(token, None)
+    if authorization is None or authorization[1] <= time.monotonic():
+        raise HTTPException(status_code=403, detail={"error": True, "error_code": "SOURCE_AUTHORIZATION_INVALID", "message": "Source authorization is invalid or expired."})
+    if not secrets.compare_digest(authorization[0], os.path.normcase(canonical_path)):
+        raise HTTPException(status_code=403, detail={"error": True, "error_code": "SOURCE_AUTHORIZATION_MISMATCH", "message": "Source authorization does not match the requested path."})
 
 
 class SelectSheetRequest(BaseModel):
@@ -260,6 +331,7 @@ def compute_profile_summary(df: pd.DataFrame, dataset_id: str, name: str) -> Dic
         from backend.governance.pii_sanitizer import PIIScanner, pii_vault
         pii_report = PIIScanner.scan_dataframe(df, sample_size=100)
         pii_profile = {
+            "scan_status": "succeeded",
             "has_pii": any(r.is_pii_column for r in pii_report.values()),
             "pii_columns": {
                 col: [t.value for t in r.detected_types]
@@ -281,15 +353,21 @@ def compute_profile_summary(df: pd.DataFrame, dataset_id: str, name: str) -> Dic
                 logger.warning(f"DATAPILOT_AUTO_MASK_PII failed for dataset '{dataset_id}': {mask_err}")
     except Exception as e:
         logger.warning(f"PII scanning failed in compute_profile_summary: {e}")
-        pii_profile = {"has_pii": False, "pii_columns": {}, "column_reports": {}}
+        pii_profile = {
+            "scan_status": "failed",
+            "has_pii": None,
+            "pii_columns": {},
+            "column_reports": {},
+            "error": "PII scan failed; source sensitivity is unknown.",
+        }
 
     try:
         from backend.core.dataset_registry import dataset_registry
         entry = dataset_registry.get(dataset_id)
         if entry and isinstance(entry.knowledge_model, dict):
             entry.knowledge_model["pii_profile"] = pii_profile
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Could not persist PII profile for dataset '%s': %s", dataset_id, exc)
 
     return {
         "dataset_id": dataset_id,
@@ -400,7 +478,10 @@ def extract_dataset_path(prompt: str) -> Optional[Tuple[str, str]]:
 def connect_local_dataset(
     file_path: str,
     sheet_name: Optional[str] = None,
-    table_name: Optional[str] = None
+    table_name: Optional[str] = None,
+    *,
+    source_authorization: Optional[str] = None,
+    require_authorization: bool = False,
 ) -> Tuple[Any, pd.DataFrame, Dict[str, Any]]:
     """
     Connect a dataset by file path in-place (source-native zero-copy).
@@ -419,55 +500,9 @@ def connect_local_dataset(
             }
         )
 
-    target_path = sanitize_dataset_path(file_path)
-    resolved_file = None
-    if os.path.exists(target_path) and os.path.isfile(target_path):
-        resolved_file = os.path.normpath(target_path)
-    else:
-        norm_path = os.path.normpath(target_path)
-        win_slashes = target_path.replace("/", "\\")
-        fwd_slashes = target_path.replace("\\", "/")
-        double_unslash = target_path.replace("\\\\", "\\")
-        norm_double = os.path.normpath(double_unslash)
-
-        candidates = [
-            norm_path,
-            win_slashes,
-            fwd_slashes,
-            double_unslash,
-            norm_double,
-            os.path.abspath(target_path),
-            os.path.abspath(norm_path),
-            os.path.abspath(win_slashes),
-            os.path.abspath(fwd_slashes),
-            os.path.abspath(norm_double),
-            os.path.join(os.getcwd(), target_path),
-            os.path.join(os.getcwd(), norm_path),
-            os.path.join(os.getcwd(), win_slashes),
-            os.path.join(os.getcwd(), fwd_slashes),
-            os.path.expanduser(target_path),
-            os.path.expanduser(norm_path),
-        ]
-        for c in candidates:
-            if os.path.exists(c) and os.path.isfile(c):
-                resolved_file = os.path.normpath(c)
-                break
-            elif os.path.exists(c):
-                resolved_file = c
-                break
-
-    if not resolved_file:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": True,
-                "error_code": "DATASET_NOT_FOUND",
-                "message": f"Dataset file not found: {file_path}",
-                "required_action": "Provide a valid file path to an existing dataset file."
-            }
-        )
-
-    target_path = resolved_file
+    target_path = _resolve_dataset_file(file_path)
+    if require_authorization:
+        _consume_source_authorization(source_authorization, target_path)
 
     try:
         df, load_result = dataset_loader.load(
@@ -546,30 +581,14 @@ def connect_local_dataset(
         source_storage=storage_type
     )
 
-    dataset_registry.register(dataset_id, entry)
-    dataset_registry._dataframes_cache[dataset_id] = df
-    dataset_registry.set_active(dataset_id)
-
     res = knowledge.model_dump()
-    prof_sum = compute_profile_summary(df, dataset_id, name)
-    prof_sum["is_source_native"] = is_native
-    prof_sum["source_storage"] = storage_type
-    prof_sum["sheet_name"] = load_result.sheet_name
-    prof_sum["available_sheets"] = load_result.available_sheets
-    prof_sum["safe_display_path"] = entry.get_safe_path()
-
-    res["profile_summary"] = prof_sum
-    res["is_source_native"] = is_native
-    res["source_storage"] = storage_type
-    res["sheet_name"] = load_result.sheet_name
-    res["available_sheets"] = load_result.available_sheets
-    res["safe_display_path"] = entry.get_safe_path()
-    res["source_descriptor"] = entry.get_source_descriptor()
-
     try:
         store = _get_investigation_store()
         source_fingerprint = load_result.file_hash or hashlib.sha256(
             os.path.normcase(os.path.abspath(target_path)).encode("utf-8")
+        ).hexdigest()
+        source_identity = hashlib.sha256(
+            f"{os.path.normcase(os.path.realpath(target_path))}:{source_fingerprint}".encode("utf-8")
         ).hexdigest()
         investigation_id = store.create_investigation(
             {
@@ -578,7 +597,7 @@ def connect_local_dataset(
                 "dataset_id": dataset_id,
             },
             investigation_id=f"inv_source_{dataset_id}",
-            idempotency_key=f"source:{source_fingerprint}",
+            idempotency_key=f"source:{source_identity}",
             status="source_connected",
         )
         grant_id = store.record_grant(
@@ -587,7 +606,7 @@ def connect_local_dataset(
             os.path.abspath(target_path),
             fingerprint=source_fingerprint,
             metadata={"dataset_id": dataset_id, "source_storage": storage_type},
-            idempotency_key=f"source-grant:{source_fingerprint}",
+            idempotency_key=f"source-grant:{source_identity}",
         )
         res["investigation_id"] = investigation_id
         res["source_grant_id"] = grant_id
@@ -602,6 +621,32 @@ def connect_local_dataset(
             },
         ) from exc
 
+    previous_active = dataset_registry.get_active()
+    try:
+        dataset_registry.register(dataset_id, entry)
+        dataset_registry._dataframes_cache[dataset_id] = df
+        dataset_registry.set_active(dataset_id)
+
+        prof_sum = compute_profile_summary(df, dataset_id, name)
+        prof_sum["is_source_native"] = is_native
+        prof_sum["source_storage"] = storage_type
+        prof_sum["sheet_name"] = load_result.sheet_name
+        prof_sum["available_sheets"] = load_result.available_sheets
+        prof_sum["safe_display_path"] = entry.get_safe_path()
+
+        res["profile_summary"] = prof_sum
+        res["is_source_native"] = is_native
+        res["source_storage"] = storage_type
+        res["sheet_name"] = load_result.sheet_name
+        res["available_sheets"] = load_result.available_sheets
+        res["safe_display_path"] = entry.get_safe_path()
+        res["source_descriptor"] = entry.get_source_descriptor()
+    except Exception:
+        dataset_registry.remove(dataset_id)
+        if previous_active is not None:
+            dataset_registry.set_active(previous_active.dataset_id)
+        raise
+
     return entry, df, res
 
 
@@ -612,11 +657,19 @@ def connect_dataset(request: ConnectRequest):
         entry, df, res = connect_local_dataset(
             request.file_path,
             sheet_name=request.sheet_name,
-            table_name=request.table_name
+            table_name=request.table_name,
+            source_authorization=request.source_authorization,
+            require_authorization=True,
         )
         return res
     except HTTPException as e:
         return JSONResponse(status_code=e.status_code, content=e.detail)
+
+
+@router.post("/authorize-source")
+def authorize_source(request: SourceAuthorizationRequest):
+    """Create an explicit, one-use authorization before a local source is read."""
+    return issue_source_authorization(request.file_path)
 
 
 @router.get("/excel-sheets")

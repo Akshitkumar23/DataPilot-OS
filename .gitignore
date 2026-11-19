@@ -73,6 +73,12 @@ training/artifacts/
 
 # Runtime Persistence Databases & History
 backend/data/*.json
+backend/data/*.sqlite
+backend/data/*.sqlite3
+backend/data/*.sqlite-wal
+backend/data/*.sqlite-shm
+backend/data/*.sqlite3-wal
+backend/data/*.sqlite3-shm
 
 # Internal Audit Reports, Test Dumps & Temporary Artifacts
 *.patch

@@ -1,7 +1,7 @@
 """
 DataPilot OS — Graph API Router.
 """
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from typing import Dict, Any, Optional
 from pydantic import BaseModel
 
@@ -23,7 +23,10 @@ async def get_graph_state(graph_id: str):
 
 @router.post("/run")
 async def run_graph(request: GraphRunRequest):
-    # Creates graph using task_planner.create_graph(intent, dataset_context, workflow_id)
-    # Runs graph using graph_executor.execute_graph(graph, state, workflow_state)
-    _active_graphs[request.workflow_id] = {"status": "RUNNING"}
-    return {"workflow_state": "STARTED"}
+    raise HTTPException(
+        status_code=501,
+        detail={
+            "error_code": "GRAPH_EXECUTION_NOT_IMPLEMENTED",
+            "message": "Graph execution is not connected; no workflow was started.",
+        },
+    )
