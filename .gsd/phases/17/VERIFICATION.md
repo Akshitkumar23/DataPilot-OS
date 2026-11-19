@@ -1,83 +1,72 @@
 ---
 phase: 17
-verified: 2026-11-19T14:04:17+05:30
+verified: 2026-11-19T17:20:00+05:30
 status: passed
-score: 8/8 must-haves verified
+score: 12/12 acceptance truths verified
 is_re_verification: true
 gaps: []
 ---
 
-# Phase 17 Verification
+# Phase 17 Final Functional Verification
 
 ## Verdict
 
-**Passed. Phase 17 is ready to close.** The first hostile run exposed two production state-boundary gaps and two stale regression assertions. Fixes landed without weakening the adversarial tests; re-verification passed every Phase 17 must-have.
+**PASS. Phase 17 is ready to close.** The final implementation passed the maintained functional, adversarial, persistence, security, source-native, workspace-agent, restart/event, and UI build checks. Earlier approval-binding, source-authorization, cancellation, and combined-workflow gaps were fixed in production rather than bypassed in tests.
 
-## Must-Haves
+## Acceptance truths
 
-### Truths
-
-| Truth | Status | Evidence |
+| Truth | Result | Evidence |
 |---|---|---|
-| Plans and tasks survive restart with version/idempotency protection | VERIFIED | Hostile restart/stale-version/event-idempotency checks passed. |
-| Capability approvals bind task/version/tool/arguments/grants and cannot replay | VERIFIED | Scope-expansion and replay attacks were rejected. |
-| Python/npm-style subprocesses do not auto-run without a real sandbox | VERIFIED | Autonomous Python returned `APPROVAL_REQUIRED`; focused security suite passed. |
-| Tokenless backend cannot bind non-loopback | VERIFIED | `validate_bind_host("0.0.0.0")` failed closed. |
-| Local datasets are read in place with a scoped grant and no hidden upload | VERIFIED | Unicode-path source remained unchanged; upload directory did not gain a file. |
-| Model/planner outage is explicit and never fake success | VERIFIED | Plan endpoint returned HTTP 503 / `INTENT_PLANNER_UNAVAILABLE`. |
-| Act executes only an explicitly approved exact plan | VERIFIED | Approval-false read-only Act is rejected before the executor; approval/plan/version identity remains exact. |
-| Cancellation cannot rewrite a terminal outcome | VERIFIED | Cancelling a succeeded task returns conflict and preserves `succeeded`. |
+| Plan remains non-mutating | PASS | Plan/Act contract and adversarial suites pass; workspace mutation is absent before approval. |
+| Act executes only the exact current plan/version/arguments | PASS | Exact persisted plan checks plus final durable tool-binding regression pass. |
+| Approval binds task, plan version, tool, normalized arguments, and grants | PASS | `test_phase17_final_verification.py` proves tool swapping fails without consuming the legitimate approval. |
+| Approval replay and stale versions fail closed | PASS | Adversarial and persistence suites pass replay/version scenarios. |
+| Local source access is authorized before file loading | PASS | Source authorization suite proves one-use path-bound authorization and pre-loader rejection. |
+| Desktop sources are read in place without hidden upload | PASS | Source-native chat/dialog tests pass and preserve the original source path. |
+| Workspace requests use typed workspace tools | PASS | Workspace Home Copilot and unified-agent behavioral tests pass. |
+| Data-science requests remain on deterministic analytical execution | PASS | Plan/Act and in-place analytical integration suites pass. |
+| Combined tasks use real DS evidence before workspace mutation | PASS | First Act persists DS evidence and resolved arguments; second approval performs the workspace write. Different DS results produce different report contents. |
+| Cancellation and terminal state transitions are consistent | PASS | Mid-run cancellation stops before the next step; completed terminal tasks cannot be overwritten. |
+| Restart/resume, idempotency, and ordered events are durable | PASS | Investigation-store and adversarial restart/event tests pass. |
+| Local API, verification tools, PII scan failures, and graph stub fail safely | PASS | Capability/source-security suites pass; subprocess verification cannot self-approve, real loopback needs a token, PII scan failure is explicit, and Graph returns 501. |
 
-### Artifacts
+## Final empirical evidence
 
-| Path | Exists | Substantive | Wired |
-|---|---:|---:|---:|
-| `backend/persistence/investigation_store.py` | yes | yes | yes |
-| `backend/persistence/migrations/001_investigation_store.sql` | yes | yes | yes |
-| `backend/agent/permissions.py` | yes | yes | yes |
-| `backend/api/chat.py` | yes | yes | yes |
-| `backend/api/agent.py` | yes | yes | yes |
-| `backend/api/datasets.py` | yes | yes | yes |
-| `src/App.jsx` | yes | yes | yes; pre-existing user telemetry hunks remain uncommitted |
-| `tests/test_phase17_adversarial.py` | yes | yes | yes |
+### Integrated Phase 17 suite
 
-### Key Links
+Command:
 
-| From | To | Via | Status |
-|---|---|---|---|
-| Home Copilot Plan | SQLite plan version | `/api/chat` durable persistence | VERIFIED |
-| Home Copilot Act | exact durable plan | `get_plan_version(plan_id, version)` | VERIFIED |
-| Home Copilot Act | exact approval boundary | explicit approval before executor | VERIFIED |
-| Native source | source grant | `connect_local_dataset` fingerprint and grant | VERIFIED |
-| Durable task | resumable client events | status/events endpoints | VERIFIED |
-| Cancel endpoint | terminal state machine | optimistic terminal transition | VERIFIED |
+```powershell
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1'
+.\.venv\Scripts\python.exe -m pytest tests\test_phase17_final_verification.py tests\test_phase17_adversarial.py tests\test_source_native_chat_and_dialog.py tests\test_source_authorization_security.py tests\test_inplace_chat_integration.py tests\test_plan_act_contract.py tests\test_workspace_path_security_adversarial.py tests\test_workspace_agent_acceptance.py tests\test_unified_agent_architecture.py tests\test_live_workspace_agent.py tests\test_investigation_store.py tests\test_agent_capability_policy.py -q
+```
 
-## Empirical Evidence
+Result: **153 passed, 10 skipped, 1 third-party deprecation warning; exit code 0; 133.04s.**
 
-1. `python -m pytest tests/test_phase17_adversarial.py -q`  
-   Initial result: **8 passed, 2 failed**. Production was fixed. Unchanged hostile re-run: **10 passed** in 6.63s.
+### Production UI build
 
-2. Planned integration regression command  
-   Initial result: **75 passed, 10 skipped, 2 failed**. The unsafe autonomous-command expectation and brittle line-range SHA assertion were replaced with approval-aware and behavioral contracts. Re-run: **77 passed, 10 skipped** in 87.77s.
+Command: `npm run build`
 
-3. `python -m pytest tests/test_investigation_store.py tests/test_agent_capability_policy.py -q`  
-   Result: **25 passed** in 7.78s.
+Result: **PASS; 1,809 modules transformed; exit code 0.** The existing large-chunk advisory remains non-blocking.
 
-4. `npm run build`  
-   Result: **passed**, 1,809 modules transformed in 819ms. The existing large-chunk warning remains non-blocking.
+### Diff and ownership checks
 
-5. Anti-pattern scan over Phase 17 production diff  
-   Result: no new TODO/FIXME/HACK/placeholder/empty-exception matches.
+- `git diff --check` passed for verifier artifacts.
+- `src/App.jsx` remains modified only by pre-existing user-owned memory telemetry hunks in the working tree; verifier artifacts do not stage or commit it.
+- Runtime SQLite/WAL/SHM files are ignored and were not committed.
 
-## Fixes Proven by Re-verification
+## Important fixed gaps
 
-- `0b04e1d`: explicit Act approval plus terminal-state protection.
-- `8ae5c02`: approved command workspace resolution restored without an unsafe bypass.
-- `446bfe0`: command acceptance now exercises one-use approval.
-- `54f9c2a`: brittle App line hash replaced by behavioral source-native contract.
+- Chat now consumes the exact durable approval binding atomically and builds authorization from persisted rows.
+- Mismatched tool/grant bindings remain unconsumed; a legitimate approval can still be used afterward.
+- Workspace and coordinated agent paths require source authorization before reading a supplied path.
+- Verification checks cannot mint their own subprocess approval.
+- Combined DS/workspace execution is a two-approval state machine: compute and show resolved output first, mutate only after fresh review.
+- Cancellation requests are checked between steps and terminal states cannot be rewritten.
 
-## Limitations
+## Limitations / intentionally deferred
 
-- Visual desktop interaction was not manually inspected; the production Vite build passed and the source-native renderer branch is covered by focused tests.
-- Windows OS-level subprocess sandboxing is not implemented in Phase 17; command approval therefore remains mandatory by design.
-- Test execution creates untracked `backend/data/investigations.sqlite3`; it must stay uncommitted and should be handled by runtime data-directory configuration or ignore policy.
+- A Windows OS-level subprocess sandbox is not part of Phase 17; subprocess approval remains mandatory.
+- Live packaged Electron visual interaction was not manually exercised in this verifier turn; native-path behavior is covered by automated integration tests and the Vite production build.
+- The generated JavaScript bundle retains the existing size advisory.
+- Repository-wide dead-code deletion, large-data lazy loading, and desktop application automation remain later roadmap phases.
