@@ -208,6 +208,140 @@ def test_home_copilot_routes_approved_write_and_process_tools(
     assert acted.json()["status"] == "SUCCEEDED"
 
 
+def test_home_copilot_coordinated_plan_executes_ds_before_workspace(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    report_path = tmp_path / "analysis-report.md"
+    workspace_plan = _workspace_plan(tmp_path, [
+        TaskStep(
+            tool_name="create_file",
+            arguments={"path": str(report_path), "content": "approved analysis report"},
+            requires_approval=True,
+        ),
+    ])
+    monkeypatch.setattr("backend.agent.planner.generate_task_plan", lambda **_kwargs: workspace_plan)
+    monkeypatch.setattr(chat_api.planning_agent, "plan_query", lambda **_kwargs: {
+        "primary_intent": "DATA_PROFILING",
+        "execution_plan": [{
+            "step_number": 1,
+            "step_name": "Profile dataset",
+            "description": "Analyze the dataset before reporting.",
+            "action_type": "profile_data",
+            "parameters": {},
+            "requires_dataset": False,
+            "side_effect_level": "read_only",
+            "expected_artifacts": ["summary"],
+        }],
+    })
+    stage_calls: list[str] = []
+    monkeypatch.setattr(
+        chat_api.QueryOrchestrator,
+        "process_validated_plan",
+        staticmethod(lambda **_kwargs: stage_calls.append("data_science") or CanonicalQueryResponse(
+            request_id="coordinated-ds",
+            status="SUCCEEDED",
+            phase="SUCCEEDED",
+            result={"summary": "dataset profiled"},
+        )),
+        raising=False,
+    )
+
+    planned_response = durable_client.post("/api/chat", json={
+        "query": "Analyze sales.csv and write analysis-report.md in the workspace",
+        "mode": "plan",
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert planned_response.status_code == 200, planned_response.text
+    planned = planned_response.json()["plan"]
+    assert planned["task_envelope"]["domain"] == "COORDINATED"
+    assert planned["coordinated_stages"]["data_science_command_count"] == 1
+    assert planned["execution_plan"][1]["depends_on"] == [1]
+
+    acted = durable_client.post("/api/chat", json={
+        "query": "Run the approved hybrid plan",
+        "mode": "act",
+        "plan_id": planned["plan_id"],
+        "plan_version": planned["plan_version"],
+        "approval": True,
+        "context": {"workspace_path": str(tmp_path)},
+    })
+
+    assert acted.status_code == 200, acted.text
+    body = acted.json()
+    assert body["status"] == "SUCCEEDED"
+    assert stage_calls == ["data_science"]
+    assert report_path.read_text(encoding="utf-8") == "approved analysis report"
+    assert [item["stage"] for item in body["result"]["evidence"]] == ["data_science", "workspace"]
+    events = chat_api._investigation_store.list_events_after(body["result"]["task_id"])
+    assert [event["payload"]["stage"] for event in events if event["kind"] == "coordinated_stage_completed"] == [
+        "data_science",
+        "workspace",
+    ]
+
+
+@pytest.mark.parametrize("swap", ["tool", "grant"])
+def test_durable_approval_swap_fails_without_consuming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    swap: str,
+) -> None:
+    store = InvestigationStore(tmp_path / f"approval-{swap}.sqlite3")
+    monkeypatch.setattr(chat_api, "_investigation_store", store)
+    investigation_id = "plan-binding"
+    task_id = "task-binding"
+    good_grant = "grant-good"
+    other_grant = "grant-other"
+    approval_id = "approval-binding"
+    target = tmp_path / "evidence.txt"
+    target.write_text("evidence", encoding="utf-8")
+    arguments = {"path": str(target)}
+    plan = {
+        "plan_id": investigation_id,
+        "plan_version": 1,
+        "commands": [{"tool": "read_file", "arguments": arguments}],
+        "execution_approvals": [{
+            "approval_id": approval_id,
+            "task_id": task_id,
+            "tool_id": "read_file",
+            "arguments_hash": hash_tool_arguments(arguments),
+            "grant_ids": [good_grant],
+        }],
+        "steps": [],
+    }
+    store.create_investigation({}, investigation_id=investigation_id, idempotency_key=f"{swap}:inv")
+    store.append_plan_version(investigation_id, plan, expected_version=0, idempotency_key=f"{swap}:plan")
+    store.create_task_run(investigation_id, 1, task_id=task_id, idempotency_key=f"{swap}:task")
+    store.record_grant(investigation_id, "read", str(tmp_path), grant_id=good_grant, idempotency_key=f"{swap}:good")
+    store.record_grant(investigation_id, "read", str(tmp_path), grant_id=other_grant, idempotency_key=f"{swap}:other")
+    stored_tool = "list_directory" if swap == "tool" else "read_file"
+    stored_grants = [other_grant] if swap == "grant" else [good_grant]
+    store.record_approval(
+        task_id,
+        1,
+        stored_tool,
+        hash_tool_arguments(arguments),
+        stored_grants,
+        (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        approval_id=approval_id,
+        idempotency_key=f"{swap}:approval",
+    )
+
+    with pytest.raises((ApprovalUnavailable, PermissionDeniedError)):
+        chat_api._authorize_plan_command(plan, 0)
+
+    consumed = store.consume_bound_approval(
+        approval_id,
+        task_id=task_id,
+        plan_version=1,
+        tool_id=stored_tool,
+        normalized_args_hash=hash_tool_arguments(arguments),
+        grant_ids=stored_grants,
+    )
+    assert consumed["consumed_at"]
+
+
 def test_mid_run_cancel_stops_before_next_workspace_step(
     durable_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

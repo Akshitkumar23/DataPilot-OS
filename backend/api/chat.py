@@ -9,6 +9,7 @@ Returns canonical query response contracts with appropriate HTTP status codes:
 """
 
 import logging
+import json
 import os
 import re
 import time
@@ -160,46 +161,94 @@ def _authorize_plan_command(plan: Dict[str, Any], step_index: int) -> str:
         authorize_tool_call,
         workspace_registry,
     )
+    from backend.agent.permissions import hash_tool_arguments
 
     bindings = plan.get("execution_approvals") or []
     commands = plan.get("commands") or []
     if step_index >= len(bindings) or step_index >= len(commands) or not isinstance(bindings[step_index], dict):
         raise PermissionDeniedError("APPROVAL_BINDING_MISSING", "The plan step has no bound execution approval.")
-    binding = bindings[step_index]
     command = commands[step_index]
-    approval_id = str(binding.get("approval_id") or "")
-    consumed = _get_investigation_store().consume_approval(approval_id)
-    grant_ids = list(binding.get("grant_ids") or [])
-    task_id = str(binding.get("task_id") or "")
-    capability = CapabilityType(str(binding.get("capability") or "read"))
-    scope = str(binding.get("scope") or "")
+    actual_tool_id = str(command.get("tool") or "")
+    normalized_args = dict(command.get("arguments") or {})
+    normalized_args_hash = hash_tool_arguments(normalized_args)
+    plan_version = int(plan.get("plan_version") or 0)
+    store = _get_investigation_store()
+
+    durable = store.get_plan_version(str(plan.get("plan_id") or ""), plan_version)
+    durable_plan = dict((durable or {}).get("plan") or {})
+    durable_bindings = durable_plan.get("execution_approvals") or []
+    if step_index >= len(durable_bindings) or not isinstance(durable_bindings[step_index], dict):
+        raise ApprovalUnavailable("Durable plan approval binding is missing")
+    durable_binding = durable_bindings[step_index]
+    approval_id = str(durable_binding.get("approval_id") or "")
+    expected_task_id = str(durable_binding.get("task_id") or "")
+    expected_grant_ids = sorted(set(str(item) for item in durable_binding.get("grant_ids") or []))
+
+    # Resolve authorization only from durable rows. The plan contributes the
+    # actual command, never capability/scope bindings.
+    with store._transaction() as connection:
+        approval_row = connection.execute(
+            "SELECT approvals.*, task_runs.investigation_id FROM approvals "
+            "JOIN task_runs ON task_runs.task_id = approvals.task_id "
+            "WHERE approvals.approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if approval_row is None:
+            raise ApprovalUnavailable("Approval is missing, expired, or already consumed")
+        if str(approval_row["task_id"]) != expected_task_id:
+            raise ApprovalUnavailable("Approval task binding does not match the durable plan")
+        grant_ids = sorted(set(str(item) for item in json.loads(approval_row["grant_ids_json"])))
+        if grant_ids != expected_grant_ids:
+            raise ApprovalUnavailable("Approval grant binding does not match the durable plan")
+        placeholders = ",".join("?" for _ in grant_ids)
+        grant_rows = connection.execute(
+            f"SELECT * FROM source_grants WHERE grant_id IN ({placeholders}) "
+            "AND investigation_id = ? AND revoked_at IS NULL",
+            (*grant_ids, approval_row["investigation_id"]),
+        ).fetchall() if grant_ids else []
+    grants_by_id = {str(row["grant_id"]): row for row in grant_rows}
+    if len(grants_by_id) != len(set(grant_ids)):
+        raise ApprovalUnavailable("Approval references an unavailable capability grant")
+
+    task_id = expected_task_id
     for grant_id in grant_ids:
+        metadata = json.loads(grants_by_id[str(grant_id)]["metadata_json"] or "{}")
+        if metadata.get("task_id") not in {None, task_id} or metadata.get("tool_id") not in {None, actual_tool_id}:
+            raise ApprovalUnavailable("Approval grant does not match this exact tool call")
+    consumed = store.consume_bound_approval(
+        approval_id,
+        task_id=task_id,
+        plan_version=plan_version,
+        tool_id=actual_tool_id,
+        normalized_args_hash=normalized_args_hash,
+        grant_ids=grant_ids,
+    )
+    for grant_id in consumed["grant_ids"]:
+        persisted_grant = grants_by_id[str(grant_id)]
         workspace_registry.register_capability_grant(CapabilityGrant(
             grant_id=str(grant_id),
             task_id=task_id,
-            capability=capability,
-            scope_path=scope if os.path.exists(scope) else None,
+            capability=CapabilityType(str(persisted_grant["capability"])),
+            scope_path=str(persisted_grant["scope"]),
         ))
     workspace_registry.register_bound_approval(BoundApproval(
         token=approval_id,
-        task_id=task_id,
-        plan_version=str(plan.get("plan_version")),
-        tool_id=str(binding.get("tool_id") or ""),
-        arguments_hash=str(binding.get("arguments_hash") or ""),
-        grant_ids=tuple(grant_ids),
-        expires_at=datetime.fromisoformat(str(binding.get("expires_at"))),
+        task_id=str(consumed["task_id"]),
+        plan_version=str(consumed["plan_version"]),
+        tool_id=str(consumed["tool_id"]),
+        arguments_hash=str(consumed["normalized_args_hash"]),
+        grant_ids=tuple(consumed["grant_ids"]),
+        expires_at=datetime.fromisoformat(str(approval_row["expires_at"])),
     ))
     authorize_tool_call(
         task_id,
-        str(plan.get("plan_version")),
-        str(binding.get("tool_id") or ""),
-        dict(command.get("arguments") or {}),
-        grant_ids,
+        str(plan_version),
+        actual_tool_id,
+        normalized_args,
+        consumed["grant_ids"],
         approval_token=approval_id,
     )
     workspace_registry.register_approval_token(approval_id)
-    if consumed["task_id"] != task_id or consumed["normalized_args_hash"] != binding.get("arguments_hash"):
-        raise PermissionDeniedError("APPROVAL_BINDING_MISMATCH", "Durable approval does not match this exact plan.")
     return task_id
 
 
@@ -545,9 +594,28 @@ def _handle_plan_request(
                 workspace_path=(req.context or {}).get("workspace_path"),
                 context_files=(req.context or {}).get("context_files") or [],
             )
+            data_science_plan = None
+            data_science_steps: List[Dict[str, Any]] = []
+            data_science_commands: List[Dict[str, Any]] = []
+            if domain == "COORDINATED":
+                data_science_plan = planning_agent.plan_query(
+                    query_raw=query_raw,
+                    df=df,
+                    conversation_history=req.conversation_history,
+                    context=req.context,
+                )
+                if data_science_plan.get("error_code"):
+                    planned = data_science_plan
+                    raise ValueError(data_science_plan.get("error_message") or data_science_plan["error_code"])
+                data_science_steps = list(data_science_plan.get("execution_plan") or [])
+                data_science_commands = list(data_science_plan.get("commands") or [
+                    {"tool": step.get("action_type"), "arguments": step.get("parameters") or {}}
+                    for step in data_science_steps
+                ])
+
             workspace_steps = [
                 {
-                    "step_number": index,
+                    "step_number": len(data_science_steps) + index,
                     "step_name": step.tool_name,
                     "description": step.explanation,
                     "action_type": step.tool_name,
@@ -555,23 +623,38 @@ def _handle_plan_request(
                     "requires_dataset": False,
                     "side_effect_level": "mutation" if step.requires_approval else "read_only",
                     "expected_artifacts": ["workspace_result"],
+                    "depends_on": [data_science_steps[-1].get("step_number", len(data_science_steps))] if data_science_steps else [],
                 }
                 for index, step in enumerate(workspace_plan.steps, start=1)
             ]
+            workspace_commands = [{"tool": step.tool_name, "arguments": step.arguments} for step in workspace_plan.steps]
+            if domain == "COORDINATED" and (not data_science_commands or not workspace_commands):
+                planned = {
+                    "error_code": "COORDINATED_PLAN_INVALID",
+                    "error_message": "Coordinated tasks require both data-science and workspace stages.",
+                }
+                raise ValueError(planned["error_message"])
             planned = {
                 "primary_intent": "WORKSPACE_AGENT" if domain == "WORKSPACE" else "COORDINATED_AGENT",
-                "execution_plan": workspace_steps,
-                "commands": [{"tool": step.tool_name, "arguments": step.arguments} for step in workspace_plan.steps],
+                "execution_plan": data_science_steps + workspace_steps,
+                "commands": data_science_commands + workspace_commands,
                 "workspace_plan": workspace_plan.model_dump(),
+                "data_science_plan": data_science_plan,
+                "coordinated_stages": ({
+                    "data_science_command_count": len(data_science_commands),
+                    "workspace_command_count": len(workspace_commands),
+                    "workspace_depends_on_data_science": True,
+                } if domain == "COORDINATED" else None),
                 "is_ambiguous": workspace_plan.is_ambiguous,
                 "needs_review": workspace_plan.is_ambiguous,
                 "clarification": workspace_plan.clarification_needed,
             }
         except Exception as exc:
-            planned = {
-                "error_code": getattr(exc, "code", "WORKSPACE_PLANNING_FAILED"),
-                "error_message": getattr(exc, "message", str(exc)),
-            }
+            if not isinstance(locals().get("planned"), dict) or not planned.get("error_code"):
+                planned = {
+                    "error_code": getattr(exc, "code", "WORKSPACE_PLANNING_FAILED"),
+                    "error_message": getattr(exc, "message", str(exc)),
+                }
     else:
         planned = planning_agent.plan_query(
             query_raw=query_raw,
@@ -833,7 +916,29 @@ def _cancelled_response(plan: Dict[str, Any], request_id: str, task_id: str) -> 
     )
 
 
-def _execute_workspace_plan(plan: Dict[str, Any], request_id: str, task_id: str) -> CanonicalQueryResponse:
+def _append_coordinated_stage_event(task_id: str, request_id: str, stage: str, status: str) -> None:
+    store = _get_investigation_store()
+    task = store.resume_task(task_id)
+    if not task or str(task["status"]).lower() in {"succeeded", "failed", "cancelled"}:
+        return
+    store.append_event(
+        task_id,
+        "coordinated_stage_completed",
+        {"stage": stage, "status": status, "evidence": f"{stage}:{status}"},
+        idempotency_key=f"{request_id}:stage:{stage}",
+        expected_version=task["version"],
+        task_status="running",
+    )
+
+
+def _execute_workspace_plan(
+    plan: Dict[str, Any],
+    request_id: str,
+    task_id: str,
+    *,
+    command_offset: int = 0,
+    commands: Optional[List[Dict[str, Any]]] = None,
+) -> CanonicalQueryResponse:
     from backend.agent.orchestrator import task_orchestrator
     from backend.agent.planner import WorkspaceTaskPlan
     from backend.agent.registry import ToolCategory, agent_tool_registry
@@ -848,7 +953,9 @@ def _execute_workspace_plan(plan: Dict[str, Any], request_id: str, task_id: str)
         step.status = "PENDING"
     task_orchestrator.register_plan(workspace_plan)
     execution_steps = []
-    for index, command in enumerate(plan.get("commands") or []):
+    workspace_commands = commands if commands is not None else list(plan.get("commands") or [])
+    for local_index, command in enumerate(workspace_commands):
+        index = command_offset + local_index
         if _task_cancel_requested(task_id):
             agent_tools.cancel_running_command(task_id)
             return _cancelled_response(plan, request_id, task_id)
@@ -863,7 +970,7 @@ def _execute_workspace_plan(plan: Dict[str, Any], request_id: str, task_id: str)
             agent_tools.cancel_running_command(task_id)
             return _cancelled_response(plan, request_id, task_id)
         execution_steps.append({
-            "step_number": index + 1,
+            "step_number": local_index + 1,
             "tool": tool_name,
             "arguments": command.get("arguments") or {},
             "status": "SUCCEEDED" if result.success else "FAILED",
@@ -892,6 +999,77 @@ def _execute_workspace_plan(plan: Dict[str, Any], request_id: str, task_id: str)
     )
 
 
+def _execute_coordinated_plan(
+    req: ChatRequest,
+    plan: Dict[str, Any],
+    stored_query: str,
+    df: Optional[pd.DataFrame],
+    request_id: str,
+    output_frames: List[pd.DataFrame],
+    task_id: str,
+) -> CanonicalQueryResponse:
+    stages = plan.get("coordinated_stages") or {}
+    ds_count = int(stages.get("data_science_command_count") or 0)
+    commands = list(plan.get("commands") or [])
+    if ds_count < 1 or ds_count >= len(commands):
+        _stored_plan_error(request_id, "COORDINATED_PLAN_INVALID", "Coordinated plan must preserve data-science and workspace stages.", 422)
+
+    ds_plan = {
+        **plan,
+        "commands": commands[:ds_count],
+        "execution_approvals": list(plan.get("execution_approvals") or [])[:ds_count],
+        "steps": list((plan.get("data_science_plan") or {}).get("execution_plan") or []),
+        "execution_plan": list((plan.get("data_science_plan") or {}).get("execution_plan") or []),
+        "task_envelope": {**(plan.get("task_envelope") or {}), "domain": "DATA_SCIENCE"},
+    }
+    ds_response = _execute_stored_plan(req, ds_plan, stored_query, df, request_id, output_frames, task_id)
+    ds_status = str(ds_response.status).upper()
+    if ds_status == "CANCELLED":
+        return ds_response
+    _append_coordinated_stage_event(task_id, request_id, "data_science", ds_status)
+    if ds_status != "SUCCEEDED":
+        ds_response.plan = {**plan, "execution_mode": "act", "failed_stage": "data_science"}
+        return ds_response
+
+    workspace_response = _execute_workspace_plan(
+        plan,
+        request_id,
+        task_id,
+        command_offset=ds_count,
+        commands=commands[ds_count:],
+    )
+    workspace_status = str(workspace_response.status).upper()
+    if workspace_status == "CANCELLED":
+        return workspace_response
+    _append_coordinated_stage_event(task_id, request_id, "workspace", workspace_status)
+    evidence = [
+        {"stage": "data_science", "status": ds_status},
+        {"stage": "workspace", "status": workspace_status},
+    ]
+    if workspace_status != "SUCCEEDED":
+        workspace_response.result = {
+            "data_science": ds_response.result,
+            "workspace": workspace_response.result,
+            "evidence": evidence,
+        }
+        return workspace_response
+    return CanonicalQueryResponse(
+        request_id=request_id,
+        status="SUCCEEDED",
+        decision="execute",
+        phase="SUCCEEDED",
+        plan={**plan, "execution_mode": "act", "completed_stages": ["data_science", "workspace"], "task_id": task_id},
+        response="Completed approved data-science analysis and dependent workspace stage.",
+        result={
+            "task_id": task_id,
+            "data_science": ds_response.result,
+            "workspace": workspace_response.result,
+            "evidence": evidence,
+        },
+        workflow_id=plan.get("plan_id"),
+    )
+
+
 def _execute_stored_plan(
     req: ChatRequest,
     plan: Dict[str, Any],
@@ -907,7 +1085,9 @@ def _execute_stored_plan(
     from modules.capability_registry import capability_registry
 
     domain = str((plan.get("task_envelope") or {}).get("domain") or "DATA_SCIENCE")
-    if domain in {"WORKSPACE", "COORDINATED"}:
+    if domain == "COORDINATED":
+        return _execute_coordinated_plan(req, plan, stored_query, df, request_id, output_frames, task_id)
+    if domain == "WORKSPACE":
         return _execute_workspace_plan(plan, request_id, task_id)
 
     validated_executor = getattr(QueryOrchestrator, "process_validated_plan", None)
