@@ -1,6 +1,6 @@
 # DataPilot Autonomous Data Scientist — Verified Master Plan
 
-**Status:** Research and planning complete; implementation not started by this document  
+**Status:** Phase 17 implemented and independently verified; Phases 18–23 remain
 **Planning date:** 2026-11-19  
 **North star:** A single Home Copilot where the user can describe a data-science or desktop task, select or type a local path, review a truthful plan, and let DataPilot perform authorized work with evidence, checkpoints, approvals, and recovery.
 
@@ -259,4 +259,4 @@ Primary research:
 
 ## 12. Immediate next action
 
-Execute `.gsd/phases/17/1-PLAN.md` as the first implementation wave. The wave is intentionally limited to durable task state, secure grants/policy, unified Home Copilot routing, and independent hostile tests. Phase 17 must pass before DS workflow expansion or UI/backend deletion begins.
+Phase 17 passed independent acceptance. The next action is to author and execute the atomic Phase 18 plan for the generic reversible data-science investigation state machine. UI/backend deletion remains gated behind feature parity.

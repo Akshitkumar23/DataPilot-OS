@@ -63,18 +63,18 @@ DataPilot OS is an offline-first, air-gapped, verifiable AI data science operati
 
 ## Planned Phase 17 — Unified Durable Agent Runtime
 
-- [ ] **Task 10A: Transactional Investigation Store**
+- [x] **Task 10A: Transactional Investigation Store**
   - Persist versioned investigations, plans, task events, grants, approvals, evidence, artifacts, checkpoints, and rollback records in SQLite.
   - Verify: `python -m pytest tests/test_investigation_store.py -q`.
 
-- [ ] **Task 10B: Capability and Command Security Hardening**
+- [x] **Task 10B: Capability and Command Security Hardening**
   - Bind approvals to exact tasks/versions/tools/arguments/grants; remove unsafe Python/npm auto-approval; fail closed for tokenless non-loopback exposure.
   - Verify: `python -m pytest tests/test_agent_capability_policy.py tests/test_workspace_path_security_adversarial.py -q`.
 
-- [ ] **Task 10C: Source-Native Home Copilot Integration**
+- [x] **Task 10C: Source-Native Home Copilot Integration**
   - Route Home Copilot Plan/Act through the durable agent runtime and convert selected/typed local paths into scoped grants without hidden desktop upload.
   - Verify: focused chat/source-native tests plus `npm run build`.
 
-- [ ] **Task 10D: Independent Adversarial Verification**
+- [x] **Task 10D: Independent Adversarial Verification**
   - Test mutation boundaries, restart/replay/races, path escape, command bypass, corrupt persistence, and no-hidden-upload behavior.
   - Verify: `python -m pytest tests/test_phase17_adversarial.py -q` plus the exact regression files in `.gsd/phases/17/1-PLAN.md`.

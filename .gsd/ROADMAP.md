@@ -56,11 +56,11 @@ Transforming DataPilot OS from a single-machine desktop prototype into a startup
 - [x] Prove the safety boundary with adversarial API and real-browser acceptance tests.
 
 ### Phase 17: Unified Durable Agent Runtime
-- [ ] Persist investigations, plan versions, tasks, approvals, events, evidence, checkpoints, and rollback state transactionally.
-- [ ] Turn selected/typed local paths into scoped source grants and keep desktop analysis source-native.
-- [ ] Route Home Copilot Plan/Act through the existing typed workspace-agent tools.
-- [ ] Close command auto-approval and tokenless non-loopback security gaps.
-- [ ] Pass independent restart, replay, race, path-escape, command-bypass, and no-hidden-upload tests.
+- [x] Persist investigations, plan versions, tasks, approvals, events, evidence, checkpoints, and rollback state transactionally.
+- [x] Turn selected/typed local paths into scoped source grants and keep desktop analysis source-native.
+- [x] Route Home Copilot Plan/Act through the existing typed workspace-agent tools.
+- [x] Close command auto-approval and tokenless non-loopback security gaps.
+- [x] Pass independent restart, replay, race, path-escape, command-bypass, and no-hidden-upload tests.
 
 ### Phase 18–23: Autonomous Data Scientist Expansion
 - [ ] Phase 18: Generic reversible data-science investigation state machine and deterministic evidence gates.

@@ -2,9 +2,9 @@
 
 ## Current Position
 - **Milestone:** Enterprise Sovereign Workstation (Closing VC Gaps)
-- **Active Phase:** Phase 17 — Unified Durable Agent Runtime
-- **Status:** PLANNED — research, feasibility audit, master architecture, and atomic first-wave plan prepared; implementation has not started.
-- **Planning Evidence:** `AUTONOMOUS_DATASCIENTIST_MASTER_PLAN.md`, `.gsd/phases/17/RESEARCH.md`, and `.gsd/phases/17/1-PLAN.md`.
+- **Active Phase:** Phase 18 — Generic Data-Science Investigation Engine
+- **Status:** Phase 17 COMPLETED; Phase 18 awaiting atomic implementation plan.
+- **Verification Evidence:** Phase 17 final acceptance 153 passed, 10 skipped; Vite build passed (1,809 modules); 12/12 truths verified; final review verdict Ship.
 
 ---
 
@@ -19,7 +19,7 @@
 - [x] Phase 14: Clean Dark Workstation UI Polish ("Zero Ghichpich") & Hub (Vite production build 0 errors)
 - [x] Phase 15: Adversarial Real-World Verification & Black-Box Test Suite (34 tests passed)
 - [x] Phase 16: Unified Plan/Act Investigation Workflow (45-test verifier suite; 8/8 must-haves)
-- [ ] Phase 17: Unified Durable Agent Runtime (planned; awaiting implementation)
+- [x] Phase 17: Unified Durable Agent Runtime (153 passed, 10 skipped; 12/12 acceptance truths)
 - [ ] Phase 18–23: Generic DS loop, safe workspace/desktop autonomy, lean consolidation, evaluation, and fine-tuning gate
 
 ---
