@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title DataPilot OS — Desktop Launcher
+title DataPilot OS - Desktop Launcher
 echo ===================================================
 echo   Starting DataPilot OS Standalone Desktop App
 echo ===================================================
@@ -29,46 +29,47 @@ if errorlevel 1 (
     echo [Launcher] Ollama is already running.
 )
 
-:: 2. Find the best packaged executable
-set "APP_EXE="
-if exist "%PROJECT_DIR%\dist-electron\win-unpacked\DataPilot OS.exe" (
-    set "APP_EXE=%PROJECT_DIR%\dist-electron\win-unpacked\DataPilot OS.exe"
-) else if exist "%PROJECT_DIR%\dist-electron-release-20260905e\win-unpacked\DataPilot OS.exe" (
-    set "APP_EXE=%PROJECT_DIR%\dist-electron-release-20260905e\win-unpacked\DataPilot OS.exe"
-) else (
-    for /d %%D in ("%PROJECT_DIR%\dist-electron*") do (
-        if exist "%%D\win-unpacked\DataPilot OS.exe" (
-            set "APP_EXE=%%D\win-unpacked\DataPilot OS.exe"
-        )
-    )
-)
-
-if not defined APP_EXE (
-    echo.
-    echo [ERROR] Packaged DataPilot OS application was not found!
-    echo Checked locations:
-    echo   - %PROJECT_DIR%\dist-electron\win-unpacked\DataPilot OS.exe
-    echo   - %PROJECT_DIR%\dist-electron-release-*\win-unpacked\DataPilot OS.exe
-    echo.
-    echo To build the packaged app, run:
-    echo   cd "%PROJECT_DIR%"
-    echo   npm run dist
-    echo.
+:: 2. Launch the current workspace source, never a stale packaged executable.
+where npm >NUL 2>NUL
+if errorlevel 1 (
+    echo [ERROR] npm was not found. Install Node.js and reopen this launcher.
     pause
     exit /b 1
 )
 
-echo [Launcher] Launching: "%APP_EXE%"
-start "" "%APP_EXE%"
+if not exist "%PROJECT_DIR%\node_modules\electron\dist\electron.exe" (
+    echo [ERROR] Project dependencies are missing.
+    echo Run: npm install
+    pause
+    exit /b 1
+)
 
-echo.
-echo ===================================================
-echo   DataPilot OS is running!
-echo   Live A-to-Z session logs will appear below.
-echo   (Clicks, Queries, Planning, Execution, Results)
-echo   Close this window when finished.
-echo   Session Log: %APPDATA%\DataPilot OS\logs\session.log
-echo ===================================================
-echo.
+:: A packaged instance owns the same Electron single-instance lock and would
+:: otherwise keep showing its old bundled UI.
+tasklist /FI "IMAGENAME eq DataPilot OS.exe" 2>NUL | find /I "DataPilot OS.exe" >NUL
+if not errorlevel 1 (
+    echo [Launcher] Closing the stale packaged DataPilot OS instance...
+    taskkill /F /IM "DataPilot OS.exe" >NUL 2>NUL
+    timeout /t 1 /nobreak >NUL
+)
 
-powershell -NoProfile -NoExit -Command "$logDir = Join-Path $env:APPDATA 'DataPilot OS\logs'; $session = Join-Path $logDir 'session.log'; if (-not (Test-Path $session)) { New-Item -ItemType File -Force -Path $session | Out-Null }; Write-Host '[Launcher] Live Observability & Telemetry Stream Initialized.' -ForegroundColor Cyan; Write-Host '[Launcher] All UI clicks, queries, planning stages, and results will appear below:' -ForegroundColor Gray; Get-Content -Path $session -Tail 50 -Wait"
+echo [Launcher] Building the current workspace UI...
+call npm run build
+if errorlevel 1 (
+    echo.
+    echo [ERROR] The current DataPilot OS UI could not be built.
+    pause
+    exit /b 1
+)
+
+echo [Launcher] Starting the current workspace UI and backend...
+echo [Launcher] Keep this window open while DataPilot OS is running.
+echo.
+set "NODE_ENV=development"
+call npx --no-install concurrently --kill-others "npm run preview -- --port 5173 --strictPort" "wait-on http://localhost:5173 && electron ."
+if errorlevel 1 (
+    echo.
+    echo [ERROR] DataPilot OS failed to start. Review the error above.
+    pause
+    exit /b 1
+)
