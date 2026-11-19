@@ -1,0 +1,482 @@
+"""Transactional state for durable Plan/Act investigations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+
+class InvestigationStoreError(RuntimeError):
+    """Base error for durable investigation state."""
+
+
+class VersionConflict(InvestigationStoreError):
+    """Raised when an optimistic version no longer matches."""
+
+
+class ApprovalUnavailable(InvestigationStoreError):
+    """Raised when an approval is missing, expired, or already consumed."""
+
+
+class Phase16MigrationError(InvestigationStoreError):
+    """Raised when legacy workflow data cannot be migrated safely."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: Any) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise InvestigationStoreError(f"Value is not JSON serializable: {exc}") from exc
+
+
+def _decode(value: str | None) -> Any:
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise InvestigationStoreError("Stored JSON is corrupt") from exc
+
+
+def _identifier(value: str | None, prefix: str) -> str:
+    if value is None:
+        return f"{prefix}_{uuid.uuid4().hex}"
+    if not isinstance(value, str) or not value.strip() or len(value) > 255:
+        raise InvestigationStoreError(f"Invalid {prefix} identifier")
+    return value
+
+
+class InvestigationStore:
+    """SQLite-backed source of truth for resumable agent work."""
+
+    SCHEMA_VERSION = 1
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path).expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._migration_path = Path(__file__).with_name("migrations") / "001_investigation_store.sql"
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        try:
+            connection = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 10000")
+            return connection
+        except sqlite3.DatabaseError as exc:
+            raise InvestigationStoreError(f"Cannot open investigation database: {exc}") from exc
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield connection
+            connection.commit()
+        except sqlite3.DatabaseError as exc:
+            connection.rollback()
+            raise InvestigationStoreError(f"Investigation database operation failed: {exc}") from exc
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        if not self._migration_path.is_file():
+            raise InvestigationStoreError(f"Missing migration: {self._migration_path}")
+        with self._transaction(write=True) as connection:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > self.SCHEMA_VERSION:
+                raise InvestigationStoreError(
+                    f"Database schema {version} is newer than supported {self.SCHEMA_VERSION}"
+                )
+            if version == 0:
+                script = self._migration_path.read_text(encoding="utf-8")
+                for statement in (part.strip() for part in script.split(";")):
+                    if statement:
+                        connection.execute(statement)
+                connection.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
+            check = connection.execute("PRAGMA quick_check").fetchone()[0]
+            if check != "ok":
+                raise InvestigationStoreError(f"Database integrity check failed: {check}")
+
+    def create_investigation(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+        investigation_id: str | None = None,
+        status: str = "draft",
+    ) -> str:
+        investigation_id = _identifier(investigation_id, "inv")
+        encoded = _json(dict(spec))
+        timestamp = _now()
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT investigation_id FROM investigations WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO investigations VALUES (?, ?, ?, 0, ?, ?, ?)",
+                (investigation_id, encoded, status, idempotency_key, timestamp, timestamp),
+            )
+        return investigation_id
+
+    def append_plan_version(
+        self,
+        investigation_id: str,
+        plan: Mapping[str, Any],
+        *,
+        expected_version: int,
+        idempotency_key: str,
+    ) -> int:
+        encoded = _json(dict(plan))
+        content_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        steps = plan.get("steps", [])
+        if not isinstance(steps, list):
+            raise InvestigationStoreError("plan.steps must be a list")
+        with self._transaction(write=True) as connection:
+            duplicate = connection.execute(
+                "SELECT version FROM plan_versions WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if duplicate:
+                return int(duplicate[0])
+            next_version = expected_version + 1
+            changed = connection.execute(
+                "UPDATE investigations SET version = ?, updated_at = ? "
+                "WHERE investigation_id = ? AND version = ?",
+                (next_version, _now(), investigation_id, expected_version),
+            ).rowcount
+            if changed != 1:
+                raise VersionConflict("Investigation version changed or does not exist")
+            connection.execute(
+                "INSERT INTO plan_versions VALUES (?, ?, ?, ?, ?, ?)",
+                (investigation_id, next_version, encoded, content_hash, idempotency_key, _now()),
+            )
+            step_ids: set[str] = set()
+            for index, step in enumerate(steps):
+                if not isinstance(step, Mapping):
+                    raise InvestigationStoreError("Every plan step must be an object")
+                step_id = str(step.get("step_id") or step.get("id") or index + 1)
+                if step_id in step_ids:
+                    raise InvestigationStoreError(f"Duplicate plan step: {step_id}")
+                step_ids.add(step_id)
+                connection.execute(
+                    "INSERT INTO plan_steps VALUES (?, ?, ?, ?)",
+                    (investigation_id, next_version, step_id, _json(dict(step))),
+                )
+            for index, step in enumerate(steps):
+                step_id = str(step.get("step_id") or step.get("id") or index + 1)
+                dependencies = step.get("depends_on", [])
+                if not isinstance(dependencies, list):
+                    raise InvestigationStoreError("step.depends_on must be a list")
+                for dependency in dependencies:
+                    dependency_id = str(dependency)
+                    if dependency_id not in step_ids:
+                        raise InvestigationStoreError(f"Unknown step dependency: {dependency_id}")
+                    connection.execute(
+                        "INSERT INTO step_dependencies VALUES (?, ?, ?, ?)",
+                        (investigation_id, next_version, step_id, dependency_id),
+                    )
+        return next_version
+
+    def get_plan_version(self, investigation_id: str, version: int) -> dict[str, Any] | None:
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT plan_json, content_hash, created_at FROM plan_versions "
+                "WHERE investigation_id = ? AND version = ?",
+                (investigation_id, version),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "investigation_id": investigation_id,
+            "version": version,
+            "plan": _decode(row["plan_json"]),
+            "content_hash": row["content_hash"],
+            "created_at": row["created_at"],
+        }
+
+    def create_task_run(
+        self,
+        investigation_id: str,
+        plan_version: int,
+        *,
+        idempotency_key: str,
+        task_id: str | None = None,
+        status: str = "pending",
+    ) -> str:
+        task_id = _identifier(task_id, "task")
+        timestamp = _now()
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT task_id FROM task_runs WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO task_runs VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?)",
+                (task_id, investigation_id, plan_version, status, idempotency_key, timestamp, timestamp),
+            )
+        return task_id
+
+    def append_event(
+        self,
+        task_id: str,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+        expected_version: int | None = None,
+        task_status: str | None = None,
+    ) -> int:
+        with self._transaction(write=True) as connection:
+            duplicate = connection.execute(
+                "SELECT cursor FROM task_events WHERE task_id = ? AND idempotency_key = ?",
+                (task_id, idempotency_key),
+            ).fetchone()
+            if duplicate:
+                return int(duplicate[0])
+            if expected_version is not None:
+                changed = connection.execute(
+                    "UPDATE task_runs SET version = version + 1, status = COALESCE(?, status), "
+                    "updated_at = ? WHERE task_id = ? AND version = ?",
+                    (task_status, _now(), task_id, expected_version),
+                ).rowcount
+                if changed != 1:
+                    raise VersionConflict("Task version changed or does not exist")
+            else:
+                changed = connection.execute(
+                    "UPDATE task_runs SET status = COALESCE(?, status), updated_at = ? WHERE task_id = ?",
+                    (task_status, _now(), task_id),
+                ).rowcount
+                if changed != 1:
+                    raise InvestigationStoreError("Task does not exist")
+            cursor = connection.execute(
+                "INSERT INTO task_events(task_id, kind, payload_json, idempotency_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (task_id, kind, _json(dict(payload)), idempotency_key, _now()),
+            ).lastrowid
+        return int(cursor)
+
+    def list_events_after(self, task_id: str, cursor: int = 0) -> list[dict[str, Any]]:
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT cursor, kind, payload_json, created_at FROM task_events "
+                "WHERE task_id = ? AND cursor > ? ORDER BY cursor",
+                (task_id, cursor),
+            ).fetchall()
+        return [
+            {"cursor": row["cursor"], "kind": row["kind"], "payload": _decode(row["payload_json"]), "created_at": row["created_at"]}
+            for row in rows
+        ]
+
+    def record_grant(
+        self,
+        investigation_id: str,
+        capability: str,
+        scope: str,
+        *,
+        idempotency_key: str,
+        grant_id: str | None = None,
+        fingerprint: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
+        grant_id = _identifier(grant_id, "grant")
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT grant_id FROM source_grants WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO source_grants VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (grant_id, investigation_id, capability, scope, fingerprint, _json(dict(metadata or {})), idempotency_key, _now()),
+            )
+        return grant_id
+
+    def record_approval(
+        self,
+        task_id: str,
+        plan_version: int,
+        tool_id: str,
+        normalized_args_hash: str,
+        grant_ids: Sequence[str],
+        expires_at: str,
+        *,
+        idempotency_key: str,
+        approval_id: str | None = None,
+    ) -> str:
+        approval_id = _identifier(approval_id, "approval")
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT approval_id FROM approvals WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (approval_id, task_id, plan_version, tool_id, normalized_args_hash, _json(sorted(set(grant_ids))), expires_at, idempotency_key, _now()),
+            )
+        return approval_id
+
+    def consume_approval(self, approval_id: str, *, now: str | None = None) -> dict[str, Any]:
+        consumed_at = now or _now()
+        with self._transaction(write=True) as connection:
+            row = connection.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None or row["consumed_at"] is not None or row["expires_at"] <= consumed_at:
+                raise ApprovalUnavailable("Approval is missing, expired, or already consumed")
+            changed = connection.execute(
+                "UPDATE approvals SET consumed_at = ? WHERE approval_id = ? AND consumed_at IS NULL",
+                (consumed_at, approval_id),
+            ).rowcount
+            if changed != 1:
+                raise ApprovalUnavailable("Approval was consumed concurrently")
+        return {
+            "approval_id": approval_id,
+            "task_id": row["task_id"],
+            "plan_version": row["plan_version"],
+            "tool_id": row["tool_id"],
+            "normalized_args_hash": row["normalized_args_hash"],
+            "grant_ids": _decode(row["grant_ids_json"]),
+            "consumed_at": consumed_at,
+        }
+
+    def record_artifact(
+        self,
+        task_id: str,
+        kind: str,
+        uri: str,
+        *,
+        idempotency_key: str,
+        artifact_id: str | None = None,
+        fingerprint: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
+        artifact_id = _identifier(artifact_id, "artifact")
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (artifact_id, task_id, kind, uri, fingerprint, _json(dict(metadata or {})), idempotency_key, _now()),
+            )
+        return artifact_id
+
+    def record_checkpoint(
+        self,
+        task_id: str,
+        state: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+        checkpoint_id: str | None = None,
+    ) -> str:
+        checkpoint_id = _identifier(checkpoint_id, "checkpoint")
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT checkpoint_id FROM checkpoints WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO checkpoints VALUES (?, ?, ?, ?, ?)",
+                (checkpoint_id, task_id, _json(dict(state)), idempotency_key, _now()),
+            )
+        return checkpoint_id
+
+    def resume_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._transaction() as connection:
+            task = connection.execute("SELECT * FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                return None
+            checkpoint = connection.execute(
+                "SELECT checkpoint_id, state_json, created_at FROM checkpoints "
+                "WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            artifacts = connection.execute(
+                "SELECT artifact_id, kind, uri, fingerprint, metadata_json, created_at "
+                "FROM artifacts WHERE task_id = ? ORDER BY created_at",
+                (task_id,),
+            ).fetchall()
+        return {
+            "task_id": task_id,
+            "investigation_id": task["investigation_id"],
+            "plan_version": task["plan_version"],
+            "status": task["status"],
+            "version": task["version"],
+            "error": _decode(task["error_json"]),
+            "checkpoint": None if checkpoint is None else {
+                "checkpoint_id": checkpoint["checkpoint_id"],
+                "state": _decode(checkpoint["state_json"]),
+                "created_at": checkpoint["created_at"],
+            },
+            "artifacts": [
+                {
+                    "artifact_id": row["artifact_id"],
+                    "kind": row["kind"],
+                    "uri": row["uri"],
+                    "fingerprint": row["fingerprint"],
+                    "metadata": _decode(row["metadata_json"]),
+                    "created_at": row["created_at"],
+                }
+                for row in artifacts
+            ],
+        }
+
+    def migrate_phase16_records(self, records: Mapping[str, Any] | Iterable[Mapping[str, Any]]) -> int:
+        candidates = list(records.values()) if isinstance(records, Mapping) else list(records)
+        validated: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for raw in candidates:
+            if not isinstance(raw, Mapping):
+                raise Phase16MigrationError("Every Phase-16 record must be an object")
+            workflow_id = raw.get("workflow_id")
+            intent = raw.get("intent")
+            if not isinstance(workflow_id, str) or not workflow_id or not isinstance(intent, Mapping):
+                raise Phase16MigrationError("Phase-16 record requires workflow_id and intent")
+            plan = intent.get("plan") if isinstance(intent.get("plan"), Mapping) else dict(intent)
+            if not isinstance(plan, Mapping) or not isinstance(plan.get("steps", []), list):
+                raise Phase16MigrationError(f"Malformed plan for workflow {workflow_id}")
+            spec = {
+                "legacy_workflow_id": workflow_id,
+                "session_id": raw.get("session_id", ""),
+                "user_query": raw.get("user_query", ""),
+                "dataset_ids": raw.get("dataset_ids", []),
+                "dataset_name": raw.get("dataset_name", ""),
+            }
+            validated.append((workflow_id, spec, dict(plan)))
+
+        migrated = 0
+        for workflow_id, spec, plan in validated:
+            investigation_id = self.create_investigation(
+                spec,
+                investigation_id=workflow_id,
+                idempotency_key=f"phase16:investigation:{workflow_id}",
+                status="migrated",
+            )
+            self.append_plan_version(
+                investigation_id,
+                plan,
+                expected_version=0,
+                idempotency_key=f"phase16:plan:{workflow_id}",
+            )
+            migrated += 1
+        return migrated
+
