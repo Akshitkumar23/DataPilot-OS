@@ -43,6 +43,16 @@ def sample_csv_with_spaces(tmp_path):
     return str(csv_file)
 
 
+def _authorize_source(client, file_path, headers):
+    response = client.post(
+        "/api/datasets/authorize-source",
+        json={"file_path": file_path},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["source_authorization"]
+
+
 def test_extract_dataset_path():
     """Verify regex extraction across Windows, POSIX, quoted, and UNC paths."""
     # 1. Windows path only
@@ -113,7 +123,8 @@ def test_chat_direct_path_connection(sample_csv):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     payload = {
-        "query": sample_csv
+        "query": sample_csv,
+        "source_authorization": _authorize_source(client, sample_csv, headers),
     }
 
     res = client.post("/api/chat", json=payload, headers=headers)
@@ -140,7 +151,8 @@ def test_chat_quoted_path_with_spaces(sample_csv_with_spaces):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     payload = {
-        "query": f'"{sample_csv_with_spaces}"'
+        "query": f'"{sample_csv_with_spaces}"',
+        "source_authorization": _authorize_source(client, sample_csv_with_spaces, headers),
     }
 
     res = client.post("/api/chat", json=payload, headers=headers)
@@ -167,7 +179,8 @@ def test_chat_direct_path_with_query_execution(sample_csv):
 
     try:
         payload = {
-            "query": f"Filter sales > 500 in {sample_csv}"
+            "query": f"Filter sales > 500 in {sample_csv}",
+            "source_authorization": _authorize_source(client, sample_csv, headers),
         }
         res = client.post("/api/chat", json=payload, headers=headers)
     finally:
@@ -190,17 +203,16 @@ def test_chat_missing_path_returns_404():
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     non_existent = r"C:\DataPilot_Test_Non_Existent_Folder\missing_file_9999.csv"
-    payload = {
-        "query": non_existent
-    }
-
-    res = client.post("/api/chat", json=payload, headers=headers)
+    res = client.post(
+        "/api/datasets/authorize-source",
+        json={"file_path": non_existent},
+        headers=headers,
+    )
     assert res.status_code == 404, f"Expected 404, got {res.status_code}: {res.text}"
     data = res.json()
     # Canonical error structure check
     detail = data.get("detail", data)
-    error_obj = detail.get("error", detail)
-    code = error_obj.get("code") or detail.get("error_code")
+    code = detail.get("error_code")
     assert code in ("DATASET_NOT_FOUND", "DATASET_INVALID")
 
 
@@ -211,13 +223,17 @@ def test_failed_connection_preserves_active_dataset(sample_csv):
     original_id = entry.dataset_id
     assert dataset_registry.get_active().dataset_id == original_id
 
-    # Now attempt connecting non-existent path via /api/chat
+    # A missing source cannot receive authorization, so it cannot reach chat.
     client = TestClient(app)
     token = os.getenv("DATAPILOT_API_TOKEN", "")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     non_existent = r"C:\Bogus\bad_dataset_123.csv"
-    resp = client.post("/api/chat", json={"query": non_existent}, headers=headers)
+    resp = client.post(
+        "/api/datasets/authorize-source",
+        json={"file_path": non_existent},
+        headers=headers,
+    )
     assert resp.status_code == 404
 
     # Active dataset is still the original!
