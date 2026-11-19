@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from backend.agent.audit import agent_audit
@@ -16,7 +17,11 @@ from backend.agent.config import agent_config
 from backend.agent.permissions import (
     AgentAction,
     AgentPolicy,
+    BoundApproval,
+    CapabilityGrant,
+    CapabilityType,
     PermissionDeniedError,
+    hash_tool_arguments,
     workspace_registry,
 )
 from backend.agent.planner import TaskStep, WorkspaceTaskPlan
@@ -227,7 +232,11 @@ class TaskOrchestrator:
         checks_passed = []
         if plan.verification_criteria:
             plan.status = "VERIFYING"
-            v_res = tools.run_verification(task_id, plan.verification_criteria, trace_id=getattr(plan, "trace_id", None))
+            v_res = tools.run_verification(
+                task_id,
+                self._authorize_read_verification(plan),
+                trace_id=getattr(plan, "trace_id", None),
+            )
             checks_passed = (v_res.output or {}).get("checks", [])
             try:
                 from backend.agent.coordinator import unified_task_coordinator
@@ -350,7 +359,11 @@ class TaskOrchestrator:
 
                 # Run independent verification against all criteria
                 if plan.verification_criteria:
-                    v_res = tools.run_verification(task_id, plan.verification_criteria, trace_id=getattr(plan, "trace_id", None))
+                    v_res = tools.run_verification(
+                        task_id,
+                        self._authorize_read_verification(plan),
+                        trace_id=getattr(plan, "trace_id", None),
+                    )
                     try:
                         from backend.agent.coordinator import unified_task_coordinator
                         from backend.agent.evidence import EvidenceConfidence
@@ -560,6 +573,49 @@ class TaskOrchestrator:
     def _dispatch_tool(self, tool_name: str, args: Dict[str, Any], task_id: str) -> tools.ToolResult:
         """Dispatches tool execution dynamically via the agent tool capability registry."""
         return agent_tool_registry.dispatch(tool_name, args, task_id)
+
+    def _authorize_read_verification(self, plan: WorkspaceTaskPlan) -> List[Dict[str, Any]]:
+        """Bind read-only verification to the already-authorized workspace.
+
+        Process checks are returned unchanged so they still require an explicit
+        caller-supplied PROCESS grant and bound approval.
+        """
+        checks = [dict(check) for check in plan.verification_criteria]
+        read_checks = [check for check in checks if check.get("type", "file_exists") in {"file_exists", "file_contains"}]
+        if not read_checks:
+            return checks
+
+        workspace_path = plan.workspace_path or workspace_registry.get_active_workspace()
+        if not workspace_path:
+            return checks
+
+        plan_version = str(plan.summary.setdefault("verification_plan_version", f"workspace-{plan.task_id}"))
+        grant = workspace_registry.register_capability_grant(CapabilityGrant(
+            grant_id=f"verification-read-{uuid.uuid4().hex}",
+            task_id=plan.task_id,
+            capability=CapabilityType.READ,
+            scope_path=workspace_path,
+        ))
+        for check in read_checks:
+            check_type = check.get("type", "file_exists")
+            normalized_args = {"path": str(check.get("path", ""))}
+            if check_type == "file_contains":
+                normalized_args["expected"] = str(check.get("expected", ""))
+            approval = workspace_registry.register_bound_approval(BoundApproval(
+                token=f"verification-read-{uuid.uuid4().hex}",
+                task_id=plan.task_id,
+                plan_version=plan_version,
+                tool_id=f"verification_{check_type}",
+                arguments_hash=hash_tool_arguments(normalized_args),
+                grant_ids=(grant.grant_id,),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            ))
+            check.update({
+                "plan_version": plan_version,
+                "grant_ids": [grant.grant_id],
+                "approval_token": approval.token,
+            })
+        return checks
 
     def _update_summary(
         self,

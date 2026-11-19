@@ -263,6 +263,31 @@ def test_unified_workspace_task_execution(test_workspace, monkeypatch):
     assert len(report.evidence) >= 1
 
 
+def test_workspace_process_verification_requires_caller_approval(test_workspace):
+    """The orchestrator must never mint PROCESS approval for command verification."""
+    from backend.agent.orchestrator import TaskOrchestrator
+    from backend.agent.planner import WorkspaceTaskPlan
+
+    plan = WorkspaceTaskPlan(
+        objective="Verify a command",
+        workspace_path=test_workspace,
+        verification_criteria=[{
+            "type": "command_exit_zero",
+            "description": "Python is available",
+            "command": "python --version",
+            "cwd": test_workspace,
+        }],
+    )
+    plan.summary["repair_attempts"] = agent_config.MAX_REPAIR_ATTEMPTS
+    orchestrator = TaskOrchestrator()
+    orchestrator.register_plan(plan)
+
+    result = orchestrator.execute_task(plan.task_id)
+
+    assert result.status == "FAILED"
+    assert result.summary["checks_passed"][0]["details"]["error_code"] == "APPROVAL_REQUIRED"
+
+
 def test_unified_capabilities_catalog():
     """Verify unified capability catalog includes both workspace and data science capabilities."""
     coordinator = UnifiedTaskCoordinator()
