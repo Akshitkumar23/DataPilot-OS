@@ -11,6 +11,7 @@ Returns canonical query response contracts with appropriate HTTP status codes:
 import logging
 import os
 import re
+import time
 import uuid
 import pandas as pd
 from typing import Dict, Any, Optional, List
@@ -18,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 
 from backend.core.request_context import request_context_scope
+from backend.core.workflow_state import WorkflowMode
 
 try:
     from backend.core.dataset_registry import dataset_registry
@@ -26,6 +28,7 @@ except ImportError:
 
 from modules.query_orchestrator import QueryOrchestrator
 from modules.models.execution_result import CanonicalQueryResponse, QueryErrorDetail
+from modules.planning_agent import planning_agent
 
 try:
     from backend.persistence.workflow_store import workflow_store
@@ -57,7 +60,12 @@ def _persist_workflow(req: "ChatRequest", response: CanonicalQueryResponse, requ
     try:
         workflow_id = str(response.workflow_id or (req.context or {}).get("workflow_id") or f"wf_{request_id}")
         result = response.result or {}
-        plan = response.plan or {}
+        plan = dict(response.plan or {})
+        plan.setdefault("mode", req.mode.value)
+        plan.setdefault("plan_version", 1)
+        plan.setdefault("approvals", [])
+        plan.setdefault("artifacts", response.artifacts or {})
+        response.plan = plan
         dataset_name = ""
         if req.dataset_id and dataset_registry:
             entry = dataset_registry.get(req.dataset_id)
@@ -287,6 +295,359 @@ class ChatRequest(BaseModel):
     conversation_history: Optional[List[Dict[str, str]]] = Field(default_factory=list)
     context: Optional[Dict[str, Any]] = Field(default_factory=dict)
     request_id: Optional[str] = Field(None, description="Optional request tracking ID")
+    mode: WorkflowMode = Field(
+        default=WorkflowMode.ACT,
+        description="plan creates a validated non-executing plan; act executes through the canonical engine",
+    )
+    plan_id: Optional[str] = Field(None, description="Persisted plan to execute in Act mode")
+    plan_version: Optional[int] = Field(None, ge=1, description="Exact persisted plan version")
+    approvals: List[Dict[str, Any]] = Field(default_factory=list)
+    approval: bool = Field(False, description="Explicit approval for the persisted plan's gated steps")
+
+
+def _handle_plan_request(
+    req: ChatRequest,
+    query_raw: str,
+    df: Optional[pd.DataFrame],
+    request_id: str,
+) -> CanonicalQueryResponse:
+    """Build and persist an LLM-grounded plan without invoking an operator."""
+    planned = planning_agent.plan_query(
+        query_raw=query_raw,
+        df=df,
+        conversation_history=req.conversation_history,
+        context=req.context,
+    )
+    error_code = str(planned.get("error_code") or "")
+    needs_review = bool(
+        planned.get("needs_review")
+        or planned.get("is_ambiguous")
+        or planned.get("tool") == "clarification_needed"
+        or error_code in {"CLARIFICATION_REQUIRED", "AMBIGUOUS_INTENT"}
+    )
+    if error_code and not needs_review:
+        response = CanonicalQueryResponse(
+            request_id=request_id,
+            status="FAILED",
+            decision="failed",
+            phase="PLANNING",
+            plan={"mode": "plan", "plan_version": 1, "status": "failed"},
+            error=QueryErrorDetail(
+                code=error_code,
+                message=planned.get("error_message") or "Planning failed.",
+                phase="PLANNING",
+                request_id=request_id,
+            ),
+        )
+        _persist_workflow(req, response, request_id)
+        http_status = 503 if error_code == "INTENT_PLANNER_UNAVAILABLE" else 422
+        raise HTTPException(status_code=http_status, detail=response.model_dump())
+
+    steps = planned.get("execution_plan") or []
+    if needs_review and not steps:
+        clarification = (
+            planned.get("clarification")
+            or planned.get("ambiguity_reason")
+            or planned.get("error_message")
+            or "Please clarify the requested analysis before execution."
+        )
+        response = CanonicalQueryResponse(
+            request_id=request_id,
+            status="NEEDS_CLARIFICATION",
+            decision="clarify",
+            phase="PLAN_VALIDATION",
+            clarification=clarification,
+            candidate_columns=planned.get("candidate_columns") or [],
+            plan={**planned, "mode": "plan", "plan_version": 1, "status": "needs_review"},
+            error=QueryErrorDetail(
+                code=error_code or "CLARIFICATION_REQUIRED",
+                message=clarification,
+                phase="PLAN_VALIDATION",
+                request_id=request_id,
+                candidate_columns=planned.get("candidate_columns") or [],
+            ),
+        )
+        _persist_workflow(req, response, request_id)
+        raise HTTPException(status_code=422, detail=response.model_dump())
+
+    commands = planned.get("commands")
+    if not isinstance(commands, list):
+        commands = [
+            {"tool": step.get("action_type"), "arguments": step.get("parameters") or {}}
+            for step in steps
+        ]
+    if not 1 <= len(commands) <= 8 or any(not isinstance(item, dict) or not item.get("tool") for item in commands):
+        response = CanonicalQueryResponse(
+            request_id=request_id,
+            status="FAILED",
+            decision="failed",
+            phase="PLAN_VALIDATION",
+            plan={"mode": "plan", "plan_version": 1, "status": "failed"},
+            error=QueryErrorDetail(
+                code="INTENT_PLAN_INVALID",
+                message="A plan must contain between 1 and 8 valid capability commands.",
+                phase="PLAN_VALIDATION",
+                request_id=request_id,
+            ),
+        )
+        _persist_workflow(req, response, request_id)
+        raise HTTPException(status_code=422, detail=response.model_dump())
+
+    approvals = [
+        {"step_number": step["step_number"], "status": "required"}
+        for step in steps
+        if step.get("side_effect_level") != "read_only"
+    ]
+    expected_artifacts = list(dict.fromkeys(
+        artifact
+        for step in steps
+        for artifact in step.get("expected_artifacts", [])
+    ))
+    plan_id = f"plan-{uuid.uuid4().hex[:12]}"
+    plan = {
+        **planned,
+        "commands": commands,
+        "mode": "plan",
+        "plan_id": plan_id,
+        "plan_version": 1,
+        "status": "needs_review" if needs_review or approvals else "ready",
+        "approvals": approvals,
+        "approval_required": bool(approvals),
+        "dataset_id": req.dataset_id,
+        "dataset_hash": (req.context or {}).get("dataset_hash"),
+        "artifacts": expected_artifacts,
+        "steps": steps,
+    }
+    step_names = ", ".join(step.get("step_name", "analysis") for step in steps)
+    summary = (
+        f"Plan prepared with {len(steps)} validated step(s)"
+        + (f": {step_names}." if step_names else ".")
+        + " No analysis or dataset mutation was executed."
+    )
+    clarification = None
+    if needs_review:
+        clarification = (
+            planned.get("clarification")
+            or planned.get("ambiguity_reason")
+            or planned.get("error_message")
+            or "Please clarify the requested analysis before execution."
+        )
+        summary += f" Review required: {clarification}"
+    response = CanonicalQueryResponse(
+        request_id=request_id,
+        status="NEEDS_REVIEW" if needs_review or approvals else "PLANNED",
+        decision="plan",
+        phase="PLAN_VALIDATION",
+        plan=plan,
+        response=summary,
+        clarification=clarification,
+        result={
+            "response": summary,
+            "mode": "plan",
+            "plan_id": plan_id,
+            "plan_status": plan["status"],
+            "plan_version": 1,
+            "approval_required": bool(approvals),
+            "steps": steps,
+        },
+        workflow_id=plan_id,
+    )
+    _persist_workflow(req, response, request_id)
+    return response
+
+
+def _stored_plan_error(request_id: str, code: str, message: str, http_status: int = 409) -> None:
+    response = CanonicalQueryResponse(
+        request_id=request_id,
+        status="FAILED",
+        decision="failed",
+        phase="PLAN_VALIDATION",
+        error=QueryErrorDetail(
+            code=code,
+            message=message,
+            phase="PLAN_VALIDATION",
+            request_id=request_id,
+        ),
+    )
+    raise HTTPException(status_code=http_status, detail=response.model_dump())
+
+
+def _load_stored_plan(
+    req: ChatRequest,
+    resolved_id: Optional[str],
+    dataset_hash: Optional[str],
+    request_id: str,
+) -> tuple[Dict[str, Any], str]:
+    """Load one immutable plan and verify all execution-bound identities."""
+    if not req.plan_id or req.plan_version is None:
+        _stored_plan_error(request_id, "PLAN_VERSION_REQUIRED", "Act with plan_id requires its exact plan_version.", 422)
+    if workflow_store is None or not hasattr(workflow_store, "get"):
+        _stored_plan_error(request_id, "PLAN_STORE_UNAVAILABLE", "Persisted plan storage is unavailable.", 503)
+    record = workflow_store.get(req.plan_id)
+    if record is None:
+        _stored_plan_error(request_id, "PLAN_NOT_FOUND", "The requested persisted plan does not exist.", 404)
+
+    plan = dict(getattr(record, "intent", {}) or {})
+    if plan.get("plan_id") != req.plan_id or plan.get("mode") != "plan":
+        _stored_plan_error(request_id, "PLAN_IDENTITY_MISMATCH", "Stored workflow is not the requested validated plan.")
+    if int(plan.get("plan_version") or 0) != req.plan_version:
+        _stored_plan_error(request_id, "PLAN_VERSION_MISMATCH", "The requested plan version is stale.")
+    if str(getattr(record, "status", "")).upper() not in {"PLANNED", "NEEDS_REVIEW"}:
+        _stored_plan_error(request_id, "PLAN_STALE", "This plan is no longer executable.")
+
+    stored_dataset_id = plan.get("dataset_id") or next(iter(getattr(record, "dataset_ids", []) or []), None)
+    if stored_dataset_id != resolved_id:
+        _stored_plan_error(request_id, "PLAN_DATASET_MISMATCH", "The active dataset does not match the planned dataset.")
+    stored_hash = plan.get("dataset_hash")
+    if stored_dataset_id and (not stored_hash or not dataset_hash):
+        _stored_plan_error(
+            request_id,
+            "PLAN_DATASET_HASH_REQUIRED",
+            "Dataset-bound plans require both the persisted and current dataset hash.",
+            422,
+        )
+    if stored_hash != dataset_hash:
+        _stored_plan_error(request_id, "PLAN_DATASET_STALE", "The dataset changed after this plan was created.")
+
+    commands = plan.get("commands")
+    if not isinstance(commands, list):
+        commands = [
+            {"tool": step.get("action_type"), "arguments": step.get("parameters") or {}}
+            for step in plan.get("steps", [])
+            if isinstance(step, dict)
+        ]
+        plan["commands"] = commands
+    if not isinstance(commands, list) or not 1 <= len(commands) <= 8:
+        _stored_plan_error(request_id, "INTENT_PLAN_INVALID", "Stored plan commands are missing or outside the 1-8 command limit.", 422)
+    if plan.get("is_ambiguous") or plan.get("needs_review"):
+        _stored_plan_error(request_id, "PLAN_NEEDS_CLARIFICATION", "Resolve the plan's semantic ambiguity before Act execution.", 422)
+    approval_required = bool(
+        plan.get("approval_required")
+        or any(item.get("status") == "required" for item in plan.get("approvals", []) if isinstance(item, dict))
+    )
+    if approval_required and not req.approval:
+        _stored_plan_error(request_id, "PLAN_APPROVAL_REQUIRED", "Explicit approval is required before this plan can execute.")
+
+    if approval_required:
+        plan["approvals"] = [
+            {**approval, "status": "approved"}
+            for approval in plan.get("approvals", [])
+        ]
+    return plan, str(getattr(record, "user_query", "") or req.query)
+
+
+def _execute_stored_plan(
+    req: ChatRequest,
+    plan: Dict[str, Any],
+    stored_query: str,
+    df: Optional[pd.DataFrame],
+    request_id: str,
+    output_frames: List[pd.DataFrame],
+) -> CanonicalQueryResponse:
+    """Execute persisted commands directly through the validated deterministic path."""
+    from backend.ds_engine.dataset_profiler import DatasetProfiler
+    from backend.ds_engine.execution_graph import ExecutionGraphCompiler
+    from modules.capability_registry import capability_registry
+
+    validated_executor = getattr(QueryOrchestrator, "process_validated_plan", None)
+    if callable(validated_executor):
+        response = validated_executor(
+            plan_id=req.plan_id,
+            plan_version=req.plan_version,
+            steps=plan.get("steps") or plan.get("execution_plan") or [],
+            commands=plan["commands"],
+            df=df,
+            conversation_history=req.conversation_history,
+            context=req.context,
+            request_id=request_id,
+            output_frames=output_frames,
+        )
+        result_plan = response.plan
+        response.plan = {
+            **plan,
+            "execution_mode": "act",
+            "execution_result_plan": result_plan,
+        }
+        response.workflow_id = req.plan_id
+        return response
+
+    try:
+        graph = ExecutionGraphCompiler.compile(plan["commands"], capability_registry)
+    except (TypeError, ValueError) as exc:
+        return CanonicalQueryResponse(
+            request_id=request_id,
+            status="FAILED",
+            decision="failed",
+            phase="PLAN_VALIDATION",
+            plan=plan,
+            error=QueryErrorDetail(
+                code="INTENT_PLAN_INVALID",
+                message=str(exc),
+                phase="PLAN_VALIDATION",
+                request_id=request_id,
+            ),
+        )
+
+    current = df.copy(deep=True) if df is not None else None
+    final_response: Optional[CanonicalQueryResponse] = None
+    execution_steps: List[Dict[str, Any]] = []
+    for index, node in enumerate(graph.nodes):
+        command = {"tool": node.tool, "arguments": node.arguments}
+        profile = DatasetProfiler.profile(current) if current is not None else None
+        step_frames: List[pd.DataFrame] = []
+        response = QueryOrchestrator._process_intent(
+            stored_query,
+            current,
+            command,
+            profile,
+            req.conversation_history,
+            req.context,
+            request_id,
+            time.time(),
+            step_frames,
+        )
+        execution_steps.append({
+            "step_number": index + 1,
+            "tool": node.tool,
+            "arguments": node.arguments,
+            "status": response.status,
+        })
+        if str(response.status).upper() != "SUCCEEDED":
+            response.plan = {**plan, "execution_mode": "act", "execution_steps": execution_steps}
+            response.workflow_id = req.plan_id
+            return response
+        final_response = response
+        if step_frames:
+            current = step_frames[-1].copy(deep=True)
+            if index == len(graph.nodes) - 1:
+                output_frames.append(current)
+        elif index < len(graph.nodes) - 1:
+            return CanonicalQueryResponse(
+                request_id=request_id,
+                status="FAILED",
+                decision="failed",
+                phase="EXECUTING",
+                plan={**plan, "execution_mode": "act", "execution_steps": execution_steps},
+                error=QueryErrorDetail(
+                    code="MISSING_INTERMEDIATE_DATAFRAME",
+                    message=f"Stored plan step {index + 1} cannot supply the next step.",
+                    phase="EXECUTING",
+                    request_id=request_id,
+                ),
+                workflow_id=req.plan_id,
+            )
+
+    if final_response is None:
+        _stored_plan_error(request_id, "INTENT_PLAN_INVALID", "Stored plan contained no executable command.", 422)
+    result_plan = final_response.plan
+    final_response.plan = {
+        **plan,
+        "execution_mode": "act",
+        "execution_steps": execution_steps,
+        "execution_result_plan": result_plan,
+    }
+    final_response.workflow_id = req.plan_id
+    return final_response
 
 @router.post("/chat", response_model=CanonicalQueryResponse)
 @router.post("/query", response_model=CanonicalQueryResponse)
@@ -315,6 +676,8 @@ def chat_copilot(req: ChatRequest):
             )
         )
         raise HTTPException(status_code=400, detail=err_payload.model_dump())
+    if req.mode == WorkflowMode.PLAN and req.plan_id:
+        _stored_plan_error(request_id, "PLAN_MODE_CONFLICT", "plan_id is valid only when mode is act.", 422)
 
     # Bind this request to one dataset; never substitute another dataset on failure.
     df = None
@@ -329,14 +692,14 @@ def chat_copilot(req: ChatRequest):
         )
         raise HTTPException(status_code=http_status, detail=payload.model_dump())
 
-    # Check for folder reconciliation request in query
+    # Planning must never connect paths, reconcile folders, or mutate datasets.
     detected_folder = _extract_folder_path(query_raw)
-    if detected_folder:
+    if detected_folder and req.mode == WorkflowMode.ACT and not req.plan_id:
         return _handle_folder_reconciliation(detected_folder, req, request_id)
 
     # Check for direct local dataset path in query
     from backend.api.datasets import extract_dataset_path, connect_local_dataset
-    path_match = extract_dataset_path(query_raw)
+    path_match = extract_dataset_path(query_raw) if req.mode == WorkflowMode.ACT and not req.plan_id else None
     resolved_id = None
 
     if path_match:
@@ -445,21 +808,36 @@ def chat_copilot(req: ChatRequest):
 
         model_version = os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct")
 
-        output_frames = []
+        if req.mode == WorkflowMode.PLAN:
+            with request_context_scope(
+                request_id=request_id,
+                dataset_id=resolved_id,
+                dataset_hash=dataset_hash,
+                model_version=model_version,
+            ):
+                return _handle_plan_request(req, query_raw, df, request_id)
+
+        output_frames: List[pd.DataFrame] = []
         with request_context_scope(
             request_id=request_id,
             dataset_id=resolved_id,
             dataset_hash=dataset_hash,
             model_version=model_version,
         ) as req_ctx:
-            response: CanonicalQueryResponse = QueryOrchestrator.process_query(
-                query_raw=query_raw,
-                df=df,
-                conversation_history=req.conversation_history,
-                context=req.context,
-                request_id=request_id,
-                output_frames=output_frames,
-            )
+            if req.plan_id:
+                stored_plan, stored_query = _load_stored_plan(req, resolved_id, dataset_hash, request_id)
+                response = _execute_stored_plan(
+                    req, stored_plan, stored_query, df, request_id, output_frames
+                )
+            else:
+                response = QueryOrchestrator.process_query(
+                    query_raw=query_raw,
+                    df=df,
+                    conversation_history=req.conversation_history,
+                    context=req.context,
+                    request_id=request_id,
+                    output_frames=output_frames,
+                )
 
             _persist_workflow(req, response, request_id)
 

@@ -2,15 +2,39 @@
 DataPilot OS — Workflow State Management.
 Full state machine representation for DataPilot OS workflows.
 """
+from enum import Enum
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 import datetime
 import uuid
 
+
+class WorkflowMode(str, Enum):
+    PLAN = "plan"
+    ACT = "act"
+
+
+class WorkflowStatus(str, Enum):
+    DRAFT = "draft"
+    PLANNING = "planning"
+    NEEDS_REVIEW = "needs_review"
+    READY = "ready"
+    EXECUTING = "executing"
+    BLOCKED = "blocked"
+    PARTIALLY_COMPLETED = "partially_completed"
+    FAILED = "failed"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
 class WorkflowState(BaseModel):
     workflow_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     session_id: str
     user_query: str
+    mode: WorkflowMode = WorkflowMode.ACT
+    status: WorkflowStatus = WorkflowStatus.DRAFT
+    plan_version: int = Field(default=1, ge=1)
+    approvals: List[Dict[str, Any]] = Field(default_factory=list)
+    approval: bool = False
     dataset_ids: List[str] = Field(default_factory=list)
     dataset_context: Dict[str, Any] = Field(default_factory=dict)
     intent: Optional[Dict[str, Any]] = None
@@ -65,9 +89,14 @@ class WorkflowState(BaseModel):
         
     def is_complete(self) -> bool:
         """Check if workflow is completely finished without errors."""
-        if not self.graph or self.error:
+        if self.error or self.status in {
+            WorkflowStatus.FAILED,
+            WorkflowStatus.BLOCKED,
+            WorkflowStatus.CANCELLED,
+            WorkflowStatus.PARTIALLY_COMPLETED,
+        }:
             return False
-        return True
+        return self.status == WorkflowStatus.COMPLETED or self.graph is not None
         
     def has_error(self) -> bool:
         """Check if state has an error."""
