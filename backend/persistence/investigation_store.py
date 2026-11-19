@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import sqlite3
 import uuid
@@ -334,7 +335,77 @@ class InvestigationStore:
             )
         return approval_id
 
-    def consume_approval(self, approval_id: str, *, now: str | None = None) -> dict[str, Any]:
+    def consume_bound_approval(
+        self,
+        approval_id: str,
+        *,
+        task_id: str,
+        plan_version: int,
+        tool_id: str,
+        normalized_args_hash: str,
+        grant_ids: Sequence[str],
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validate and consume one exact persisted tool-call approval."""
+        consumed_at = now or _now()
+        with self._transaction(write=True) as connection:
+            row = connection.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None or row["consumed_at"] is not None or row["expires_at"] <= consumed_at:
+                raise ApprovalUnavailable("Approval is missing, expired, or already consumed")
+            expected_grants = sorted(set(grant_ids))
+            stored_grants = _decode(row["grant_ids_json"])
+            if (
+                row["task_id"] != task_id
+                or int(row["plan_version"]) != int(plan_version)
+                or row["tool_id"] != tool_id
+                or not hmac.compare_digest(row["normalized_args_hash"], normalized_args_hash)
+                or stored_grants != expected_grants
+            ):
+                raise ApprovalUnavailable("Approval does not match this exact tool call")
+            changed = connection.execute(
+                "UPDATE approvals SET consumed_at = ? WHERE approval_id = ? AND consumed_at IS NULL",
+                (consumed_at, approval_id),
+            ).rowcount
+            if changed != 1:
+                raise ApprovalUnavailable("Approval was consumed concurrently")
+        return {
+            "approval_id": approval_id,
+            "task_id": row["task_id"],
+            "plan_version": row["plan_version"],
+            "tool_id": row["tool_id"],
+            "normalized_args_hash": row["normalized_args_hash"],
+            "grant_ids": _decode(row["grant_ids_json"]),
+            "consumed_at": consumed_at,
+        }
+
+    def consume_approval(
+        self,
+        approval_id: str,
+        *,
+        task_id: str | None = None,
+        plan_version: int | None = None,
+        tool_id: str | None = None,
+        normalized_args_hash: str | None = None,
+        grant_ids: Sequence[str] | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Compatibility entry point; supplied bindings are validated before consumption."""
+        supplied = (task_id, plan_version, tool_id, normalized_args_hash, grant_ids)
+        if any(value is not None for value in supplied):
+            if any(value is None for value in supplied):
+                raise ApprovalUnavailable("All approval binding fields are required")
+            return self.consume_bound_approval(
+                approval_id,
+                task_id=task_id,
+                plan_version=plan_version,
+                tool_id=tool_id,
+                normalized_args_hash=normalized_args_hash,
+                grant_ids=grant_ids,
+                now=now,
+            )
+
+        # Legacy callers can consume by opaque ID; new execution paths must use
+        # consume_bound_approval so caller-controlled fields cannot be substituted.
         consumed_at = now or _now()
         with self._transaction(write=True) as connection:
             row = connection.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()

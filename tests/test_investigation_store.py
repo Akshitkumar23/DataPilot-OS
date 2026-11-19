@@ -107,6 +107,60 @@ def test_approval_is_expiring_and_one_use(tmp_path):
         store.consume_approval(expired_id)
 
 
+@pytest.mark.parametrize(
+    ("override", "value"),
+    [
+        ("task_id", "other-task"),
+        ("plan_version", 99),
+        ("tool_id", "delete_file"),
+        ("normalized_args_hash", "b" * 64),
+        ("grant_ids", ["other-grant"]),
+    ],
+)
+def test_bound_approval_mismatch_does_not_burn_token(tmp_path, override, value):
+    store, investigation_id, version = _planned_store(tmp_path)
+    task_id = store.create_task_run(investigation_id, version, idempotency_key="task-bound")
+    grant_id = store.record_grant(investigation_id, "read", "C:/data.csv", idempotency_key="grant-bound")
+    approval_id = store.record_approval(
+        task_id,
+        version,
+        "read_file",
+        "a" * 64,
+        [grant_id],
+        (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        idempotency_key="approval-bound",
+    )
+    binding = {
+        "task_id": task_id,
+        "plan_version": version,
+        "tool_id": "read_file",
+        "normalized_args_hash": "a" * 64,
+        "grant_ids": [grant_id],
+    }
+    binding[override] = value
+    with pytest.raises(ApprovalUnavailable, match="exact tool call"):
+        store.consume_bound_approval(approval_id, **binding)
+
+    consumed = store.consume_bound_approval(
+        approval_id,
+        task_id=task_id,
+        plan_version=version,
+        tool_id="read_file",
+        normalized_args_hash="a" * 64,
+        grant_ids=[grant_id],
+    )
+    assert consumed["consumed_at"]
+    with pytest.raises(ApprovalUnavailable, match="already consumed"):
+        store.consume_bound_approval(
+            approval_id,
+            task_id=task_id,
+            plan_version=version,
+            tool_id="read_file",
+            normalized_args_hash="a" * 64,
+            grant_ids=[grant_id],
+        )
+
+
 def test_plan_validation_is_transactional(tmp_path):
     store = InvestigationStore(tmp_path / "investigations.sqlite3")
     investigation_id = store.create_investigation({"objective": "x"}, idempotency_key="create")

@@ -151,6 +151,87 @@ def test_command_rejects_out_of_scope_cwd_before_approval(tmp_path):
     assert result.error_code == "PATH_NOT_AUTHORIZED"
 
 
+def test_verification_command_cannot_mint_its_own_approval(tmp_path):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    result = tools.run_verification(
+        "verify-task",
+        [{"type": "command_exit_zero", "command": "echo unsafe", "cwd": str(tmp_path)}],
+        plan_version="plan-v1",
+    )
+    assert result.success is False
+    assert result.output["checks"][0]["details"]["error_code"] == "APPROVAL_REQUIRED"
+
+
+def test_verification_command_uses_exact_process_grant_and_one_use_approval(tmp_path):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    grant = workspace_registry.register_capability_grant(CapabilityGrant(
+        grant_id="process-grant",
+        task_id="verify-task",
+        capability=CapabilityType.PROCESS,
+        scope_path=str(tmp_path),
+    ))
+    normalized = {"type": "command_exit_zero", "command": "echo ok", "cwd": str(tmp_path)}
+    approval = workspace_registry.register_bound_approval(BoundApproval(
+        token="verify-command-token",
+        task_id="verify-task",
+        plan_version="plan-v1",
+        tool_id="run_verification",
+        arguments_hash=hash_tool_arguments(normalized),
+        grant_ids=(grant.grant_id,),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    ))
+    check = {**normalized, "grant_ids": [grant.grant_id], "approval_token": approval.token}
+
+    result = tools.run_verification("verify-task", [check], plan_version="plan-v1")
+    assert result.success is True
+    replay = tools.run_verification("verify-task", [check], plan_version="plan-v1")
+    assert replay.success is False
+    assert replay.output["checks"][0]["details"]["error_code"] == "INVALID_APPROVAL"
+
+
+def test_file_verification_requires_scoped_read_grant(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "result.txt"
+    target.write_text("needle", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("needle", encoding="utf-8")
+    workspace_registry.authorize_workspace(str(workspace))
+    grant = workspace_registry.register_capability_grant(CapabilityGrant(
+        grant_id="read-grant",
+        task_id="verify-task",
+        capability=CapabilityType.READ,
+        scope_path=str(workspace),
+    ))
+
+    def register(token, path):
+        args = {"path": str(path), "expected": "needle"}
+        workspace_registry.register_bound_approval(BoundApproval(
+            token=token,
+            task_id="verify-task",
+            plan_version="plan-v1",
+            tool_id="verification_file_contains",
+            arguments_hash=hash_tool_arguments(args),
+            grant_ids=(grant.grant_id,),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        ))
+        return {"type": "file_contains", **args, "grant_ids": [grant.grant_id], "approval_token": token}
+
+    allowed = tools.run_verification("verify-task", [register("read-ok", target)], plan_version="plan-v1")
+    assert allowed.success is True
+    outside_check = register("read-outside", outside)
+    denied = tools.run_verification("verify-task", [outside_check], plan_version="plan-v1")
+    assert denied.success is False
+    assert denied.output["checks"][0]["details"]["error_code"] == "PATH_NOT_AUTHORIZED"
+
+    # The workspace rejection happened before approval consumption. Even after
+    # the workspace expands, the narrower READ grant still blocks the same token.
+    workspace_registry.authorize_workspace(str(tmp_path))
+    scope_denied = tools.run_verification("verify-task", [outside_check], plan_version="plan-v1")
+    assert scope_denied.success is False
+    assert scope_denied.output["checks"][0]["details"]["error_code"] == "CAPABILITY_SCOPE_MISMATCH"
+
+
 def test_explicit_empty_directory_path_does_not_expand_to_workspace(tmp_path):
     workspace_registry.authorize_workspace(str(tmp_path))
     result = tools.list_directory(path="")

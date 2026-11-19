@@ -26,6 +26,7 @@ from backend.agent.audit import agent_audit
 from backend.agent.permissions import (
     AgentAction,
     PermissionDeniedError,
+    authorize_tool_call,
     enforce_operation_permission,
     workspace_registry,
 )
@@ -1419,44 +1420,94 @@ def _kill_process_tree(pid: int) -> None:
 # 9. Verification Runner
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_verification(task_id: str, checks: List[Dict[str, Any]], trace_id: Optional[str] = None) -> ToolResult:
-    """Runs targeted test assertions or command verifications and returns structured outcome."""
+def run_verification(
+    task_id: str,
+    checks: List[Dict[str, Any]],
+    trace_id: Optional[str] = None,
+    plan_version: Optional[str] = None,
+    grant_ids: Optional[List[str]] = None,
+    approval_token: Optional[str] = None,
+) -> ToolResult:
+    """Run scoped checks; every filesystem/process check needs a bound approval."""
     results = []
     all_passed = True
 
     for check in checks:
         check_type = check.get("type", "file_exists")
         desc = check.get("description", check_type)
+        check_plan = str(check.get("plan_version") or plan_version or "")
+        check_grants = list(check.get("grant_ids") or grant_ids or [])
+        check_approval = check.get("approval_token") or approval_token
 
-        if check_type == "file_exists":
-            p = check.get("path", "")
-            if not p or not str(p).strip():
-                p = workspace_registry.get_active_workspace() or "."
-            exists = os.path.exists(p)
-            results.append({"description": desc, "passed": exists, "details": f"Path '{p}' exists: {exists}"})
-            if not exists:
-                all_passed = False
+        try:
+            if check_type in {"file_exists", "file_contains"}:
+                p = check.get("path", "")
+                if not p or not str(p).strip():
+                    raise PermissionDeniedError(code="MISSING_TARGET_PATH", message="Verification file path is required.")
+                normalized_args = {"path": str(p)}
+                if check_type == "file_contains":
+                    normalized_args["expected"] = str(check.get("expected", ""))
+                # Workspace containment is checked before consuming the bound
+                # approval so a scope mismatch cannot burn an otherwise valid token.
+                decision = enforce_operation_permission(AgentAction.READ, target_path=str(p))
+                authorize_tool_call(
+                    task_id,
+                    check_plan,
+                    f"verification_{check_type}",
+                    normalized_args,
+                    check_grants,
+                    approval_token=check_approval,
+                )
+                canonical_path = decision.resolved_path
 
-        elif check_type == "file_contains":
-            p = check.get("path", "")
-            expected = check.get("expected", "")
+                if check_type == "file_exists":
+                    passed = os.path.exists(canonical_path)
+                    details: Any = f"Path '{canonical_path}' exists: {passed}"
+                else:
+                    expected = normalized_args["expected"]
+                    passed = False
+                    if os.path.isfile(canonical_path):
+                        text, _, _ = detect_encoding_and_read(canonical_path)
+                        passed = expected in text
+                    details = f"Expected snippet in '{canonical_path}': {passed}"
+
+            elif check_type == "command_exit_zero":
+                cmd = str(check.get("command", ""))
+                cwd = str(check.get("cwd") or workspace_registry.get_active_workspace() or "")
+                normalized_args = {"type": "command_exit_zero", "command": cmd, "cwd": cwd}
+                canonical_cwd = revalidate_path_containment(cwd, workspace_registry.get_authorized_workspaces())
+                authorize_tool_call(
+                    task_id,
+                    check_plan,
+                    "run_verification",
+                    normalized_args,
+                    check_grants,
+                    approval_token=check_approval,
+                )
+                # Bridge the caller-supplied, already-bound token into the legacy
+                # subprocess gate. No token is generated or broadened here.
+                workspace_registry.register_approval_token(check_approval)
+                res = execute_command(
+                    command=cmd,
+                    cwd=canonical_cwd,
+                    task_id=f"verify_{task_id}",
+                    approval_token=check_approval,
+                )
+                passed = res.success and (res.output or {}).get("exit_code") == 0
+                details = res.output if res.success else {"error": res.error, "error_code": res.error_code}
+            else:
+                passed = False
+                details = f"Unsupported verification check type: {check_type}"
+        except PermissionDeniedError as exc:
             passed = False
-            if os.path.exists(p):
-                text, _, _ = detect_encoding_and_read(p)
-                passed = expected in text
-            results.append({"description": desc, "passed": passed, "details": f"Expected snippet in '{p}': {passed}"})
-            if not passed:
-                all_passed = False
+            details = {"error": exc.message, "error_code": exc.code}
+        except SecurityContainmentError as exc:
+            passed = False
+            details = {"error": exc.message, "error_code": exc.code}
 
-        elif check_type == "command_exit_zero":
-            cmd = check.get("command", "")
-            v_token = f"approval_verify_{uuid.uuid4().hex}"
-            workspace_registry.register_approval_token(v_token)
-            res = execute_command(command=cmd, task_id=f"verify_{task_id}", approval_token=v_token)
-            passed = res.success and (res.output or {}).get("exit_code") == 0
-            results.append({"description": desc, "passed": passed, "details": res.output})
-            if not passed:
-                all_passed = False
+        results.append({"description": desc, "passed": passed, "details": details})
+        if not passed:
+            all_passed = False
 
     agent_audit.log(
         task_id=task_id,
