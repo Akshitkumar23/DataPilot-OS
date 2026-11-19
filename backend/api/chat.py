@@ -586,6 +586,91 @@ class ChatRequest(BaseModel):
     source_authorization: Optional[str] = Field(None, description="One-use authorization for a selected local source")
 
 
+def _build_investigation_lifecycle(
+    req: ChatRequest,
+    plan: Dict[str, Any],
+    query: str,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Build strict lifecycle state without executing analytical work."""
+    envelope = plan.get("task_envelope") or {}
+    dataset_id = req.dataset_id
+    fingerprint = (req.context or {}).get("dataset_hash")
+    if envelope.get("domain") != "DATA_SCIENCE" or not dataset_id or not fingerprint:
+        return None, None
+    from backend.investigation.orchestrator import InvestigationLifecycleOrchestrator
+
+    spec = InvestigationLifecycleOrchestrator.build_analysis_spec(
+        plan, dataset_id=dataset_id, fingerprint=fingerprint, raw_query=query
+    )
+    state = InvestigationLifecycleOrchestrator.create_state(
+        investigation_id=plan["plan_id"],
+        query=query,
+        dataset_id=dataset_id,
+        fingerprint=fingerprint,
+        spec=spec,
+        context=req.context,
+    )
+    return state.model_dump(mode="json"), spec.model_dump(mode="json")
+
+
+def _prepare_investigation_act(
+    plan: Dict[str, Any],
+    df: Optional[pd.DataFrame],
+    request_id: str,
+    task_id: str,
+):
+    lifecycle = plan.get("investigation_lifecycle")
+    spec_payload = plan.get("investigation_analysis_spec")
+    if not lifecycle or not spec_payload:
+        return None
+    if df is None:
+        raise ValueError("Investigation execution requires the approved dataset.")
+    from backend.ds_engine.analysis_spec_v3 import AnalysisSpecV3
+    from backend.investigation.orchestrator import InvestigationLifecycleOrchestrator
+
+    spec = AnalysisSpecV3.model_validate(spec_payload)
+    fingerprint = spec.dataset.fingerprint if spec.dataset else None
+    if not fingerprint:
+        raise ValueError("Investigation source fingerprint is missing.")
+    state = InvestigationLifecycleOrchestrator(_get_investigation_store()).prepare_act(
+        investigation_id=plan["plan_id"],
+        current_fingerprint=fingerprint,
+        df=df,
+        spec=spec,
+        request_id=request_id,
+        task_id=task_id,
+    )
+    return {"state": state, "spec": spec}
+
+
+def _complete_investigation_act(
+    plan: Dict[str, Any],
+    lifecycle_context: Optional[Dict[str, Any]],
+    response: CanonicalQueryResponse,
+    task_id: str,
+    request_id: str,
+) -> None:
+    if not lifecycle_context or str(response.status).upper() != "SUCCEEDED":
+        return
+    from backend.investigation.orchestrator import InvestigationLifecycleOrchestrator
+
+    completed = InvestigationLifecycleOrchestrator(_get_investigation_store()).complete_act(
+        investigation_id=plan["plan_id"],
+        task_id=task_id,
+        request_id=request_id,
+        spec=lifecycle_context["spec"],
+        response=response.model_dump(mode="json"),
+    )
+    lifecycle_result = {
+        "investigation_id": completed.investigation_id,
+        "revision": completed.revision,
+        "current_stage": completed.current_stage.value,
+        "evidence_ids": [item.evidence_id for item in completed.evidence],
+    }
+    response.plan = {**(response.plan or plan), "investigation_lifecycle": lifecycle_result}
+    response.result = {**(response.result or {}), "investigation_lifecycle": lifecycle_result}
+
+
 def _handle_plan_request(
     req: ChatRequest,
     query_raw: str,
@@ -793,7 +878,20 @@ def _handle_plan_request(
         "artifacts": expected_artifacts,
         "steps": steps,
     }
+    plan["task_envelope"] = _task_envelope(req, query_raw, plan_id)
+    lifecycle_state, lifecycle_spec = _build_investigation_lifecycle(req, plan, query_raw)
+    if lifecycle_state is not None:
+        plan["investigation_lifecycle"] = lifecycle_state
+        plan["investigation_analysis_spec"] = lifecycle_spec
     plan_version = _persist_durable_plan(req, plan, request_id)
+    if lifecycle_state is not None:
+        from backend.investigation.contracts import InvestigationState
+        from backend.investigation.orchestrator import InvestigationLifecycleOrchestrator
+
+        InvestigationLifecycleOrchestrator(_get_investigation_store()).persist_initial(
+            InvestigationState.model_validate(lifecycle_state),
+            idempotency_key=f"{request_id}:lifecycle:initial",
+        )
     step_names = ", ".join(step.get("step_name", "analysis") for step in steps)
     summary = (
         f"Plan prepared with {len(steps)} validated step(s)"
@@ -1542,6 +1640,7 @@ def chat_copilot(req: ChatRequest):
             if req.plan_id:
                 stored_plan, stored_query, is_durable = _load_stored_plan(req, resolved_id, dataset_hash, request_id)
                 task_id = None
+                lifecycle_context = None
                 if is_durable:
                     try:
                         task_id = _begin_durable_task(stored_plan, request_id)
@@ -1553,6 +1652,35 @@ def chat_copilot(req: ChatRequest):
                         from backend.agent.permissions import PermissionDeniedError
                         if isinstance(exc, PermissionDeniedError):
                             _stored_plan_error(request_id, "PLAN_APPROVAL_INVALID", exc.message, 422)
+                        raise
+                if task_id and stored_plan.get("investigation_lifecycle"):
+                    try:
+                        lifecycle_context = _prepare_investigation_act(stored_plan, df, request_id, task_id)
+                    except Exception as exc:
+                        from backend.investigation.orchestrator import InvestigationPause
+
+                        if isinstance(exc, InvestigationPause):
+                            _finish_durable_task(
+                                task_id,
+                                request_id,
+                                "succeeded",
+                                {"response_status": "NEEDS_CLARIFICATION", "stage": exc.stage.value},
+                            )
+                            response = CanonicalQueryResponse(
+                                request_id=request_id,
+                                status="NEEDS_CLARIFICATION",
+                                decision="clarify",
+                                phase="PLAN_VALIDATION",
+                                clarification=str(exc),
+                                plan={**stored_plan, "task_id": task_id},
+                                result={
+                                    "investigation_id": stored_plan["plan_id"],
+                                    "stage": exc.stage.value,
+                                    "blockers": exc.blockers,
+                                },
+                                workflow_id=stored_plan["plan_id"],
+                            )
+                            return response
                         raise
                 try:
                     response = _execute_stored_plan(
@@ -1566,6 +1694,9 @@ def chat_copilot(req: ChatRequest):
                             _finish_durable_task(task_id, request_id, "failed", {"error": str(exc)})
                     raise
                 if task_id:
+                    _complete_investigation_act(
+                        stored_plan, lifecycle_context, response, task_id, request_id
+                    )
                     response_status = str(response.status).upper()
                     if response_status == "AWAITING_APPROVAL":
                         _finish_durable_task(
