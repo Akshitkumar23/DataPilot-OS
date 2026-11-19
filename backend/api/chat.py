@@ -74,40 +74,49 @@ def _task_envelope(req: "ChatRequest", query: str, plan_id: str) -> Dict[str, An
     }
 
 
+def _build_execution_bindings(commands: List[Dict[str, Any]], task_id: str, scope: str) -> List[Dict[str, Any]]:
+    from backend.agent.permissions import CapabilityType, hash_tool_arguments
+    from backend.agent.registry import ToolCategory, agent_tool_registry
+
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    bindings = []
+    for index, command in enumerate(commands):
+        tool_id = str(command.get("tool") or "")
+        tool = agent_tool_registry.get(tool_id)
+        category = tool.category if tool else ToolCategory.READ_ONLY
+        capability = CapabilityType.PROCESS if category == ToolCategory.EXECUTE_COMMAND else (
+            CapabilityType.WRITE if category in {ToolCategory.WORKSPACE_WRITE, ToolCategory.DESTRUCTIVE} else CapabilityType.READ
+        )
+        bindings.append({
+            "step_index": index,
+            "approval_id": f"approval-{uuid.uuid4().hex}",
+            "task_id": task_id,
+            "tool_id": tool_id,
+            "arguments_hash": hash_tool_arguments(dict(command.get("arguments") or {})),
+            "grant_ids": [f"grant-{uuid.uuid4().hex}"],
+            "capability": capability.value,
+            "scope": scope,
+            "expires_at": expires_at,
+        })
+    return bindings
+
+
 def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: str) -> int:
     try:
-        from backend.agent.permissions import CapabilityType, hash_tool_arguments
-        from backend.agent.registry import ToolCategory, agent_tool_registry
-
         store = _get_investigation_store()
         plan_id = str(plan["plan_id"])
         envelope = _task_envelope(req, req.query, plan_id)
         task_id = f"task-{uuid.uuid4().hex[:12]}"
-        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
         workspace_scope = envelope.get("workspace_path")
         source_scope = None
         if req.dataset_id and dataset_registry:
             entry = dataset_registry.get(req.dataset_id)
             source_scope = getattr(entry, "file_path", None) if entry else None
-        bindings = []
-        for index, command in enumerate(plan.get("commands") or []):
-            tool_id = str(command.get("tool") or "")
-            tool = agent_tool_registry.get(tool_id)
-            category = tool.category if tool else ToolCategory.READ_ONLY
-            capability = CapabilityType.PROCESS if category == ToolCategory.EXECUTE_COMMAND else (
-                CapabilityType.WRITE if category in {ToolCategory.WORKSPACE_WRITE, ToolCategory.DESTRUCTIVE} else CapabilityType.READ
-            )
-            bindings.append({
-                "step_index": index,
-                "approval_id": f"approval-{uuid.uuid4().hex}",
-                "task_id": task_id,
-                "tool_id": tool_id,
-                "arguments_hash": hash_tool_arguments(dict(command.get("arguments") or {})),
-                "grant_ids": [f"grant-{uuid.uuid4().hex}"],
-                "capability": capability.value,
-                "scope": str(workspace_scope or source_scope or plan_id),
-                "expires_at": expires_at,
-            })
+        bindings = _build_execution_bindings(
+            list(plan.get("commands") or []),
+            task_id,
+            str(workspace_scope or source_scope or plan_id),
+        )
         plan["execution_approvals"] = bindings
         store.create_investigation(
             {"goal": req.query, "task_envelope": envelope},
@@ -138,7 +147,7 @@ def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: 
                 metadata={"task_id": task_id, "tool_id": binding["tool_id"]},
             )
             store.record_approval(
-                task_id, version, binding["tool_id"], binding["arguments_hash"], binding["grant_ids"], expires_at,
+                task_id, version, binding["tool_id"], binding["arguments_hash"], binding["grant_ids"], binding["expires_at"],
                 approval_id=binding["approval_id"],
                 idempotency_key=f"{request_id}:approval:{binding['step_index']}",
             )
@@ -628,19 +637,36 @@ def _handle_plan_request(
                 for index, step in enumerate(workspace_plan.steps, start=1)
             ]
             workspace_commands = [{"tool": step.tool_name, "arguments": step.arguments} for step in workspace_plan.steps]
-            if domain == "COORDINATED" and (not data_science_commands or not workspace_commands):
+            workspace_templates = []
+            for command in workspace_commands:
+                arguments = dict(command.get("arguments") or {})
+                content_key = next((key for key in ("content", "new_content") if key in arguments), None)
+                if content_key:
+                    arguments[content_key] = {"$ref": "data_science.result"}
+                workspace_templates.append({"tool": command["tool"], "arguments": arguments})
+            if domain == "COORDINATED" and (
+                not data_science_commands
+                or not workspace_commands
+                or not any(
+                    isinstance(value, dict) and value.get("$ref") == "data_science.result"
+                    for command in workspace_templates
+                    for value in command["arguments"].values()
+                )
+            ):
                 planned = {
                     "error_code": "COORDINATED_PLAN_INVALID",
-                    "error_message": "Coordinated tasks require both data-science and workspace stages.",
+                    "error_message": "Coordinated tasks require a data-science stage and a workspace output template.",
                 }
                 raise ValueError(planned["error_message"])
             planned = {
                 "primary_intent": "WORKSPACE_AGENT" if domain == "WORKSPACE" else "COORDINATED_AGENT",
                 "execution_plan": data_science_steps + workspace_steps,
-                "commands": data_science_commands + workspace_commands,
+                "commands": data_science_commands if domain == "COORDINATED" else workspace_commands,
                 "workspace_plan": workspace_plan.model_dump(),
+                "workspace_command_templates": workspace_templates if domain == "COORDINATED" else [],
                 "data_science_plan": data_science_plan,
                 "coordinated_stages": ({
+                    "state": "data_science_approved",
                     "data_science_command_count": len(data_science_commands),
                     "workspace_command_count": len(workspace_commands),
                     "workspace_depends_on_data_science": True,
@@ -742,6 +768,11 @@ def _handle_plan_request(
         for step in steps
         if step.get("side_effect_level") != "read_only"
     ]
+    if domain == "COORDINATED":
+        approvals = [{"stage": "data_science", "status": "required"}] + [
+            {"step_number": step["step_number"], "stage": "workspace", "status": "pending_resolution"}
+            for step in steps[len(planned.get("data_science_plan", {}).get("execution_plan") or []):]
+        ]
     expected_artifacts = list(dict.fromkeys(
         artifact
         for step in steps
@@ -931,6 +962,118 @@ def _append_coordinated_stage_event(task_id: str, request_id: str, stage: str, s
     )
 
 
+def _persist_resolved_coordinated_plan(
+    plan: Dict[str, Any],
+    ds_result: Any,
+    request_id: str,
+    completed_task_id: str,
+) -> Dict[str, Any]:
+    store = _get_investigation_store()
+    safe_result = json.loads(json.dumps(ds_result, default=str))
+    if isinstance(safe_result, dict):
+        report_content = next(
+            (str(safe_result[key]) for key in ("response", "answer", "summary") if safe_result.get(key) is not None),
+            json.dumps(safe_result, ensure_ascii=False, indent=2),
+        )
+    else:
+        report_content = str(safe_result)
+
+    def resolve(value: Any) -> Any:
+        if isinstance(value, dict) and value == {"$ref": "data_science.result"}:
+            return report_content
+        if isinstance(value, dict):
+            return {key: resolve(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [resolve(child) for child in value]
+        return value
+
+    templates = list(plan.get("workspace_command_templates") or [])
+    resolved_commands = [resolve(command) for command in templates]
+    if not resolved_commands or any(
+        isinstance(value, dict) and value.get("$ref") == "data_science.result"
+        for command in resolved_commands
+        for value in (command.get("arguments") or {}).values()
+    ):
+        raise InvestigationStoreError("Coordinated workspace output template could not be resolved")
+
+    current_version = int(plan["plan_version"])
+    next_version = current_version + 1
+    next_task_id = f"task-{uuid.uuid4().hex[:12]}"
+    workspace_scope = str((plan.get("task_envelope") or {}).get("workspace_path") or plan["plan_id"])
+    bindings = _build_execution_bindings(resolved_commands, next_task_id, workspace_scope)
+    workspace_plan = dict(plan.get("workspace_plan") or {})
+    workspace_steps = [dict(step) for step in workspace_plan.get("steps") or []]
+    for index, command in enumerate(resolved_commands):
+        if index < len(workspace_steps):
+            workspace_steps[index]["arguments"] = dict(command.get("arguments") or {})
+    workspace_plan["steps"] = workspace_steps
+    resolved_plan = {
+        **plan,
+        "plan_version": next_version,
+        "commands": resolved_commands,
+        "execution_approvals": bindings,
+        "workspace_plan": workspace_plan,
+        "data_science_evidence": safe_result,
+        "coordinated_stages": {
+            **(plan.get("coordinated_stages") or {}),
+            "state": "workspace_awaiting_approval",
+            "data_science_command_count": 0,
+            "workspace_command_count": len(resolved_commands),
+        },
+        "resolved_command_diff": {"before": templates, "after": resolved_commands},
+        "approvals": [
+            {
+                "step_number": index + 1,
+                "stage": "workspace",
+                "status": "required",
+                "arguments_hash": binding["arguments_hash"],
+            }
+            for index, binding in enumerate(bindings)
+        ],
+        "status": "needs_review",
+    }
+    store.record_artifact(
+        completed_task_id,
+        "coordinated_data_science_result",
+        f"investigation:{plan['plan_id']}:plan:{current_version}",
+        metadata={"result": safe_result},
+        idempotency_key=f"{request_id}:coordinated:ds-artifact",
+    )
+    store.append_plan_version(
+        plan["plan_id"],
+        resolved_plan,
+        expected_version=current_version,
+        idempotency_key=f"{request_id}:coordinated:resolved-plan",
+    )
+    store.create_task_run(
+        plan["plan_id"],
+        next_version,
+        task_id=next_task_id,
+        idempotency_key=f"{request_id}:coordinated:workspace-task",
+        status="awaiting_approval",
+    )
+    for binding in bindings:
+        store.record_grant(
+            plan["plan_id"],
+            binding["capability"],
+            binding["scope"],
+            grant_id=binding["grant_ids"][0],
+            idempotency_key=f"{request_id}:coordinated:grant:{binding['step_index']}",
+            metadata={"task_id": next_task_id, "tool_id": binding["tool_id"]},
+        )
+        store.record_approval(
+            next_task_id,
+            next_version,
+            binding["tool_id"],
+            binding["arguments_hash"],
+            binding["grant_ids"],
+            binding["expires_at"],
+            approval_id=binding["approval_id"],
+            idempotency_key=f"{request_id}:coordinated:approval:{binding['step_index']}",
+        )
+    return resolved_plan
+
+
 def _execute_workspace_plan(
     plan: Dict[str, Any],
     request_id: str,
@@ -1009,10 +1152,36 @@ def _execute_coordinated_plan(
     task_id: str,
 ) -> CanonicalQueryResponse:
     stages = plan.get("coordinated_stages") or {}
+    state = str(stages.get("state") or "data_science_approved")
+    if state == "workspace_awaiting_approval":
+        workspace_response = _execute_workspace_plan(plan, request_id, task_id)
+        workspace_status = str(workspace_response.status).upper()
+        if workspace_status == "CANCELLED":
+            return workspace_response
+        _append_coordinated_stage_event(task_id, request_id, "workspace", workspace_status)
+        workspace_response.result = {
+            "task_id": task_id,
+            "data_science": plan.get("data_science_evidence"),
+            "workspace": workspace_response.result,
+            "evidence": [
+                {"stage": "data_science", "status": "SUCCEEDED", "artifact": "coordinated_data_science_result"},
+                {"stage": "workspace", "status": workspace_status},
+            ],
+        }
+        if workspace_status == "SUCCEEDED":
+            workspace_response.response = "Completed the newly approved workspace output from persisted data-science evidence."
+            workspace_response.plan = {
+                **(workspace_response.plan or {}),
+                "completed_stages": ["data_science", "workspace"],
+            }
+        return workspace_response
+
+    if state != "data_science_approved":
+        _stored_plan_error(request_id, "COORDINATED_PLAN_INVALID", "Unknown coordinated execution state.", 422)
     ds_count = int(stages.get("data_science_command_count") or 0)
     commands = list(plan.get("commands") or [])
-    if ds_count < 1 or ds_count >= len(commands):
-        _stored_plan_error(request_id, "COORDINATED_PLAN_INVALID", "Coordinated plan must preserve data-science and workspace stages.", 422)
+    if ds_count < 1 or ds_count != len(commands) or not plan.get("workspace_command_templates"):
+        _stored_plan_error(request_id, "COORDINATED_PLAN_INVALID", "Coordinated plan must preserve approved data-science commands and a workspace template.", 422)
 
     ds_plan = {
         **plan,
@@ -1031,40 +1200,25 @@ def _execute_coordinated_plan(
         ds_response.plan = {**plan, "execution_mode": "act", "failed_stage": "data_science"}
         return ds_response
 
-    workspace_response = _execute_workspace_plan(
-        plan,
-        request_id,
-        task_id,
-        command_offset=ds_count,
-        commands=commands[ds_count:],
-    )
-    workspace_status = str(workspace_response.status).upper()
-    if workspace_status == "CANCELLED":
-        return workspace_response
-    _append_coordinated_stage_event(task_id, request_id, "workspace", workspace_status)
-    evidence = [
-        {"stage": "data_science", "status": ds_status},
-        {"stage": "workspace", "status": workspace_status},
-    ]
-    if workspace_status != "SUCCEEDED":
-        workspace_response.result = {
-            "data_science": ds_response.result,
-            "workspace": workspace_response.result,
-            "evidence": evidence,
-        }
-        return workspace_response
+    resolved_plan = _persist_resolved_coordinated_plan(plan, ds_response.result, request_id, task_id)
+    resolved_task_id = str(resolved_plan["execution_approvals"][0]["task_id"])
     return CanonicalQueryResponse(
         request_id=request_id,
-        status="SUCCEEDED",
-        decision="execute",
-        phase="SUCCEEDED",
-        plan={**plan, "execution_mode": "act", "completed_stages": ["data_science", "workspace"], "task_id": task_id},
-        response="Completed approved data-science analysis and dependent workspace stage.",
+        status="AWAITING_APPROVAL",
+        decision="plan",
+        phase="PLAN_VALIDATION",
+        plan={**resolved_plan, "task_id": resolved_task_id},
+        response="Data-science evidence is complete. Review and approve the newly resolved workspace command.",
         result={
-            "task_id": task_id,
+            "task_id": resolved_task_id,
+            "previous_task_id": task_id,
+            "plan_id": resolved_plan["plan_id"],
+            "plan_version": resolved_plan["plan_version"],
             "data_science": ds_response.result,
-            "workspace": workspace_response.result,
-            "evidence": evidence,
+            "resolved_commands": resolved_plan["commands"],
+            "resolved_command_diff": resolved_plan["resolved_command_diff"],
+            "approval_required": True,
+            "evidence": [{"stage": "data_science", "status": ds_status, "artifact": "coordinated_data_science_result"}],
         },
         workflow_id=plan.get("plan_id"),
     )
@@ -1412,11 +1566,25 @@ def chat_copilot(req: ChatRequest):
                             _finish_durable_task(task_id, request_id, "failed", {"error": str(exc)})
                     raise
                 if task_id:
-                    if str(response.status).upper() != "CANCELLED":
-                        status = "succeeded" if str(response.status).upper() == "SUCCEEDED" else "failed"
-                        _finish_durable_task(task_id, request_id, status, {"response_status": response.status})
-                    response.plan = {**(response.plan or {}), "task_id": task_id}
-                    response.result = {**(response.result or {}), "task_id": task_id}
+                    response_status = str(response.status).upper()
+                    if response_status == "AWAITING_APPROVAL":
+                        _finish_durable_task(
+                            task_id,
+                            request_id,
+                            "succeeded",
+                            {
+                                "response_status": response.status,
+                                "next_plan_version": (response.plan or {}).get("plan_version"),
+                            },
+                        )
+                        response.plan = {**(response.plan or {}), "previous_task_id": task_id}
+                        response.result = {**(response.result or {}), "previous_task_id": task_id}
+                    else:
+                        if response_status != "CANCELLED":
+                            status = "succeeded" if response_status == "SUCCEEDED" else "failed"
+                            _finish_durable_task(task_id, request_id, status, {"response_status": response.status})
+                        response.plan = {**(response.plan or {}), "task_id": task_id}
+                        response.result = {**(response.result or {}), "task_id": task_id}
             else:
                 response = QueryOrchestrator.process_query(
                     query_raw=query_raw,

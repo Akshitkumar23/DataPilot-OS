@@ -208,10 +208,12 @@ def test_home_copilot_routes_approved_write_and_process_tools(
     assert acted.json()["status"] == "SUCCEEDED"
 
 
-def test_home_copilot_coordinated_plan_executes_ds_before_workspace(
+@pytest.mark.parametrize("computed_summary", ["dataset profiled: north leads", "dataset profiled: south leads"])
+def test_home_copilot_coordinated_plan_requires_fresh_workspace_approval(
     durable_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    computed_summary: str,
 ) -> None:
     report_path = tmp_path / "analysis-report.md"
     workspace_plan = _workspace_plan(tmp_path, [
@@ -243,7 +245,7 @@ def test_home_copilot_coordinated_plan_executes_ds_before_workspace(
             request_id="coordinated-ds",
             status="SUCCEEDED",
             phase="SUCCEEDED",
-            result={"summary": "dataset profiled"},
+            result={"summary": computed_summary},
         )),
         raising=False,
     )
@@ -258,8 +260,9 @@ def test_home_copilot_coordinated_plan_executes_ds_before_workspace(
     assert planned["task_envelope"]["domain"] == "COORDINATED"
     assert planned["coordinated_stages"]["data_science_command_count"] == 1
     assert planned["execution_plan"][1]["depends_on"] == [1]
+    assert planned["workspace_command_templates"][0]["arguments"]["content"] == {"$ref": "data_science.result"}
 
-    acted = durable_client.post("/api/chat", json={
+    first_act = durable_client.post("/api/chat", json={
         "query": "Run the approved hybrid plan",
         "mode": "act",
         "plan_id": planned["plan_id"],
@@ -268,17 +271,38 @@ def test_home_copilot_coordinated_plan_executes_ds_before_workspace(
         "context": {"workspace_path": str(tmp_path)},
     })
 
-    assert acted.status_code == 200, acted.text
-    body = acted.json()
-    assert body["status"] == "SUCCEEDED"
+    assert first_act.status_code == 200, first_act.text
+    paused = first_act.json()
+    assert paused["status"] == "AWAITING_APPROVAL"
     assert stage_calls == ["data_science"]
-    assert report_path.read_text(encoding="utf-8") == "approved analysis report"
-    assert [item["stage"] for item in body["result"]["evidence"]] == ["data_science", "workspace"]
-    events = chat_api._investigation_store.list_events_after(body["result"]["task_id"])
-    assert [event["payload"]["stage"] for event in events if event["kind"] == "coordinated_stage_completed"] == [
-        "data_science",
-        "workspace",
-    ]
+    assert not report_path.exists(), "Workspace mutation must wait for approval of resolved arguments"
+    assert paused["result"]["resolved_commands"][0]["arguments"]["content"] == computed_summary
+    assert paused["result"]["plan_version"] == planned["plan_version"] + 1
+
+    second_act = durable_client.post("/api/chat", json={
+        "query": "Approve the resolved report",
+        "mode": "act",
+        "plan_id": planned["plan_id"],
+        "plan_version": paused["result"]["plan_version"],
+        "approval": True,
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert second_act.status_code == 200, second_act.text
+    completed = second_act.json()
+    assert completed["status"] == "SUCCEEDED"
+    assert report_path.read_text(encoding="utf-8") == computed_summary
+    assert stage_calls == ["data_science"], "Second approval must resume workspace work without rerunning DS"
+
+    for replay_version in (planned["plan_version"], paused["result"]["plan_version"]):
+        replay = durable_client.post("/api/chat", json={
+            "query": "Replay old approval",
+            "mode": "act",
+            "plan_id": planned["plan_id"],
+            "plan_version": replay_version,
+            "approval": True,
+            "context": {"workspace_path": str(tmp_path)},
+        })
+        assert replay.status_code == 422, replay.text
 
 
 @pytest.mark.parametrize("swap", ["tool", "grant"])
