@@ -49,3 +49,8 @@ Transforming DataPilot OS from a single-machine desktop prototype into a startup
 ### Phase 15: Adversarial Real-World Verification & Black-Box Test Suite
 - **Objective:** Verify the complete system against hostile scenarios (chaos inputs, boundary extremes, concurrency races, license tampering, memory pressure) with empirical proof.
 - **Deliverables:** `tests/test_enterprise_readiness.py`, `tests/test_adversarial_workflows.py`, full audit report.
+
+### Phase 16: Unified Plan/Act Investigation Workflow
+- [x] Add one canonical Plan/Act contract to the LLM-assisted chat and deterministic execution stack.
+- [x] Keep the Home Copilot UI and add only a compact accessible mode selector.
+- [x] Prove the safety boundary with adversarial API and real-browser acceptance tests.

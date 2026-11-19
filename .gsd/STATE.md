@@ -2,9 +2,9 @@
 
 ## Current Position
 - **Milestone:** Enterprise Sovereign Workstation (Closing VC Gaps)
-- **Active Phase:** Phase 15 — Adversarial Real-World Verification & Black-Box Test Suite
-- **Status:** **ALL PHASES (1–15) COMPLETED & EMPIRICALLY VERIFIED**
-- **Verification Evidence:** 270/270 Pytest test cases passing (0 failures, 0 skips, exit code 0); Vite production build passing in 979ms.
+- **Active Phase:** Phase 16 — Unified Plan/Act Investigation Workflow
+- **Status:** COMPLETED — Plan/Act backend, Home Copilot review/approval flow, and adversarial verification passed.
+- **Verification Evidence:** Phase 16 verifier suite 45 passed (exit code 0); Vite production build passed with 1,809 modules transformed; independent verifier score 8/8.
 
 ---
 
@@ -18,6 +18,7 @@
 - [x] Phase 13: 10x Hero Workflow — Customer Folder Auto-Reconciler (30 tests passed)
 - [x] Phase 14: Clean Dark Workstation UI Polish ("Zero Ghichpich") & Hub (Vite production build 0 errors)
 - [x] Phase 15: Adversarial Real-World Verification & Black-Box Test Suite (34 tests passed)
+- [x] Phase 16: Unified Plan/Act Investigation Workflow (45-test verifier suite; 8/8 must-haves)
 
 ---
 

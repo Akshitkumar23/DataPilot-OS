@@ -55,3 +55,8 @@ DataPilot OS is an offline-first, air-gapped, verifiable AI data science operati
   - Files: `tests/test_enterprise_readiness.py`, `tests/test_security_boundaries.py`
   - Action: Hostile SQL injection, corrupted/zero-byte files, extreme float scales (`1e308`, `NaN`, `Inf`), dirty PII boundary evasion, cryptographic signature bit-flipping, hardware spoofing, path traversal containment (`../../etc/passwd`), and 100% offline air-gapped network isolation.
   - Verify: `pytest tests/test_enterprise_readiness.py tests/test_security_boundaries.py` -> 34 passed.
+
+- [x] **Task 9: Unified LLM-Assisted Plan/Act Workflow**
+  - Files: `backend/api/chat.py`, `backend/core/workflow_state.py`, `modules/planning_agent.py`, `src/App.jsx`, `src/components/AICoPilot.jsx`, `src/utils/responseContract.js`, `tests/test_plan_act_contract.py`, `tests/test_plan_act_browser_acceptance.py`.
+  - Action: Added safe Plan mode, exact persisted-plan Act execution, LLM-grounded dynamic capability planning, approval and dataset-hash gates, and an in-place Home Copilot review/run flow.
+  - Verify: Phase 16 API, browser, chat, canonical-response, and workflow integration suites -> 45 passed; Vite build passed.
