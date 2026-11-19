@@ -1082,6 +1082,7 @@ def execute_command(
 ) -> ToolResult:
     """Executes an approved terminal command using structured arguments, timeout, tree termination, and output limits."""
     try:
+        authorized_workspaces = workspace_registry.get_authorized_workspaces()
         target_cwd = cwd or path or workspace_path or workspace_registry.get_active_workspace()
 
         if not target_cwd:
