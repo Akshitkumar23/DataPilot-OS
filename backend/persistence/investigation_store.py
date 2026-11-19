@@ -60,12 +60,13 @@ def _identifier(value: str | None, prefix: str) -> str:
 class InvestigationStore:
     """SQLite-backed source of truth for resumable agent work."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
+    LIFECYCLE_SCHEMA_VERSION = "investigation.lifecycle.v1"
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._migration_path = Path(__file__).with_name("migrations") / "001_investigation_store.sql"
+        self._migration_dir = Path(__file__).with_name("migrations")
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -95,23 +96,228 @@ class InvestigationStore:
             connection.close()
 
     def _initialize(self) -> None:
-        if not self._migration_path.is_file():
-            raise InvestigationStoreError(f"Missing migration: {self._migration_path}")
         with self._transaction(write=True) as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > self.SCHEMA_VERSION:
                 raise InvestigationStoreError(
                     f"Database schema {version} is newer than supported {self.SCHEMA_VERSION}"
                 )
-            if version == 0:
-                script = self._migration_path.read_text(encoding="utf-8")
+            for target_version in range(version + 1, self.SCHEMA_VERSION + 1):
+                migration_path = self._migration_dir / f"{target_version:03d}_{'investigation_store' if target_version == 1 else 'investigation_lifecycle'}.sql"
+                if not migration_path.is_file():
+                    raise InvestigationStoreError(f"Missing migration: {migration_path}")
+                script = migration_path.read_text(encoding="utf-8")
                 for statement in (part.strip() for part in script.split(";")):
                     if statement:
                         connection.execute(statement)
-                connection.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
+                connection.execute(f"PRAGMA user_version = {target_version}")
             check = connection.execute("PRAGMA quick_check").fetchone()[0]
             if check != "ok":
                 raise InvestigationStoreError(f"Database integrity check failed: {check}")
+
+    @staticmethod
+    def _lifecycle_snapshot_record(row: sqlite3.Row) -> dict[str, Any]:
+        payload = _decode(row["payload_json"])
+        if not isinstance(payload, dict):
+            raise InvestigationStoreError("Stored lifecycle state must be a JSON object")
+        encoded = _json(payload)
+        state_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(state_hash, row["state_hash"]):
+            raise InvestigationStoreError("Stored lifecycle state hash does not match its payload")
+        if (
+            row["schema_version"] != InvestigationStore.LIFECYCLE_SCHEMA_VERSION
+            or payload.get("schema_version") != row["schema_version"]
+        ):
+            raise InvestigationStoreError("Stored lifecycle state has an unsupported schema version")
+        return {
+            "id": row["id"],
+            "investigation_id": row["investigation_id"],
+            "revision": int(row["revision"]),
+            "schema_version": row["schema_version"],
+            "state_hash": row["state_hash"],
+            "payload": payload,
+            "idempotency_key": row["idempotency_key"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _lifecycle_transition_record(row: sqlite3.Row) -> dict[str, Any]:
+        node_ids = _decode(row["invalidated_node_ids_json"])
+        evidence_ids = _decode(row["invalidated_evidence_ids_json"])
+        if not isinstance(node_ids, list) or not all(isinstance(item, str) for item in node_ids):
+            raise InvestigationStoreError("Stored invalidated node IDs are corrupt")
+        if not isinstance(evidence_ids, list) or not all(isinstance(item, str) for item in evidence_ids):
+            raise InvestigationStoreError("Stored invalidated evidence IDs are corrupt")
+        return {
+            "id": row["id"],
+            "investigation_id": row["investigation_id"],
+            "from_revision": int(row["from_revision"]),
+            "to_revision": int(row["to_revision"]),
+            "from_stage": row["from_stage"],
+            "to_stage": row["to_stage"],
+            "reason": row["reason"],
+            "invalidated_node_ids": node_ids,
+            "invalidated_evidence_ids": evidence_ids,
+            "idempotency_key": row["idempotency_key"],
+            "created_at": row["created_at"],
+        }
+
+    def append_investigation_state(
+        self,
+        investigation_id: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_revision: int,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvestigationStoreError("Lifecycle state payload must be a JSON object")
+        state = dict(payload)
+        if state.get("schema_version") != self.LIFECYCLE_SCHEMA_VERSION:
+            raise InvestigationStoreError(
+                f"Lifecycle state schema_version must be {self.LIFECYCLE_SCHEMA_VERSION}"
+            )
+        encoded = _json(state)
+        state_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        with self._transaction(write=True) as connection:
+            duplicate = connection.execute(
+                "SELECT * FROM investigation_state_versions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if duplicate is not None:
+                if duplicate["investigation_id"] != investigation_id or not hmac.compare_digest(
+                    duplicate["state_hash"], state_hash
+                ):
+                    raise InvestigationStoreError("Lifecycle idempotency key conflicts with another state")
+                return self._lifecycle_snapshot_record(duplicate)
+            exists = connection.execute(
+                "SELECT 1 FROM investigations WHERE investigation_id = ?", (investigation_id,)
+            ).fetchone()
+            if exists is None:
+                raise InvestigationStoreError("Investigation does not exist")
+            current = connection.execute(
+                "SELECT COALESCE(MAX(revision), 0) FROM investigation_state_versions WHERE investigation_id = ?",
+                (investigation_id,),
+            ).fetchone()[0]
+            if int(current) != expected_revision:
+                raise VersionConflict("Investigation lifecycle revision changed")
+            revision = expected_revision + 1
+            record_id = _identifier(None, "state")
+            created_at = _now()
+            connection.execute(
+                "INSERT INTO investigation_state_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record_id,
+                    investigation_id,
+                    revision,
+                    self.LIFECYCLE_SCHEMA_VERSION,
+                    state_hash,
+                    encoded,
+                    idempotency_key,
+                    created_at,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM investigation_state_versions WHERE id = ?", (record_id,)
+            ).fetchone()
+        return self._lifecycle_snapshot_record(row)
+
+    def get_investigation_state(
+        self, investigation_id: str, revision: int | None = None
+    ) -> dict[str, Any] | None:
+        with self._transaction() as connection:
+            if revision is None:
+                row = connection.execute(
+                    "SELECT * FROM investigation_state_versions WHERE investigation_id = ? "
+                    "ORDER BY revision DESC LIMIT 1",
+                    (investigation_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM investigation_state_versions WHERE investigation_id = ? AND revision = ?",
+                    (investigation_id, revision),
+                ).fetchone()
+        return None if row is None else self._lifecycle_snapshot_record(row)
+
+    def transition_investigation_state(
+        self,
+        investigation_id: str,
+        *,
+        from_revision: int,
+        to_revision: int,
+        from_stage: str,
+        to_stage: str,
+        reason: str,
+        invalidated_node_ids: Sequence[str],
+        invalidated_evidence_ids: Sequence[str],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        if to_revision != from_revision + 1:
+            raise InvestigationStoreError("Lifecycle transitions must connect consecutive revisions")
+        if not all(isinstance(value, str) and value for value in (from_stage, to_stage, reason)):
+            raise InvestigationStoreError("Lifecycle transition stages and reason are required")
+        nodes = list(invalidated_node_ids)
+        evidence = list(invalidated_evidence_ids)
+        if not all(isinstance(value, str) and value for value in nodes + evidence):
+            raise InvestigationStoreError("Invalidation IDs must be non-empty strings")
+        nodes_json = _json(nodes)
+        evidence_json = _json(evidence)
+        with self._transaction(write=True) as connection:
+            duplicate = connection.execute(
+                "SELECT * FROM investigation_transitions WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if duplicate is not None:
+                expected = (
+                    duplicate["investigation_id"] == investigation_id
+                    and int(duplicate["from_revision"]) == from_revision
+                    and int(duplicate["to_revision"]) == to_revision
+                    and duplicate["from_stage"] == from_stage
+                    and duplicate["to_stage"] == to_stage
+                    and duplicate["reason"] == reason
+                    and duplicate["invalidated_node_ids_json"] == nodes_json
+                    and duplicate["invalidated_evidence_ids_json"] == evidence_json
+                )
+                if not expected:
+                    raise InvestigationStoreError("Transition idempotency key conflicts with another transition")
+                return self._lifecycle_transition_record(duplicate)
+            revisions = connection.execute(
+                "SELECT revision FROM investigation_state_versions "
+                "WHERE investigation_id = ? AND revision IN (?, ?)",
+                (investigation_id, from_revision, to_revision),
+            ).fetchall()
+            if {int(row["revision"]) for row in revisions} != {from_revision, to_revision}:
+                raise InvestigationStoreError("Transition revisions do not exist in this investigation")
+            record_id = _identifier(None, "transition")
+            created_at = _now()
+            connection.execute(
+                "INSERT INTO investigation_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record_id,
+                    investigation_id,
+                    from_revision,
+                    to_revision,
+                    from_stage,
+                    to_stage,
+                    reason,
+                    nodes_json,
+                    evidence_json,
+                    idempotency_key,
+                    created_at,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM investigation_transitions WHERE id = ?", (record_id,)
+            ).fetchone()
+        return self._lifecycle_transition_record(row)
+
+    def list_investigation_transitions(self, investigation_id: str) -> list[dict[str, Any]]:
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT * FROM investigation_transitions WHERE investigation_id = ? "
+                "ORDER BY from_revision, to_revision",
+                (investigation_id,),
+            ).fetchall()
+        return [self._lifecycle_transition_record(row) for row in rows]
 
     def create_investigation(
         self,
