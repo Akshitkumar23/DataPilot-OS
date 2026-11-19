@@ -26,7 +26,7 @@ from backend.agent.orchestrator import task_orchestrator
 from backend.agent.security import SecurityContainmentError
 from backend.agent import tools
 from backend.core.error_contract import create_error_envelope
-from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
+from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError, VersionConflict
 
 logger = logging.getLogger(__name__)
 
@@ -274,18 +274,30 @@ def cancel_durable_task(task_id: str):
     """Persists a cancellation request so it survives process restart."""
     try:
         store = _get_investigation_store()
-        if store.resume_task(task_id) is None:
+        task = store.resume_task(task_id)
+        if task is None:
             return JSONResponse(status_code=404, content=create_error_envelope(
                 code="TASK_NOT_FOUND", message=f"Task '{task_id}' not found.", stage="cancellation"
+            ).to_dict())
+        if str(task["status"]).lower() in {"succeeded", "failed", "cancelled"}:
+            return JSONResponse(status_code=409, content=create_error_envelope(
+                code="TASK_ALREADY_TERMINAL",
+                message=f"Task '{task_id}' is already {task['status']} and cannot be cancelled.",
+                stage="cancellation",
             ).to_dict())
         cursor = store.append_event(
             task_id,
             "cancellation_requested",
             {"requested": True},
             idempotency_key=f"cancel:{task_id}",
+            expected_version=task["version"],
             task_status="cancelled",
         )
         return {"task_id": task_id, "status": "cancelled", "cursor": cursor}
+    except VersionConflict as exc:
+        return JSONResponse(status_code=409, content=create_error_envelope(
+            code="TASK_STATE_CONFLICT", message=str(exc), stage="cancellation"
+        ).to_dict())
     except InvestigationStoreError as exc:
         return JSONResponse(status_code=503, content=create_error_envelope(
             code="TASK_STORE_UNAVAILABLE", message=str(exc), stage="cancellation"

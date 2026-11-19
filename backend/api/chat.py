@@ -13,6 +13,7 @@ import os
 import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 from typing import Dict, Any, Optional, List
 from fastapi import APIRouter, HTTPException, Depends
@@ -29,7 +30,12 @@ except ImportError:
 from modules.query_orchestrator import QueryOrchestrator
 from modules.models.execution_result import CanonicalQueryResponse, QueryErrorDetail
 from modules.planning_agent import planning_agent
-from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
+from backend.persistence.investigation_store import (
+    ApprovalUnavailable,
+    InvestigationStore,
+    InvestigationStoreError,
+    VersionConflict,
+)
 
 try:
     from backend.persistence.workflow_store import workflow_store
@@ -69,9 +75,30 @@ def _task_envelope(req: "ChatRequest", query: str, plan_id: str) -> Dict[str, An
 
 def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: str) -> int:
     try:
+        from backend.agent.permissions import hash_tool_arguments
+
         store = _get_investigation_store()
         plan_id = str(plan["plan_id"])
         envelope = _task_envelope(req, req.query, plan_id)
+        task_id = f"task-{uuid.uuid4().hex[:12]}"
+        approval_id = f"approval-{uuid.uuid4().hex}"
+        grant_id = f"grant-{uuid.uuid4().hex}"
+        approval_args = {
+            "plan_id": plan_id,
+            "plan_version": int(plan.get("plan_version") or 1),
+            "commands": plan.get("commands") or [],
+            "dataset_id": plan.get("dataset_id"),
+            "dataset_hash": plan.get("dataset_hash"),
+        }
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        plan["execution_approval"] = {
+            "approval_id": approval_id,
+            "task_id": task_id,
+            "tool_id": "execute_plan",
+            "arguments_hash": hash_tool_arguments(approval_args),
+            "grant_ids": [grant_id],
+            "expires_at": expires_at,
+        }
         store.create_investigation(
             {"goal": req.query, "task_envelope": envelope},
             investigation_id=plan_id,
@@ -86,6 +113,31 @@ def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: 
             idempotency_key=f"{request_id}:plan:1",
         )
         plan["plan_version"] = version
+        store.create_task_run(
+            plan_id,
+            version,
+            task_id=task_id,
+            idempotency_key=f"{request_id}:task",
+            status="awaiting_approval",
+        )
+        store.record_grant(
+            plan_id,
+            "read",
+            str(envelope.get("workspace_path") or envelope.get("dataset_id") or plan_id),
+            grant_id=grant_id,
+            idempotency_key=f"{request_id}:grant",
+            metadata={"task_id": task_id, "purpose": "execute_exact_plan"},
+        )
+        store.record_approval(
+            task_id,
+            version,
+            "execute_plan",
+            plan["execution_approval"]["arguments_hash"],
+            [grant_id],
+            expires_at,
+            approval_id=approval_id,
+            idempotency_key=f"{request_id}:approval",
+        )
         return version
     except (InvestigationStoreError, KeyError, TypeError, ValueError) as exc:
         _stored_plan_error(
@@ -96,31 +148,91 @@ def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: 
         )
 
 
-def _begin_durable_task(plan_id: str, plan_version: int, request_id: str) -> str:
-    store = _get_investigation_store()
-    task_id = store.create_task_run(
-        plan_id,
-        plan_version,
-        task_id=f"task-{uuid.uuid4().hex[:12]}",
-        idempotency_key=f"{request_id}:task",
-        status="running",
+def _approval_arguments(plan: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "plan_id": plan.get("plan_id"),
+        "plan_version": int(plan.get("plan_version") or 0),
+        "commands": plan.get("commands") or [],
+        "dataset_id": plan.get("dataset_id"),
+        "dataset_hash": plan.get("dataset_hash"),
+    }
+
+
+def _consume_durable_plan_approval(plan: Dict[str, Any]) -> str:
+    from backend.agent.permissions import (
+        BoundApproval,
+        CapabilityGrant,
+        CapabilityType,
+        PermissionDeniedError,
+        authorize_tool_call,
+        workspace_registry,
     )
+
+    binding = plan.get("execution_approval")
+    if not isinstance(binding, dict):
+        raise PermissionDeniedError("APPROVAL_BINDING_MISSING", "The plan has no bound execution approval.")
+    approval_id = str(binding.get("approval_id") or "")
+    consumed = _get_investigation_store().consume_approval(approval_id)
+    grant_ids = list(binding.get("grant_ids") or [])
+    task_id = str(binding.get("task_id") or "")
+    for grant_id in grant_ids:
+        workspace_registry.register_capability_grant(CapabilityGrant(
+            grant_id=str(grant_id),
+            task_id=task_id,
+            capability=CapabilityType.READ,
+        ))
+    workspace_registry.register_bound_approval(BoundApproval(
+        token=approval_id,
+        task_id=task_id,
+        plan_version=str(plan.get("plan_version")),
+        tool_id=str(binding.get("tool_id") or "execute_plan"),
+        arguments_hash=str(binding.get("arguments_hash") or ""),
+        grant_ids=tuple(grant_ids),
+        expires_at=datetime.fromisoformat(str(binding.get("expires_at"))),
+    ))
+    authorize_tool_call(
+        task_id,
+        str(plan.get("plan_version")),
+        str(binding.get("tool_id") or "execute_plan"),
+        _approval_arguments(plan),
+        grant_ids,
+        approval_token=approval_id,
+    )
+    if consumed["task_id"] != task_id or consumed["normalized_args_hash"] != binding.get("arguments_hash"):
+        raise PermissionDeniedError("APPROVAL_BINDING_MISMATCH", "Durable approval does not match this exact plan.")
+    return task_id
+
+
+def _begin_durable_task(plan: Dict[str, Any], request_id: str) -> str:
+    store = _get_investigation_store()
+    task_id = _consume_durable_plan_approval(plan)
+    task = store.resume_task(task_id)
+    if task is None:
+        raise InvestigationStoreError("Approved task does not exist")
     store.append_event(
         task_id,
         "execution_started",
-        {"plan_id": plan_id, "plan_version": plan_version},
+        {"plan_id": plan["plan_id"], "plan_version": plan["plan_version"]},
         idempotency_key=f"{request_id}:started",
+        expected_version=task["version"],
         task_status="running",
     )
     return task_id
 
 
 def _finish_durable_task(task_id: str, request_id: str, status: str, payload: Dict[str, Any]) -> None:
-    _get_investigation_store().append_event(
+    store = _get_investigation_store()
+    task = store.resume_task(task_id)
+    if task is None:
+        raise InvestigationStoreError("Task disappeared before terminal transition")
+    if str(task["status"]).lower() in {"succeeded", "failed", "cancelled"}:
+        raise VersionConflict(f"Task is already terminal: {task['status']}")
+    store.append_event(
         task_id,
         "execution_finished" if status == "succeeded" else "execution_failed",
         payload,
         idempotency_key=f"{request_id}:finished",
+        expected_version=task["version"],
         task_status=status,
     )
 
@@ -495,9 +607,9 @@ def _handle_plan_request(
         "mode": "plan",
         "plan_id": plan_id,
         "plan_version": 1,
-        "status": "needs_review" if needs_review or approvals else "ready",
+        "status": "needs_review",
         "approvals": approvals,
-        "approval_required": bool(approvals),
+        "approval_required": True,
         "dataset_id": req.dataset_id,
         "dataset_hash": (req.context or {}).get("dataset_hash"),
         "artifacts": expected_artifacts,
@@ -521,7 +633,7 @@ def _handle_plan_request(
         summary += f" Review required: {clarification}"
     response = CanonicalQueryResponse(
         request_id=request_id,
-        status="NEEDS_REVIEW" if needs_review or approvals else "PLANNED",
+        status="NEEDS_REVIEW",
         decision="plan",
         phase="PLAN_VALIDATION",
         plan=plan,
@@ -533,7 +645,7 @@ def _handle_plan_request(
             "plan_id": plan_id,
             "plan_status": plan["status"],
             "plan_version": plan_version,
-            "approval_required": bool(approvals),
+            "approval_required": True,
             "steps": steps,
         },
         workflow_id=plan_id,
@@ -628,8 +740,13 @@ def _load_stored_plan(
         plan.get("approval_required")
         or any(item.get("status") == "required" for item in plan.get("approvals", []) if isinstance(item, dict))
     )
-    if approval_required and not req.approval:
-        _stored_plan_error(request_id, "PLAN_APPROVAL_REQUIRED", "Explicit approval is required before this plan can execute.")
+    if not req.approval:
+        _stored_plan_error(
+            request_id,
+            "PLAN_APPROVAL_REQUIRED",
+            "Explicit approval is required before this plan can execute.",
+            422,
+        )
 
     if approval_required:
         plan["approvals"] = [
@@ -932,9 +1049,16 @@ def chat_copilot(req: ChatRequest):
                 task_id = None
                 if is_durable:
                     try:
-                        task_id = _begin_durable_task(req.plan_id, req.plan_version, request_id)
+                        task_id = _begin_durable_task(stored_plan, request_id)
+                    except ApprovalUnavailable as exc:
+                        _stored_plan_error(request_id, "PLAN_APPROVAL_INVALID", str(exc), 422)
                     except InvestigationStoreError as exc:
                         _stored_plan_error(request_id, "TASK_STORE_UNAVAILABLE", str(exc), 503)
+                    except Exception as exc:
+                        from backend.agent.permissions import PermissionDeniedError
+                        if isinstance(exc, PermissionDeniedError):
+                            _stored_plan_error(request_id, "PLAN_APPROVAL_INVALID", exc.message, 422)
+                        raise
                 try:
                     response = _execute_stored_plan(
                         req, stored_plan, stored_query, df, request_id, output_frames

@@ -574,21 +574,23 @@ def test_plan_and_act_use_durable_versioned_task_state(
     assert persisted is not None
     assert persisted["plan"]["task_envelope"]["domain"] == "DATA_SCIENCE"
 
+    executions: list[str] = []
     monkeypatch.setattr(
         chat_api.QueryOrchestrator,
         "_process_intent",
-        staticmethod(lambda *_args, **_kwargs: _success_response("req-durable-act")),
+        staticmethod(
+            lambda *_args, **_kwargs: executions.append("executed") or _success_response("req-durable-act")
+        ),
     )
-    acted = client.post(
-        "/api/chat",
-        json={
-            "query": "Run the approved persisted plan",
-            "mode": "act",
-            "dataset_id": plan_dataset,
-            "plan_id": plan["plan_id"],
-            "plan_version": plan["plan_version"],
-        },
-    )
+    act_payload = {
+        "query": "Run the approved persisted plan",
+        "mode": "act",
+        "dataset_id": plan_dataset,
+        "plan_id": plan["plan_id"],
+        "plan_version": plan["plan_version"],
+        "approval": True,
+    }
+    acted = client.post("/api/chat", json=act_payload)
     assert acted.status_code == 200, acted.text
     task_id = acted.json()["plan"]["task_id"]
     resumed = store.resume_task(task_id)
@@ -600,4 +602,9 @@ def test_plan_and_act_use_durable_versioned_task_state(
     event_response = client.get(f"/api/agent/durable/tasks/{task_id}/events?cursor=0")
     assert event_response.status_code == 200
     assert event_response.json()["next_cursor"] > 0
+
+    replayed = client.post("/api/chat", json=act_payload)
+    assert replayed.status_code == 422
+    assert _response_payload(replayed)["error"]["code"] == "PLAN_APPROVAL_INVALID"
+    assert executions == ["executed"]
 
