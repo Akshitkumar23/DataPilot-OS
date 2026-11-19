@@ -7,9 +7,13 @@ Model-generated plans are strictly treated as untrusted candidate proposals.
 from __future__ import annotations
 
 import os
+import hashlib
+import hmac
+import json
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from backend.agent.security import (
@@ -36,6 +40,61 @@ class AgentAction(str, Enum):
     MOVE = "move"
     EXECUTE_COMMAND = "execute_command"
     LIST_DIR = "list_directory"
+
+
+class CapabilityType(str, Enum):
+    READ = "read"
+    WRITE = "write"
+    PROCESS = "process"
+    NETWORK = "network"
+
+
+class CapabilityGrant(BaseModel):
+    """A task-scoped capability. Path-bearing grants are enforced canonically."""
+
+    grant_id: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    capability: CapabilityType
+    scope_path: Optional[str] = None
+    expires_at: Optional[datetime] = None
+    active: bool = True
+
+    def usable(self, now: Optional[datetime] = None) -> bool:
+        current = now or datetime.now(timezone.utc)
+        expiry = self.expires_at
+        if expiry and expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return self.active and (expiry is None or expiry > current)
+
+
+class BoundApproval(BaseModel):
+    """One-use approval bound to an exact normalized tool call."""
+
+    token: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    plan_version: str = Field(min_length=1)
+    tool_id: str = Field(min_length=1)
+    arguments_hash: str = Field(min_length=64, max_length=64)
+    grant_ids: Tuple[str, ...] = ()
+    expires_at: datetime
+    consumed_at: Optional[datetime] = None
+
+
+def hash_tool_arguments(normalized_args: Mapping[str, Any]) -> str:
+    """Return a stable digest for JSON-compatible normalized tool arguments."""
+    payload = json.dumps(normalized_args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _required_capability(tool_id: str) -> CapabilityType:
+    tool = tool_id.lower()
+    if tool in {"execute_command", "run_verification"}:
+        return CapabilityType.PROCESS
+    if tool.startswith(("web_", "http_", "network_")):
+        return CapabilityType.NETWORK
+    if any(word in tool for word in ("create", "write", "patch", "delete", "move")):
+        return CapabilityType.WRITE
+    return CapabilityType.READ
 
 
 class PermissionDeniedError(Exception):
@@ -83,6 +142,8 @@ class WorkspaceRegistry:
             "id_ed25519",
         ]
         self._approved_tokens: Set[str] = set()
+        self._capability_grants: Dict[str, CapabilityGrant] = {}
+        self._bound_approvals: Dict[str, BoundApproval] = {}
 
     def authorize_workspace(self, workspace_path: str) -> str:
         """Authorizes a local directory as a valid workspace root.
@@ -170,15 +231,130 @@ class WorkspaceRegistry:
             return True
         return False
 
+    def register_capability_grant(self, grant: CapabilityGrant) -> CapabilityGrant:
+        if grant.scope_path:
+            canonical = resolve_canonical_path(grant.scope_path) if os.path.exists(grant.scope_path) else clean_windows_path(grant.scope_path)
+            grant = grant.model_copy(update={"scope_path": canonical})
+        self._capability_grants[grant.grant_id] = grant
+        return grant
+
+    def get_capability_grant(self, grant_id: str) -> Optional[CapabilityGrant]:
+        return self._capability_grants.get(grant_id)
+
+    def register_bound_approval(self, approval: BoundApproval) -> BoundApproval:
+        if approval.token in self._bound_approvals:
+            raise ValueError("Approval token already exists.")
+        self._bound_approvals[approval.token] = approval
+        return approval
+
+    def authorize_tool_call(
+        self,
+        *,
+        task_id: str,
+        plan_version: str,
+        tool_id: str,
+        normalized_args: Mapping[str, Any],
+        grant_ids: Sequence[str],
+        approval_token: Optional[str],
+    ) -> BoundApproval:
+        if not approval_token:
+            raise PermissionDeniedError(
+                code="APPROVAL_REQUIRED",
+                message="This tool call requires a bound approval.",
+                requires_approval=True,
+            )
+
+        approval = self._bound_approvals.get(approval_token)
+        now = datetime.now(timezone.utc)
+        expected_grants = tuple(sorted(set(grant_ids)))
+        if not approval or approval.consumed_at is not None:
+            raise PermissionDeniedError(code="INVALID_APPROVAL", message="Approval is missing, unknown, or already consumed.")
+
+        expiry = approval.expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= now:
+            raise PermissionDeniedError(code="APPROVAL_EXPIRED", message="Approval has expired.")
+
+        supplied_hash = hash_tool_arguments(normalized_args)
+        if (
+            approval.task_id != task_id
+            or approval.plan_version != plan_version
+            or approval.tool_id != tool_id
+            or not secrets_compare(approval.arguments_hash, supplied_hash)
+            or tuple(sorted(approval.grant_ids)) != expected_grants
+        ):
+            raise PermissionDeniedError(code="APPROVAL_BINDING_MISMATCH", message="Approval does not match this exact tool call.")
+
+        grants: List[CapabilityGrant] = []
+        for grant_id in expected_grants:
+            grant = self._capability_grants.get(grant_id)
+            if not grant or grant.task_id != task_id or not grant.usable(now):
+                raise PermissionDeniedError(code="INVALID_CAPABILITY_GRANT", message=f"Capability grant '{grant_id}' is unavailable.")
+            grants.append(grant)
+
+        required = _required_capability(tool_id)
+        usable_capabilities = {grant.capability for grant in grants}
+        if required not in usable_capabilities and not (
+            required == CapabilityType.READ and CapabilityType.WRITE in usable_capabilities
+        ):
+            raise PermissionDeniedError(
+                code="CAPABILITY_TYPE_MISMATCH",
+                message=f"Tool '{tool_id}' requires a '{required.value}' capability grant.",
+            )
+
+        path_values = [
+            str(value)
+            for key, value in normalized_args.items()
+            if value and (key == "path" or key == "cwd" or key.endswith("_path"))
+        ]
+        path_roots = [
+            grant.scope_path
+            for grant in grants
+            if grant.scope_path and (grant.capability == required or (required == CapabilityType.READ and grant.capability == CapabilityType.WRITE))
+        ]
+        if path_values and (not path_roots or any(not any(is_path_contained(path, root) for root in path_roots) for path in path_values)):
+            raise PermissionDeniedError(code="CAPABILITY_SCOPE_MISMATCH", message="Tool arguments exceed granted path scope.")
+
+        consumed = approval.model_copy(update={"consumed_at": now})
+        self._bound_approvals[approval_token] = consumed
+        return consumed
+
     def clear(self) -> None:
         self._authorized_workspaces.clear()
         self._active_workspace = None
         self._policy = AgentPolicy.REVIEW
         self._approved_tokens.clear()
+        self._capability_grants.clear()
+        self._bound_approvals.clear()
 
 
 # Singleton workspace registry
 workspace_registry = WorkspaceRegistry()
+
+
+def secrets_compare(left: str, right: str) -> bool:
+    return hmac.compare_digest(left, right)
+
+
+def authorize_tool_call(
+    task_id: str,
+    plan_version: str,
+    tool_id: str,
+    normalized_args: Mapping[str, Any],
+    grant_ids: Sequence[str],
+    *,
+    approval_token: Optional[str] = None,
+) -> BoundApproval:
+    """Authorize and consume one exact persisted tool-call approval."""
+    return workspace_registry.authorize_tool_call(
+        task_id=task_id,
+        plan_version=plan_version,
+        tool_id=tool_id,
+        normalized_args=normalized_args,
+        grant_ids=grant_ids,
+        approval_token=approval_token,
+    )
 
 
 def enforce_operation_permission(
@@ -212,39 +388,33 @@ def enforce_operation_permission(
                 action=action.value,
             )
 
-        # Check approval requirement for command execution
-        requires_approval = True
-        # In autonomous mode, only strict test/lint commands are pre-cleared
-        if policy == AgentPolicy.AUTONOMOUS and command:
-            import shlex
+        resolved_cwd = workspace_registry.get_active_workspace()
+        if target_path:
             try:
-                tokens = shlex.split(command, posix=False)
-            except Exception:
-                tokens = command.split()
-            first_tok = tokens[0].strip('"\'' ) if tokens else ""
-            base0 = os.path.basename(first_tok).lower()
-            cmd_lower = command.strip().lower()
-            if (
-                cmd_lower.startswith(("pytest", "python -m pytest", "npm test", "oxlint", "git status"))
-                or base0 in ("python.exe", "python", "pytest.exe", "pytest")
-            ):
-                requires_approval = False
-
-        if requires_approval:
-            if not workspace_registry.consume_approval_token(approval_token):
+                resolved_cwd = revalidate_path_containment(target_path, authorized)
+            except SecurityContainmentError as sc_err:
                 raise PermissionDeniedError(
-                    code="APPROVAL_REQUIRED",
-                    message=f"Command execution '{command}' requires user approval under '{policy.value}' policy.",
+                    code=sc_err.code,
+                    message=sc_err.message,
                     action=action.value,
-                    requires_approval=True,
-                    approval_details={"command": command, "policy": policy.value},
-                )
+                    path=target_path,
+                ) from sc_err
+
+        # A contained cwd is not an OS sandbox: every subprocess needs approval.
+        if not workspace_registry.consume_approval_token(approval_token):
+            raise PermissionDeniedError(
+                code="APPROVAL_REQUIRED",
+                message=f"Command execution '{command}' requires user approval under '{policy.value}' policy.",
+                action=action.value,
+                requires_approval=True,
+                approval_details={"command": command, "policy": policy.value},
+            )
 
         return AuthorizationDecision(
             allowed=True,
             requires_approval=False,
             action=action,
-            resolved_path=workspace_registry.get_active_workspace(),
+            resolved_path=resolved_cwd,
             policy=policy,
             reason="Command execution authorized.",
         )

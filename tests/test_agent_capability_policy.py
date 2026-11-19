@@ -1,0 +1,178 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
+
+from backend.agent.permissions import (
+    AgentAction,
+    AgentPolicy,
+    BoundApproval,
+    CapabilityGrant,
+    CapabilityType,
+    PermissionDeniedError,
+    authorize_tool_call,
+    enforce_operation_permission,
+    hash_tool_arguments,
+    workspace_registry,
+)
+from backend.main import validate_bind_host, verify_token
+from backend.agent import tools
+
+
+@pytest.fixture(autouse=True)
+def clean_registry():
+    workspace_registry.clear()
+    yield
+    workspace_registry.clear()
+
+
+def _request(client_host: str) -> Request:
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": [], "client": (client_host, 1234)})
+
+
+def _bound_call(tmp_path, *, expires_delta=timedelta(minutes=5)):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    grant = workspace_registry.register_capability_grant(CapabilityGrant(
+        grant_id="grant-1",
+        task_id="task-1",
+        capability=CapabilityType.WRITE,
+        scope_path=str(tmp_path),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    ))
+    args = {"path": str(tmp_path / "result.txt"), "content": "ok"}
+    approval = workspace_registry.register_bound_approval(BoundApproval(
+        token="approval-1",
+        task_id="task-1",
+        plan_version="plan-v1",
+        tool_id="create_file",
+        arguments_hash=hash_tool_arguments(args),
+        grant_ids=(grant.grant_id,),
+        expires_at=datetime.now(timezone.utc) + expires_delta,
+    ))
+    return args, grant, approval
+
+
+def test_bound_approval_is_exact_and_one_use(tmp_path):
+    args, grant, approval = _bound_call(tmp_path)
+    consumed = authorize_tool_call(
+        "task-1", "plan-v1", "create_file", args, [grant.grant_id], approval_token=approval.token
+    )
+    assert consumed.consumed_at is not None
+
+    with pytest.raises(PermissionDeniedError, match="already consumed"):
+        authorize_tool_call(
+            "task-1", "plan-v1", "create_file", args, [grant.grant_id], approval_token=approval.token
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"task_id": "other-task"},
+        {"plan_version": "plan-v2"},
+        {"tool_id": "delete_file"},
+        {"normalized_args": {"path": "different.txt"}},
+        {"grant_ids": ["other-grant"]},
+    ],
+)
+def test_bound_approval_rejects_substitution(tmp_path, override):
+    args, grant, approval = _bound_call(tmp_path)
+    call = {
+        "task_id": "task-1",
+        "plan_version": "plan-v1",
+        "tool_id": "create_file",
+        "normalized_args": args,
+        "grant_ids": [grant.grant_id],
+        "approval_token": approval.token,
+    }
+    call.update(override)
+    with pytest.raises(PermissionDeniedError):
+        authorize_tool_call(**call)
+
+
+def test_expired_approval_and_out_of_scope_path_fail_closed(tmp_path):
+    args, grant, approval = _bound_call(tmp_path, expires_delta=timedelta(seconds=-1))
+    with pytest.raises(PermissionDeniedError) as expired:
+        authorize_tool_call("task-1", "plan-v1", "create_file", args, [grant.grant_id], approval_token=approval.token)
+    assert expired.value.code == "APPROVAL_EXPIRED"
+
+    workspace_registry.clear()
+    args, grant, approval = _bound_call(tmp_path)
+    escaped = {**args, "path": str(tmp_path.parent / "outside.txt")}
+    replacement = approval.model_copy(update={"arguments_hash": hash_tool_arguments(escaped), "token": "approval-2"})
+    workspace_registry.register_bound_approval(replacement)
+    with pytest.raises(PermissionDeniedError) as scope:
+        authorize_tool_call("task-1", "plan-v1", "create_file", escaped, [grant.grant_id], approval_token="approval-2")
+    assert scope.value.code == "CAPABILITY_SCOPE_MISMATCH"
+
+
+def test_tool_requires_matching_capability_type(tmp_path):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    grant = workspace_registry.register_capability_grant(CapabilityGrant(
+        grant_id="read-only",
+        task_id="task-1",
+        capability=CapabilityType.READ,
+        scope_path=str(tmp_path),
+    ))
+    args = {"path": str(tmp_path / "result.txt"), "content": "write"}
+    approval = workspace_registry.register_bound_approval(BoundApproval(
+        token="write-with-read-grant",
+        task_id="task-1",
+        plan_version="plan-v1",
+        tool_id="create_file",
+        arguments_hash=hash_tool_arguments(args),
+        grant_ids=(grant.grant_id,),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    ))
+    with pytest.raises(PermissionDeniedError) as denied:
+        authorize_tool_call("task-1", "plan-v1", "create_file", args, [grant.grant_id], approval_token=approval.token)
+    assert denied.value.code == "CAPABILITY_TYPE_MISMATCH"
+
+
+@pytest.mark.parametrize("command", ["python script.py", "python -m pytest", "pytest", "npm test", "git status"])
+def test_autonomous_commands_still_require_approval(tmp_path, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    with pytest.raises(PermissionDeniedError) as denied:
+        enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert denied.value.code == "APPROVAL_REQUIRED"
+
+
+def test_command_rejects_out_of_scope_cwd_before_approval(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    workspace_registry.authorize_workspace(str(workspace))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    result = tools.execute_command(command="python --version", cwd=str(outside))
+    assert result.success is False
+    assert result.error_code == "PATH_NOT_AUTHORIZED"
+
+
+def test_explicit_empty_directory_path_does_not_expand_to_workspace(tmp_path):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    result = tools.list_directory(path="")
+    assert result.success is False
+    assert result.error_code == "INVALID_PATH"
+
+
+def test_tokenless_access_is_loopback_only(monkeypatch):
+    monkeypatch.delenv("DATAPILOT_API_TOKEN", raising=False)
+    assert verify_token(_request("127.0.0.1")) is True
+    assert verify_token(_request("::1")) is True
+    with pytest.raises(HTTPException) as denied:
+        verify_token(_request("192.168.1.20"))
+    assert denied.value.status_code == 401
+    assert validate_bind_host("localhost") == "localhost"
+    with pytest.raises(RuntimeError, match="DATAPILOT_API_TOKEN"):
+        validate_bind_host("0.0.0.0")
+
+
+def test_token_allows_remote_client_and_bind(monkeypatch):
+    monkeypatch.setenv("DATAPILOT_API_TOKEN", "secret-token")
+    request = _request("10.0.0.5")
+    request.scope["headers"] = [(b"authorization", b"Bearer secret-token")]
+    assert verify_token(request) is True
+    assert validate_bind_host("0.0.0.0") == "0.0.0.0"

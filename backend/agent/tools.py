@@ -102,13 +102,13 @@ def list_directory(
 ) -> ToolResult:
     """Lists files and folders within an authorized path with bounded traversal and disclosures."""
     try:
-        target_path = path or workspace_path or workspace_registry.get_active_workspace()
-        if not target_path:
+        target_path = path if path is not None else workspace_path if workspace_path is not None else workspace_registry.get_active_workspace()
+        if not target_path or not str(target_path).strip():
             return ToolResult(
                 success=False,
                 tool_name="list_directory",
                 error="Path cannot be empty and no active workspace set.",
-                error_code="EMPTY_PATH",
+                error_code="INVALID_PATH",
             )
         decision = enforce_operation_permission(AgentAction.LIST_DIR, target_path=target_path)
         resolved_path = decision.resolved_path
@@ -1082,13 +1082,6 @@ def execute_command(
 ) -> ToolResult:
     """Executes an approved terminal command using structured arguments, timeout, tree termination, and output limits."""
     try:
-        decision = enforce_operation_permission(
-            AgentAction.EXECUTE_COMMAND,
-            command=command,
-            approval_token=approval_token,
-        )
-
-        authorized_workspaces = workspace_registry.get_authorized_workspaces()
         target_cwd = cwd or path or workspace_path or workspace_registry.get_active_workspace()
 
         if not target_cwd:
@@ -1099,8 +1092,13 @@ def execute_command(
                 error_code="NO_CWD",
             )
 
-        # Enforce cwd containment
-        canon_cwd = revalidate_path_containment(target_cwd, authorized_workspaces)
+        decision = enforce_operation_permission(
+            AgentAction.EXECUTE_COMMAND,
+            target_path=target_cwd,
+            command=command,
+            approval_token=approval_token,
+        )
+        canon_cwd = decision.resolved_path
 
         # Prepare invocation list
         if args and isinstance(args, list):

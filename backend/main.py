@@ -5,6 +5,7 @@ All requests go through typed validation and explicit error states.
 """
 import secrets
 import os
+import ipaddress
 import logging
 from logging.handlers import RotatingFileHandler
 from contextlib import asynccontextmanager
@@ -134,10 +135,31 @@ app.add_middleware(
 )
 
 # Authentication verification helper
-def verify_token(request: Request):
-    api_token = os.getenv('DATAPILOT_API_TOKEN', '')
-    if not api_token:
+def _is_loopback_host(host: str) -> bool:
+    normalized = (host or "").strip().strip("[]").lower()
+    if normalized in {"localhost", "testclient"}:
         return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_bind_host(host: str) -> str:
+    """Fail closed when an unauthenticated backend is exposed off-machine."""
+    normalized = (host or "").strip() or "127.0.0.1"
+    if not os.getenv("DATAPILOT_API_TOKEN", "").strip() and not _is_loopback_host(normalized):
+        raise RuntimeError("DATAPILOT_API_TOKEN is required for non-loopback backend binding.")
+    return normalized
+
+
+def verify_token(request: Request):
+    api_token = os.getenv('DATAPILOT_API_TOKEN', '').strip()
+    if not api_token:
+        client_host = request.client.host if request.client else ""
+        if _is_loopback_host(client_host):
+            return True
+        raise HTTPException(status_code=401, detail='Authentication required for non-loopback clients')
     auth = request.headers.get('Authorization', '').strip()
     if not auth or not auth.lower().startswith('bearer '):
         raise HTTPException(status_code=401, detail='Unauthorized: Missing or invalid Bearer token')
@@ -315,7 +337,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 if __name__ == '__main__':
     uvicorn.run(
         "backend.main:app",
-        host="127.0.0.1",
+        host=validate_bind_host(os.getenv("DATAPILOT_BACKEND_HOST", "127.0.0.1")),
         port=int(os.getenv("DATAPILOT_BACKEND_PORT", "8011")),
         # Explicit opt-in only.  Reload supervises an extra child process and
         # is a development convenience, not a desktop-runtime default.
