@@ -10,8 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.api.chat as chat_api
+import backend.api.agent as agent_api
 from backend.core.dataset_registry import dataset_registry
 from backend.ds_engine.dataset_profiler import DatasetProfiler
+from backend.persistence.investigation_store import InvestigationStore
 from modules.capability_registry import capability_registry
 from modules.models.execution_result import CanonicalQueryResponse
 from modules.planning_agent import AIPlanningAgent
@@ -19,7 +21,10 @@ from server import app
 
 
 @pytest.fixture()
-def client() -> TestClient:
+def client(tmp_path, monkeypatch) -> TestClient:
+    store = InvestigationStore(tmp_path / "chat-investigations.sqlite3")
+    monkeypatch.setattr(chat_api, "_investigation_store", store)
+    monkeypatch.setattr(agent_api, "_investigation_store", store)
     return TestClient(app)
 
 
@@ -539,4 +544,60 @@ def test_datasetless_stored_plan_does_not_require_dataset_hash(
 
     assert response.status_code == 200, response.text
     assert executed_commands and executed_commands[0]["tool"] == "filter_data"
+
+
+def test_plan_and_act_use_durable_versioned_task_state(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    plan_dataset: str,
+    tmp_path,
+) -> None:
+    store = InvestigationStore(tmp_path / "investigations.sqlite3")
+    monkeypatch.setattr(chat_api, "_investigation_store", store)
+    monkeypatch.setattr(agent_api, "_investigation_store", store)
+    candidate = _valid_plan()
+    candidate["execution_plan"][0]["action_type"] = "filter_data"
+    candidate["execution_plan"][0]["parameters"] = {
+        "column": "net_value",
+        "condition": ">",
+        "value": 15,
+    }
+    monkeypatch.setattr(chat_api.planning_agent, "plan_query", lambda **_kwargs: candidate)
+
+    planned = client.post(
+        "/api/chat",
+        json={"query": "Profile the selected dataset", "mode": "plan", "dataset_id": plan_dataset},
+    )
+    assert planned.status_code == 200, planned.text
+    plan = planned.json()["plan"]
+    persisted = store.get_plan_version(plan["plan_id"], plan["plan_version"])
+    assert persisted is not None
+    assert persisted["plan"]["task_envelope"]["domain"] == "DATA_SCIENCE"
+
+    monkeypatch.setattr(
+        chat_api.QueryOrchestrator,
+        "_process_intent",
+        staticmethod(lambda *_args, **_kwargs: _success_response("req-durable-act")),
+    )
+    acted = client.post(
+        "/api/chat",
+        json={
+            "query": "Run the approved persisted plan",
+            "mode": "act",
+            "dataset_id": plan_dataset,
+            "plan_id": plan["plan_id"],
+            "plan_version": plan["plan_version"],
+        },
+    )
+    assert acted.status_code == 200, acted.text
+    task_id = acted.json()["plan"]["task_id"]
+    resumed = store.resume_task(task_id)
+    assert resumed is not None and resumed["status"] == "succeeded"
+    assert [event["kind"] for event in store.list_events_after(task_id)] == [
+        "execution_started",
+        "execution_finished",
+    ]
+    event_response = client.get(f"/api/agent/durable/tasks/{task_id}/events?cursor=0")
+    assert event_response.status_code == 200
+    assert event_response.json()["next_cursor"] > 0
 

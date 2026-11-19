@@ -9,12 +9,19 @@ from fastapi.testclient import TestClient
 from server import app
 from backend.core.dataset_registry import dataset_registry, DatasetEntry
 from backend.api.datasets import extract_dataset_path, connect_local_dataset, UPLOAD_DIR
+import backend.api.datasets as datasets_api
+from backend.persistence.investigation_store import InvestigationStore
 from backend.intelligence.ollama_service import ollama_service, OllamaResponse
 from modules.models.execution_result import CanonicalQueryResponse
 
 
 @pytest.fixture(autouse=True)
-def clean_registry():
+def clean_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        datasets_api,
+        "_investigation_store",
+        InvestigationStore(tmp_path / "source-investigations.sqlite3"),
+    )
     dataset_registry.clear()
     yield
     dataset_registry.clear()
@@ -83,6 +90,19 @@ def test_source_native_connect_zero_copy(sample_csv):
     after_uploads = set(os.listdir(UPLOAD_DIR)) if os.path.exists(UPLOAD_DIR) else set()
     new_files = after_uploads - before_uploads
     assert len(new_files) == 0, f"Files leaked into uploads: {new_files}"
+
+
+def test_source_native_connect_records_scoped_read_grant(sample_csv, tmp_path, monkeypatch):
+    store = InvestigationStore(tmp_path / "investigations.sqlite3")
+    monkeypatch.setattr(datasets_api, "_investigation_store", store)
+
+    _, _, first = connect_local_dataset(sample_csv)
+    _, _, second = connect_local_dataset(sample_csv)
+
+    assert first["investigation_id"] == second["investigation_id"]
+    assert first["source_grant_id"] == second["source_grant_id"]
+    assert os.path.exists(sample_csv)
+    assert not os.path.abspath(sample_csv).startswith(os.path.abspath(UPLOAD_DIR))
 
 
 def test_chat_direct_path_connection(sample_csv):

@@ -4,6 +4,7 @@ All dataset operations: connect, upload, profile, relationships.
 Never silently joins datasets. Relationship proposals require user approval.
 """
 import json
+import hashlib
 import logging
 import os
 import re
@@ -14,6 +15,8 @@ from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, model_validator
 import pandas as pd
+
+from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,16 @@ UPLOAD_DIR = os.path.join(
     "uploads"
 )
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+_investigation_store: Optional[InvestigationStore] = None
+
+
+def _get_investigation_store() -> InvestigationStore:
+    global _investigation_store
+    if _investigation_store is None:
+        data_dir = os.getenv("DATAPILOT_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
+        _investigation_store = InvestigationStore(os.path.join(data_dir, "investigations.sqlite3"))
+    return _investigation_store
 
 SENSITIVE_SYSTEM_PATHS = (
     "etc/passwd", "etc/shadow", "system32", "sysnative", "drivers/etc",
@@ -552,6 +565,42 @@ def connect_local_dataset(
     res["available_sheets"] = load_result.available_sheets
     res["safe_display_path"] = entry.get_safe_path()
     res["source_descriptor"] = entry.get_source_descriptor()
+
+    try:
+        store = _get_investigation_store()
+        source_fingerprint = load_result.file_hash or hashlib.sha256(
+            os.path.normcase(os.path.abspath(target_path)).encode("utf-8")
+        ).hexdigest()
+        investigation_id = store.create_investigation(
+            {
+                "goal": "Connect a local dataset source-native",
+                "source_path": os.path.abspath(target_path),
+                "dataset_id": dataset_id,
+            },
+            investigation_id=f"inv_source_{dataset_id}",
+            idempotency_key=f"source:{source_fingerprint}",
+            status="source_connected",
+        )
+        grant_id = store.record_grant(
+            investigation_id,
+            "read",
+            os.path.abspath(target_path),
+            fingerprint=source_fingerprint,
+            metadata={"dataset_id": dataset_id, "source_storage": storage_type},
+            idempotency_key=f"source-grant:{source_fingerprint}",
+        )
+        res["investigation_id"] = investigation_id
+        res["source_grant_id"] = grant_id
+    except InvestigationStoreError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": True,
+                "error_code": "INVESTIGATION_STORE_UNAVAILABLE",
+                "message": str(exc),
+                "required_action": "Restore durable task storage before connecting the dataset.",
+            },
+        ) from exc
 
     return entry, df, res
 

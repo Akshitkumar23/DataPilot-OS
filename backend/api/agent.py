@@ -8,6 +8,7 @@ Returns standard ErrorEnvelope contracts on failures.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -25,10 +26,21 @@ from backend.agent.orchestrator import task_orchestrator
 from backend.agent.security import SecurityContainmentError
 from backend.agent import tools
 from backend.core.error_contract import create_error_envelope
+from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
+
+_investigation_store: Optional[InvestigationStore] = None
+
+
+def _get_investigation_store() -> InvestigationStore:
+    global _investigation_store
+    if _investigation_store is None:
+        data_dir = os.getenv("DATAPILOT_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
+        _investigation_store = InvestigationStore(os.path.join(data_dir, "investigations.sqlite3"))
+    return _investigation_store
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -222,6 +234,62 @@ def get_task_status(task_id: str):
         envelope = create_error_envelope(code="TASK_NOT_FOUND", message=f"Task '{task_id}' not found.", stage="lookup")
         return JSONResponse(status_code=404, content=envelope.to_dict())
     return plan.model_dump()
+
+
+@router.get("/durable/tasks/{task_id}")
+def get_durable_task_status(task_id: str):
+    """Returns restart-safe task state, latest checkpoint, and artifacts."""
+    try:
+        task = _get_investigation_store().resume_task(task_id)
+    except InvestigationStoreError as exc:
+        return JSONResponse(status_code=503, content=create_error_envelope(
+            code="TASK_STORE_UNAVAILABLE", message=str(exc), stage="lookup"
+        ).to_dict())
+    if task is None:
+        return JSONResponse(status_code=404, content=create_error_envelope(
+            code="TASK_NOT_FOUND", message=f"Task '{task_id}' not found.", stage="lookup"
+        ).to_dict())
+    return task
+
+
+@router.get("/durable/tasks/{task_id}/events")
+def get_durable_task_events(task_id: str, cursor: int = Query(0, ge=0)):
+    """Returns ordered task events after a client cursor for resumable polling."""
+    try:
+        store = _get_investigation_store()
+        if store.resume_task(task_id) is None:
+            return JSONResponse(status_code=404, content=create_error_envelope(
+                code="TASK_NOT_FOUND", message=f"Task '{task_id}' not found.", stage="lookup"
+            ).to_dict())
+        events = store.list_events_after(task_id, cursor)
+        return {"task_id": task_id, "events": events, "next_cursor": events[-1]["cursor"] if events else cursor}
+    except InvestigationStoreError as exc:
+        return JSONResponse(status_code=503, content=create_error_envelope(
+            code="TASK_STORE_UNAVAILABLE", message=str(exc), stage="lookup"
+        ).to_dict())
+
+
+@router.post("/durable/tasks/{task_id}/cancel")
+def cancel_durable_task(task_id: str):
+    """Persists a cancellation request so it survives process restart."""
+    try:
+        store = _get_investigation_store()
+        if store.resume_task(task_id) is None:
+            return JSONResponse(status_code=404, content=create_error_envelope(
+                code="TASK_NOT_FOUND", message=f"Task '{task_id}' not found.", stage="cancellation"
+            ).to_dict())
+        cursor = store.append_event(
+            task_id,
+            "cancellation_requested",
+            {"requested": True},
+            idempotency_key=f"cancel:{task_id}",
+            task_status="cancelled",
+        )
+        return {"task_id": task_id, "status": "cancelled", "cursor": cursor}
+    except InvestigationStoreError as exc:
+        return JSONResponse(status_code=503, content=create_error_envelope(
+            code="TASK_STORE_UNAVAILABLE", message=str(exc), stage="cancellation"
+        ).to_dict())
 
 
 @router.post("/tasks/{task_id}/approve")

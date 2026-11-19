@@ -345,6 +345,7 @@ function AppContent() {
       const isString = typeof fileInput === 'string';
       const filePath = isString ? fileInput : (fileInput?.path || null);
       const isFakePath = filePath && filePath.includes('fakepath');
+      const isDesktopRuntime = Boolean(window.electron?.openFile);
 
       // Dynamically infer source_type from extension
       const pathOrName = filePath || fileInput?.name || '';
@@ -370,12 +371,12 @@ function AppContent() {
             lastErrMsg = formatApiError(errJson, res.status) || lastErrMsg;
           }
         } catch (pathErr) {
-          console.warn('File path connection skipped/failed, trying binary upload:', pathErr);
+          lastErrMsg = pathErr?.message || 'Source-native path connection failed';
         }
       }
 
-      // 2. Fallback: upload binary File via FormData if path connection didn't return data
-      if (!data && !isString && fileInput) {
+      // Browser clients can explicitly upload a File; desktop selections always stay source-native.
+      if (!data && !isDesktopRuntime && !isString && fileInput) {
         try {
           const formData = new FormData();
           formData.append('file', fileInput);

@@ -29,6 +29,7 @@ except ImportError:
 from modules.query_orchestrator import QueryOrchestrator
 from modules.models.execution_result import CanonicalQueryResponse, QueryErrorDetail
 from modules.planning_agent import planning_agent
+from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
 
 try:
     from backend.persistence.workflow_store import workflow_store
@@ -37,7 +38,91 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_investigation_store: Optional[InvestigationStore] = None
+
 _COLUMN_KEYS = {"column", "columns", "target_column", "time_column", "feature_columns", "dimensions", "metrics", "group_by"}
+
+
+def _get_investigation_store() -> InvestigationStore:
+    global _investigation_store
+    if _investigation_store is None:
+        data_dir = os.getenv("DATAPILOT_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
+        _investigation_store = InvestigationStore(os.path.join(data_dir, "investigations.sqlite3"))
+    return _investigation_store
+
+
+def _task_envelope(req: "ChatRequest", query: str, plan_id: str) -> Dict[str, Any]:
+    from backend.agent.coordinator import unified_task_coordinator
+
+    context = req.context or {}
+    workspace_path = context.get("workspace_path")
+    domain = unified_task_coordinator.determine_domain(query, req.dataset_id, workspace_path)
+    return {
+        "task_id": plan_id,
+        "prompt": query,
+        "domain": domain.value,
+        "workspace_path": workspace_path,
+        "dataset_id": req.dataset_id,
+        "context": context,
+    }
+
+
+def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: str) -> int:
+    try:
+        store = _get_investigation_store()
+        plan_id = str(plan["plan_id"])
+        envelope = _task_envelope(req, req.query, plan_id)
+        store.create_investigation(
+            {"goal": req.query, "task_envelope": envelope},
+            investigation_id=plan_id,
+            idempotency_key=f"{request_id}:investigation",
+            status="planned",
+        )
+        plan["task_envelope"] = envelope
+        version = store.append_plan_version(
+            plan_id,
+            plan,
+            expected_version=0,
+            idempotency_key=f"{request_id}:plan:1",
+        )
+        plan["plan_version"] = version
+        return version
+    except (InvestigationStoreError, KeyError, TypeError, ValueError) as exc:
+        _stored_plan_error(
+            request_id,
+            "PLAN_STORE_UNAVAILABLE",
+            f"The durable plan could not be persisted: {exc}",
+            503,
+        )
+
+
+def _begin_durable_task(plan_id: str, plan_version: int, request_id: str) -> str:
+    store = _get_investigation_store()
+    task_id = store.create_task_run(
+        plan_id,
+        plan_version,
+        task_id=f"task-{uuid.uuid4().hex[:12]}",
+        idempotency_key=f"{request_id}:task",
+        status="running",
+    )
+    store.append_event(
+        task_id,
+        "execution_started",
+        {"plan_id": plan_id, "plan_version": plan_version},
+        idempotency_key=f"{request_id}:started",
+        task_status="running",
+    )
+    return task_id
+
+
+def _finish_durable_task(task_id: str, request_id: str, status: str, payload: Dict[str, Any]) -> None:
+    _get_investigation_store().append_event(
+        task_id,
+        "execution_finished" if status == "succeeded" else "execution_failed",
+        payload,
+        idempotency_key=f"{request_id}:finished",
+        task_status=status,
+    )
 
 
 def _collect_required_columns(value: Any, key: Optional[str] = None) -> List[str]:
@@ -418,6 +503,7 @@ def _handle_plan_request(
         "artifacts": expected_artifacts,
         "steps": steps,
     }
+    plan_version = _persist_durable_plan(req, plan, request_id)
     step_names = ", ".join(step.get("step_name", "analysis") for step in steps)
     summary = (
         f"Plan prepared with {len(steps)} validated step(s)"
@@ -446,7 +532,7 @@ def _handle_plan_request(
             "mode": "plan",
             "plan_id": plan_id,
             "plan_status": plan["status"],
-            "plan_version": 1,
+            "plan_version": plan_version,
             "approval_required": bool(approvals),
             "steps": steps,
         },
@@ -477,25 +563,42 @@ def _load_stored_plan(
     resolved_id: Optional[str],
     dataset_hash: Optional[str],
     request_id: str,
-) -> tuple[Dict[str, Any], str]:
+) -> tuple[Dict[str, Any], str, bool]:
     """Load one immutable plan and verify all execution-bound identities."""
     if not req.plan_id or req.plan_version is None:
         _stored_plan_error(request_id, "PLAN_VERSION_REQUIRED", "Act with plan_id requires its exact plan_version.", 422)
-    if workflow_store is None or not hasattr(workflow_store, "get"):
-        _stored_plan_error(request_id, "PLAN_STORE_UNAVAILABLE", "Persisted plan storage is unavailable.", 503)
-    record = workflow_store.get(req.plan_id)
-    if record is None:
-        _stored_plan_error(request_id, "PLAN_NOT_FOUND", "The requested persisted plan does not exist.", 404)
+    durable = None
+    try:
+        durable = _get_investigation_store().get_plan_version(req.plan_id, req.plan_version)
+    except InvestigationStoreError as exc:
+        _stored_plan_error(request_id, "PLAN_STORE_UNAVAILABLE", str(exc), 503)
 
-    plan = dict(getattr(record, "intent", {}) or {})
+    record = None
+    is_durable = durable is not None
+    if is_durable:
+        plan = dict(durable["plan"])
+        stored_query = str((plan.get("task_envelope") or {}).get("prompt") or req.query)
+        stored_status = str(plan.get("status") or "")
+        stored_dataset_ids = [plan.get("dataset_id")] if plan.get("dataset_id") else []
+    else:
+        if workflow_store is None or not hasattr(workflow_store, "get"):
+            _stored_plan_error(request_id, "PLAN_STORE_UNAVAILABLE", "Persisted plan storage is unavailable.", 503)
+        record = workflow_store.get(req.plan_id)
+        if record is None:
+            _stored_plan_error(request_id, "PLAN_NOT_FOUND", "The requested persisted plan does not exist.", 404)
+        plan = dict(getattr(record, "intent", {}) or {})
+        stored_query = str(getattr(record, "user_query", "") or req.query)
+        stored_status = str(getattr(record, "status", ""))
+        stored_dataset_ids = list(getattr(record, "dataset_ids", []) or [])
+
     if plan.get("plan_id") != req.plan_id or plan.get("mode") != "plan":
         _stored_plan_error(request_id, "PLAN_IDENTITY_MISMATCH", "Stored workflow is not the requested validated plan.")
     if int(plan.get("plan_version") or 0) != req.plan_version:
         _stored_plan_error(request_id, "PLAN_VERSION_MISMATCH", "The requested plan version is stale.")
-    if str(getattr(record, "status", "")).upper() not in {"PLANNED", "NEEDS_REVIEW"}:
+    if stored_status.upper() not in {"READY", "NEEDS_REVIEW", "PLANNED"}:
         _stored_plan_error(request_id, "PLAN_STALE", "This plan is no longer executable.")
 
-    stored_dataset_id = plan.get("dataset_id") or next(iter(getattr(record, "dataset_ids", []) or []), None)
+    stored_dataset_id = plan.get("dataset_id") or next(iter(stored_dataset_ids), None)
     if stored_dataset_id != resolved_id:
         _stored_plan_error(request_id, "PLAN_DATASET_MISMATCH", "The active dataset does not match the planned dataset.")
     stored_hash = plan.get("dataset_hash")
@@ -533,7 +636,7 @@ def _load_stored_plan(
             {**approval, "status": "approved"}
             for approval in plan.get("approvals", [])
         ]
-    return plan, str(getattr(record, "user_query", "") or req.query)
+    return plan, stored_query, is_durable
 
 
 def _execute_stored_plan(
@@ -825,10 +928,26 @@ def chat_copilot(req: ChatRequest):
             model_version=model_version,
         ) as req_ctx:
             if req.plan_id:
-                stored_plan, stored_query = _load_stored_plan(req, resolved_id, dataset_hash, request_id)
-                response = _execute_stored_plan(
-                    req, stored_plan, stored_query, df, request_id, output_frames
-                )
+                stored_plan, stored_query, is_durable = _load_stored_plan(req, resolved_id, dataset_hash, request_id)
+                task_id = None
+                if is_durable:
+                    try:
+                        task_id = _begin_durable_task(req.plan_id, req.plan_version, request_id)
+                    except InvestigationStoreError as exc:
+                        _stored_plan_error(request_id, "TASK_STORE_UNAVAILABLE", str(exc), 503)
+                try:
+                    response = _execute_stored_plan(
+                        req, stored_plan, stored_query, df, request_id, output_frames
+                    )
+                except Exception as exc:
+                    if task_id:
+                        _finish_durable_task(task_id, request_id, "failed", {"error": str(exc)})
+                    raise
+                if task_id:
+                    status = "succeeded" if str(response.status).upper() == "SUCCEEDED" else "failed"
+                    _finish_durable_task(task_id, request_id, status, {"response_status": response.status})
+                    response.plan = {**(response.plan or {}), "task_id": task_id}
+                    response.result = {**(response.result or {}), "task_id": task_id}
             else:
                 response = QueryOrchestrator.process_query(
                     query_raw=query_raw,
