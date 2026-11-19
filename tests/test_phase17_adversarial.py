@@ -1,0 +1,332 @@
+"""Hostile black-box checks for the Phase 17 durable Plan/Act boundary."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import backend.api.agent as agent_api
+import backend.api.chat as chat_api
+import backend.api.datasets as datasets_api
+from backend.agent.permissions import (
+    AgentAction,
+    AgentPolicy,
+    BoundApproval,
+    CapabilityGrant,
+    CapabilityType,
+    PermissionDeniedError,
+    WorkspaceRegistry,
+    enforce_operation_permission,
+    hash_tool_arguments,
+    workspace_registry,
+)
+from backend.main import validate_bind_host
+from backend.persistence.investigation_store import (
+    ApprovalUnavailable,
+    InvestigationStore,
+    InvestigationStoreError,
+    VersionConflict,
+)
+from modules.models.execution_result import CanonicalQueryResponse
+from server import app
+
+
+def _read_only_plan() -> dict:
+    return {
+        "intent_type": "DATA_PROFILING",
+        "primary_intent": "DATA_PROFILING",
+        "execution_plan": [
+            {
+                "step_number": 1,
+                "step_name": "Inspect metadata",
+                "description": "Inspect without changing user data.",
+                "action_type": "inspect_project",
+                "parameters": {},
+                "requires_dataset": False,
+                "side_effect_level": "read_only",
+                "expected_artifacts": ["summary"],
+            }
+        ],
+    }
+
+
+@pytest.fixture()
+def durable_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    store = InvestigationStore(tmp_path / "phase17.sqlite3")
+    monkeypatch.setattr(chat_api, "_investigation_store", store)
+    monkeypatch.setattr(agent_api, "_investigation_store", store)
+    return TestClient(app)
+
+
+def test_act_requires_explicit_approval_even_for_read_only_plan(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Act is an effect boundary: a persisted plan is not itself user approval."""
+    monkeypatch.setattr(chat_api.planning_agent, "plan_query", lambda **_kwargs: _read_only_plan())
+    planned = durable_client.post(
+        "/api/chat",
+        json={"query": "Inspect this workspace", "mode": "plan", "request_id": "hostile-plan"},
+    )
+    assert planned.status_code == 200, planned.text
+    plan = planned.json()["plan"]
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        chat_api.QueryOrchestrator,
+        "process_validated_plan",
+        staticmethod(
+            lambda **_kwargs: calls.append("executed")
+            or CanonicalQueryResponse(
+                request_id="unexpected",
+                status="SUCCEEDED",
+                phase="SUCCEEDED",
+                result={"response": "unexpected execution"},
+            )
+        ),
+        raising=False,
+    )
+    acted = durable_client.post(
+        "/api/chat",
+        json={
+            "query": "Run it",
+            "mode": "act",
+            "plan_id": plan["plan_id"],
+            "plan_version": plan["plan_version"],
+            "approval": False,
+            "request_id": "hostile-act-without-approval",
+        },
+    )
+
+    assert acted.status_code == 422, acted.text
+    detail = acted.json().get("detail", acted.json())
+    assert detail["error"]["code"] == "PLAN_APPROVAL_REQUIRED"
+    assert calls == []
+
+
+def test_terminal_task_cannot_be_cancelled_after_success(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = InvestigationStore(tmp_path / "cancel-race.sqlite3")
+    monkeypatch.setattr(agent_api, "_investigation_store", store)
+    investigation_id = store.create_investigation({}, idempotency_key="cancel:inv")
+    version = store.append_plan_version(
+        investigation_id,
+        {"steps": []},
+        expected_version=0,
+        idempotency_key="cancel:plan",
+    )
+    task_id = store.create_task_run(investigation_id, version, idempotency_key="cancel:task")
+    store.append_event(
+        task_id,
+        "execution_finished",
+        {"ok": True},
+        idempotency_key="cancel:finished",
+        task_status="succeeded",
+    )
+
+    response = durable_client.post(f"/api/agent/durable/tasks/{task_id}/cancel")
+
+    assert response.status_code == 409, response.text
+    assert store.resume_task(task_id)["status"] == "succeeded"
+
+
+def test_bound_approval_rejects_scope_expansion_and_replay(tmp_path: Path) -> None:
+    registry = WorkspaceRegistry()
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    task_id = "task-approval"
+    grant = registry.register_capability_grant(
+        CapabilityGrant(
+            grant_id="grant-read",
+            task_id=task_id,
+            capability=CapabilityType.READ,
+            scope_path=str(allowed),
+        )
+    )
+    outside_args = {"path": str(outside)}
+    registry.register_bound_approval(
+        BoundApproval(
+            token="outside-token",
+            task_id=task_id,
+            plan_version="1",
+            tool_id="read_file",
+            arguments_hash=hash_tool_arguments(outside_args),
+            grant_ids=(grant.grant_id,),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    with pytest.raises(PermissionDeniedError, match="exceed granted path scope") as scope_error:
+        registry.authorize_tool_call(
+            task_id=task_id,
+            plan_version="1",
+            tool_id="read_file",
+            normalized_args=outside_args,
+            grant_ids=[grant.grant_id],
+            approval_token="outside-token",
+        )
+    assert scope_error.value.code == "CAPABILITY_SCOPE_MISMATCH"
+
+    inside = allowed / "input.csv"
+    inside.write_text("x\n1\n", encoding="utf-8")
+    inside_args = {"path": str(inside)}
+    registry.register_bound_approval(
+        BoundApproval(
+            token="inside-token",
+            task_id=task_id,
+            plan_version="1",
+            tool_id="read_file",
+            arguments_hash=hash_tool_arguments(inside_args),
+            grant_ids=(grant.grant_id,),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+    )
+    registry.authorize_tool_call(
+        task_id=task_id,
+        plan_version="1",
+        tool_id="read_file",
+        normalized_args=inside_args,
+        grant_ids=[grant.grant_id],
+        approval_token="inside-token",
+    )
+    with pytest.raises(PermissionDeniedError) as replay:
+        registry.authorize_tool_call(
+            task_id=task_id,
+            plan_version="1",
+            tool_id="read_file",
+            normalized_args=inside_args,
+            grant_ids=[grant.grant_id],
+            approval_token="inside-token",
+        )
+    assert replay.value.code == "INVALID_APPROVAL"
+
+
+def test_stale_versions_duplicate_events_and_restart_are_deterministic(tmp_path: Path) -> None:
+    db_path = tmp_path / "restart.sqlite3"
+    store = InvestigationStore(db_path)
+    investigation_id = store.create_investigation({}, idempotency_key="restart:inv")
+    version = store.append_plan_version(
+        investigation_id,
+        {"steps": []},
+        expected_version=0,
+        idempotency_key="restart:plan",
+    )
+    with pytest.raises(VersionConflict):
+        store.append_plan_version(
+            investigation_id,
+            {"steps": []},
+            expected_version=0,
+            idempotency_key="restart:stale-plan",
+        )
+    task_id = store.create_task_run(investigation_id, version, idempotency_key="restart:task")
+    cursor = store.append_event(task_id, "started", {}, idempotency_key="restart:event")
+    assert store.append_event(task_id, "started", {}, idempotency_key="restart:event") == cursor
+
+    reopened = InvestigationStore(db_path)
+    assert reopened.resume_task(task_id)["status"] == "pending"
+    assert [event["cursor"] for event in reopened.list_events_after(task_id)] == [cursor]
+    assert reopened.list_events_after(task_id, cursor) == []
+
+
+def test_expired_durable_approval_is_never_consumed(tmp_path: Path) -> None:
+    store = InvestigationStore(tmp_path / "approval.sqlite3")
+    investigation_id = store.create_investigation({}, idempotency_key="approval:inv")
+    version = store.append_plan_version(
+        investigation_id,
+        {"steps": []},
+        expected_version=0,
+        idempotency_key="approval:plan",
+    )
+    task_id = store.create_task_run(investigation_id, version, idempotency_key="approval:task")
+    approval_id = store.record_approval(
+        task_id,
+        version,
+        "read_file",
+        "0" * 64,
+        [],
+        "2000-01-01T00:00:00+00:00",
+        idempotency_key="approval:expired",
+    )
+    with pytest.raises(ApprovalUnavailable):
+        store.consume_approval(approval_id)
+
+
+def test_corrupt_database_fails_loudly(tmp_path: Path) -> None:
+    database = tmp_path / "corrupt.sqlite3"
+    database.write_bytes(b"not a sqlite database")
+    with pytest.raises(InvestigationStoreError, match="database operation failed"):
+        InvestigationStore(database)
+
+
+def test_source_native_connection_creates_grant_without_upload_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "hostile name Ω.csv"
+    source.write_text("value\n1\n2\n", encoding="utf-8")
+    upload_dir = Path(datasets_api.UPLOAD_DIR)
+    before = {item.name for item in upload_dir.iterdir()} if upload_dir.exists() else set()
+    store = InvestigationStore(tmp_path / "source.sqlite3")
+    monkeypatch.setattr(datasets_api, "_investigation_store", store)
+
+    entry, _frame, result = datasets_api.connect_local_dataset(str(source))
+
+    after = {item.name for item in upload_dir.iterdir()} if upload_dir.exists() else set()
+    assert entry.file_path == str(source)
+    assert entry.is_source_native is True
+    assert result["source_grant_id"].startswith("grant_")
+    assert after == before
+    assert source.read_text(encoding="utf-8") == "value\n1\n2\n"
+
+
+def test_tokenless_non_loopback_binding_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DATAPILOT_API_TOKEN", raising=False)
+    assert validate_bind_host("127.0.0.1") == "127.0.0.1"
+    with pytest.raises(RuntimeError, match="required for non-loopback"):
+        validate_bind_host("0.0.0.0")
+
+
+def test_autonomous_python_still_requires_one_use_approval(tmp_path: Path) -> None:
+    workspace_registry.clear()
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    try:
+        with pytest.raises(PermissionDeniedError) as denied:
+            enforce_operation_permission(
+                AgentAction.EXECUTE_COMMAND,
+                target_path=str(tmp_path),
+                command="python -c \"print('unsafe')\"",
+            )
+        assert denied.value.code == "APPROVAL_REQUIRED"
+    finally:
+        workspace_registry.clear()
+
+
+def test_planner_failure_is_explicit_and_does_not_create_fake_plan(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        chat_api.planning_agent,
+        "plan_query",
+        lambda **_kwargs: {
+            "error_code": "INTENT_PLANNER_UNAVAILABLE",
+            "error_message": "Local model is offline",
+        },
+    )
+    response = durable_client.post(
+        "/api/chat",
+        json={"query": "Investigate the data", "mode": "plan", "request_id": "model-offline"},
+    )
+    assert response.status_code == 503, response.text
+    body = response.json().get("detail", response.json())
+    assert body["status"] == "FAILED"
+    assert body["error"]["code"] == "INTENT_PLANNER_UNAVAILABLE"
+    assert body.get("result") is None
