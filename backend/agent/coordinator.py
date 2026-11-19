@@ -53,6 +53,7 @@ class UnifiedTaskEnvelope(BaseModel):
     domain: Optional[TaskDomain] = None
     workspace_path: Optional[str] = None
     dataset_id: Optional[str] = None
+    source_authorization: Optional[str] = None
     context: Dict[str, Any] = Field(default_factory=dict)
     model: Optional[str] = None
     policy: Optional[str] = None
@@ -321,7 +322,11 @@ class UnifiedTaskCoordinator:
             if path_match:
                 extracted_path, _ = path_match
                 try:
-                    entry, df_loaded, _ = connect_local_dataset(extracted_path)
+                    entry, df_loaded, _ = connect_local_dataset(
+                        extracted_path,
+                        source_authorization=envelope.source_authorization,
+                        require_authorization=True,
+                    )
                     envelope.dataset_id = entry.dataset_id
                     df = df_loaded
                     ledger.record(
@@ -491,7 +496,11 @@ class UnifiedTaskCoordinator:
                 return report
 
             try:
-                entry, df_loaded, _ = connect_local_dataset(full_path)
+                entry, df_loaded, _ = connect_local_dataset(
+                    full_path,
+                    source_authorization=envelope.source_authorization,
+                    require_authorization=True,
+                )
                 dataset_id = entry.dataset_id
                 ledger.record(
                     fact_type="source_native_registration",

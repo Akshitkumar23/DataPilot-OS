@@ -11,6 +11,7 @@ import backend.api.datasets as datasets_api
 from backend.core.dataset_registry import dataset_registry
 from backend.main import verify_token
 from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
+from modules.models.execution_result import CanonicalQueryResponse
 
 
 @pytest.fixture(autouse=True)
@@ -151,3 +152,66 @@ def test_graph_run_fails_loudly_instead_of_fake_started():
     )
     assert response.status_code == 501
     assert response.json()["detail"]["error_code"] == "GRAPH_EXECUTION_NOT_IMPLEMENTED"
+
+
+@pytest.mark.parametrize("domain", ["DATA_SCIENCE", "COORDINATED"])
+def test_unified_task_rejects_unapproved_user_path_before_loader(tmp_path, monkeypatch, domain):
+    source = _csv(tmp_path / f"{domain.lower()}.csv")
+    called = False
+
+    def forbidden_load(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("loader must not run before source authorization")
+
+    monkeypatch.setattr(datasets_api.dataset_loader, "load", forbidden_load)
+    prompt = str(source) if domain == "DATA_SCIENCE" else f"Analyze {source} and write report.md"
+    response = TestClient(app).post(
+        "/api/agent/unified/task",
+        json={"prompt": prompt, "domain": domain},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "FAILED"
+    assert "authorization" in body["unresolved_errors"][0].lower()
+    assert called is False
+
+
+def test_unified_task_source_authorization_works_once(tmp_path, monkeypatch):
+    from modules.query_orchestrator import QueryOrchestrator
+
+    source = _csv(tmp_path / "approved.csv")
+    load_calls = 0
+    real_load = datasets_api.dataset_loader.load
+
+    def counted_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_api.dataset_loader, "load", counted_load)
+    monkeypatch.setattr(
+        QueryOrchestrator,
+        "process_query",
+        lambda **_kwargs: CanonicalQueryResponse(status="SUCCEEDED", result={"verified": True}),
+    )
+    client = TestClient(app)
+    token = client.post(
+        "/api/datasets/authorize-source", json={"file_path": str(source)}
+    ).json()["source_authorization"]
+    payload = {
+        "prompt": str(source),
+        "domain": "DATA_SCIENCE",
+        "source_authorization": token,
+    }
+
+    first = client.post("/api/agent/unified/task", json=payload)
+    replay = client.post("/api/agent/unified/task", json=payload)
+
+    assert first.status_code == 200
+    assert first.json()["status"] == "COMPLETED"
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "FAILED"
+    assert "authorization" in replay.json()["unresolved_errors"][0].lower()
+    assert load_calls == 1

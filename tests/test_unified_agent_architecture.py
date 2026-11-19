@@ -386,9 +386,11 @@ def test_coordinated_domain_real_csv_integration(test_workspace, monkeypatch, tm
     )
 
     coordinator = UnifiedTaskCoordinator()
+    from backend.api.datasets import issue_source_authorization
     envelope = UnifiedTaskEnvelope(
         prompt="Analyze metrics.csv in workspace and report summary statistics to summary.md",
         workspace_path=test_workspace,
+        source_authorization=issue_source_authorization(str(csv_path))["source_authorization"],
     )
 
     # 4. Execute coordinated task
