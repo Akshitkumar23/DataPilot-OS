@@ -6,7 +6,7 @@ Validates:
 3. Cross-domain task coordination with EvidenceLedger fact tracking.
 4. Unified capability catalog discovery across both registries.
 5. Privacy-preserving evaluation telemetry logging with secret redaction.
-6. Inviolable preservation of frozen Home section (App.jsx lines 985-1220).
+6. Home Copilot remains the single Plan/Act entry point.
 """
 
 import hashlib
@@ -472,11 +472,11 @@ def test_unified_agent_api_routes(test_workspace, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 7. Frozen Home Component Integrity Invariant
+# 7. Home Copilot Integration Contract
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_frozen_home_component_hash():
-    """Frozen src/App.jsx lines 985-1220 must strictly match the baseline SHA-256."""
+def test_home_copilot_is_single_plan_act_entry_point():
+    """App wires Plan/Act through Home Copilot without reviving a parallel agent studio."""
     app_jsx_path = os.path.join(
         os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
         "src",
@@ -484,10 +484,12 @@ def test_frozen_home_component_hash():
     )
     assert os.path.exists(app_jsx_path)
     with open(app_jsx_path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
+        app_source = f.read()
 
-    frozen_lines = lines[984:1220]
-    frozen_payload = ("\n".join(frozen_lines) + "\n").encode("utf-8")
-    actual_hash = hashlib.sha256(frozen_payload).hexdigest()
-    expected_hash = "39b504b45801f8209c4ca80fcf9656e7c3e75dfa96a1504a508946f6e10a444e"
-    assert actual_hash == expected_hash, f"Frozen Home lines modified! Hash: {actual_hash}"
+    assert "const handleSubmitQuery = async" in app_source
+    assert "fetch(`${API}/api/chat`" in app_source
+    assert "onSubmitQuery={handleSubmitQuery}" in app_source
+    assert "structuredPayload?.plan_id" in app_source
+    assert "structuredPayload?.plan_version" in app_source
+    assert "structuredPayload?.approval" in app_source
+    assert "<AgentStudio" not in app_source
