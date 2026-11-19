@@ -238,10 +238,20 @@ def test_acceptance_task_e_run_tests_execute_command(disposable_project):
     test_file_path = os.path.join(disposable_project, "tests", "test_calc.py")
     cmd = f'"{sys.executable}" -m pytest "{test_file_path}" -v'
 
-    res = tools.execute_command(command=cmd, cwd=disposable_project)
+    denied = tools.execute_command(command=cmd, cwd=disposable_project)
+    assert denied.success is False
+    assert denied.error_code == "APPROVAL_REQUIRED"
+
+    approval_token = "approval_acceptance_task_e"
+    workspace_registry.register_approval_token(approval_token)
+    res = tools.execute_command(command=cmd, cwd=disposable_project, approval_token=approval_token)
     assert res.success is True
     assert res.output["exit_code"] == 0
     assert "2 passed" in res.output["stdout"]
+
+    replay = tools.execute_command(command=cmd, cwd=disposable_project, approval_token=approval_token)
+    assert replay.success is False
+    assert replay.error_code == "APPROVAL_REQUIRED"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
