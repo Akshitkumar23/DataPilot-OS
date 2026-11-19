@@ -54,3 +54,18 @@ Transforming DataPilot OS from a single-machine desktop prototype into a startup
 - [x] Add one canonical Plan/Act contract to the LLM-assisted chat and deterministic execution stack.
 - [x] Keep the Home Copilot UI and add only a compact accessible mode selector.
 - [x] Prove the safety boundary with adversarial API and real-browser acceptance tests.
+
+### Phase 17: Unified Durable Agent Runtime
+- [ ] Persist investigations, plan versions, tasks, approvals, events, evidence, checkpoints, and rollback state transactionally.
+- [ ] Turn selected/typed local paths into scoped source grants and keep desktop analysis source-native.
+- [ ] Route Home Copilot Plan/Act through the existing typed workspace-agent tools.
+- [ ] Close command auto-approval and tokenless non-loopback security gaps.
+- [ ] Pass independent restart, replay, race, path-escape, command-bypass, and no-hidden-upload tests.
+
+### Phase 18–23: Autonomous Data Scientist Expansion
+- [ ] Phase 18: Generic reversible data-science investigation state machine and deterministic evidence gates.
+- [ ] Phase 19: Sandboxed workspace Act, verification, checkpoint, recovery, and rollback.
+- [ ] Phase 20: Proven lean deletion of replaced UI and legacy backend code.
+- [ ] Phase 21: Window-targeted desktop application broker with confirmations and observe-after-action.
+- [ ] Phase 22: Unseen-task evaluation benchmark and prompt/tool/retrieval optimization.
+- [ ] Phase 23: Fine-tuning decision gate based on measured residual failures and reviewed traces.

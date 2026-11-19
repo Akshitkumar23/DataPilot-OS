@@ -60,3 +60,21 @@ DataPilot OS is an offline-first, air-gapped, verifiable AI data science operati
   - Files: `backend/api/chat.py`, `backend/core/workflow_state.py`, `modules/planning_agent.py`, `src/App.jsx`, `src/components/AICoPilot.jsx`, `src/utils/responseContract.js`, `tests/test_plan_act_contract.py`, `tests/test_plan_act_browser_acceptance.py`.
   - Action: Added safe Plan mode, exact persisted-plan Act execution, LLM-grounded dynamic capability planning, approval and dataset-hash gates, and an in-place Home Copilot review/run flow.
   - Verify: Phase 16 API, browser, chat, canonical-response, and workflow integration suites -> 45 passed; Vite build passed.
+
+## Planned Phase 17 — Unified Durable Agent Runtime
+
+- [ ] **Task 10A: Transactional Investigation Store**
+  - Persist versioned investigations, plans, task events, grants, approvals, evidence, artifacts, checkpoints, and rollback records in SQLite.
+  - Verify: `python -m pytest tests/test_investigation_store.py -q`.
+
+- [ ] **Task 10B: Capability and Command Security Hardening**
+  - Bind approvals to exact tasks/versions/tools/arguments/grants; remove unsafe Python/npm auto-approval; fail closed for tokenless non-loopback exposure.
+  - Verify: `python -m pytest tests/test_agent_capability_policy.py tests/test_workspace_path_security_adversarial.py -q`.
+
+- [ ] **Task 10C: Source-Native Home Copilot Integration**
+  - Route Home Copilot Plan/Act through the durable agent runtime and convert selected/typed local paths into scoped grants without hidden desktop upload.
+  - Verify: focused chat/source-native tests plus `npm run build`.
+
+- [ ] **Task 10D: Independent Adversarial Verification**
+  - Test mutation boundaries, restart/replay/races, path escape, command bypass, corrupt persistence, and no-hidden-upload behavior.
+  - Verify: `python -m pytest tests/test_phase17_adversarial.py -q` plus the exact regression files in `.gsd/phases/17/1-PLAN.md`.
