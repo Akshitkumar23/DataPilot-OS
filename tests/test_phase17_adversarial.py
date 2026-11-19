@@ -23,6 +23,8 @@ from backend.agent.permissions import (
     hash_tool_arguments,
     workspace_registry,
 )
+from backend.agent.planner import TaskStep, WorkspaceTaskPlan
+from backend.agent.registry import ToolResult, agent_tool_registry
 from backend.main import validate_bind_host
 from backend.persistence.investigation_store import (
     ApprovalUnavailable,
@@ -58,7 +60,11 @@ def durable_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClien
     store = InvestigationStore(tmp_path / "phase17.sqlite3")
     monkeypatch.setattr(chat_api, "_investigation_store", store)
     monkeypatch.setattr(agent_api, "_investigation_store", store)
-    return TestClient(app)
+    workspace_registry.clear()
+    workspace_registry.authorize_workspace(str(tmp_path))
+    client = TestClient(app)
+    yield client
+    workspace_registry.clear()
 
 
 def test_act_requires_explicit_approval_even_for_read_only_plan(
@@ -69,7 +75,7 @@ def test_act_requires_explicit_approval_even_for_read_only_plan(
     monkeypatch.setattr(chat_api.planning_agent, "plan_query", lambda **_kwargs: _read_only_plan())
     planned = durable_client.post(
         "/api/chat",
-        json={"query": "Inspect this workspace", "mode": "plan", "request_id": "hostile-plan"},
+        json={"query": "Inspect dataset metadata", "mode": "plan", "request_id": "hostile-plan"},
     )
     assert planned.status_code == 200, planned.text
     plan = planned.json()["plan"]
@@ -134,6 +140,108 @@ def test_terminal_task_cannot_be_cancelled_after_success(
 
     assert response.status_code == 409, response.text
     assert store.resume_task(task_id)["status"] == "succeeded"
+
+
+def _workspace_plan(workspace: Path, steps: list[TaskStep]) -> WorkspaceTaskPlan:
+    return WorkspaceTaskPlan(objective="Hostile workspace task", workspace_path=str(workspace), steps=steps)
+
+
+def test_home_copilot_routes_workspace_read_through_typed_tool(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "read-me.txt"
+    target.write_text("typed workspace evidence", encoding="utf-8")
+    plan = _workspace_plan(tmp_path, [TaskStep(tool_name="read_file", arguments={"path": str(target)})])
+    monkeypatch.setattr("backend.agent.planner.generate_task_plan", lambda **_kwargs: plan)
+
+    planned = durable_client.post("/api/chat", json={
+        "query": "Read file read-me.txt in workspace",
+        "mode": "plan",
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert planned.status_code == 200, planned.text
+    persisted = planned.json()["plan"]
+    assert persisted["task_envelope"]["domain"] == "WORKSPACE"
+    acted = durable_client.post("/api/chat", json={
+        "query": "Run approved read",
+        "mode": "act",
+        "plan_id": persisted["plan_id"],
+        "plan_version": persisted["plan_version"],
+        "approval": True,
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert acted.status_code == 200, acted.text
+    assert acted.json()["status"] == "SUCCEEDED"
+    assert "typed workspace evidence" in str(acted.json()["result"])
+
+
+def test_home_copilot_routes_approved_write_and_process_tools(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "approved.txt"
+    plan = _workspace_plan(tmp_path, [
+        TaskStep(tool_name="create_file", arguments={"path": str(target), "content": "approved"}, requires_approval=True),
+        TaskStep(tool_name="execute_command", arguments={"command": "echo verified", "cwd": str(tmp_path)}, requires_approval=True),
+    ])
+    monkeypatch.setattr("backend.agent.planner.generate_task_plan", lambda **_kwargs: plan)
+    planned = durable_client.post("/api/chat", json={
+        "query": "Create file approved.txt then run command echo verified",
+        "mode": "plan",
+        "context": {"workspace_path": str(tmp_path)},
+    }).json()["plan"]
+    assert [item["capability"] for item in planned["execution_approvals"]] == ["write", "process"]
+
+    acted = durable_client.post("/api/chat", json={
+        "query": "Run approved workspace plan",
+        "mode": "act",
+        "plan_id": planned["plan_id"],
+        "plan_version": planned["plan_version"],
+        "approval": True,
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert acted.status_code == 200, acted.text
+    assert target.read_text(encoding="utf-8") == "approved"
+    assert acted.json()["status"] == "SUCCEEDED"
+
+
+def test_mid_run_cancel_stops_before_next_workspace_step(
+    durable_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    plan = _workspace_plan(tmp_path, [
+        TaskStep(tool_name="list_directory", arguments={"path": str(tmp_path)}),
+        TaskStep(tool_name="list_directory", arguments={"path": str(tmp_path)}),
+    ])
+    monkeypatch.setattr("backend.agent.planner.generate_task_plan", lambda **_kwargs: plan)
+    planned = durable_client.post("/api/chat", json={
+        "query": "List files in workspace twice",
+        "mode": "plan",
+        "context": {"workspace_path": str(tmp_path)},
+    }).json()["plan"]
+    calls: list[str] = []
+
+    def cancel_after_first(tool_name: str, _args: dict, task_id: str) -> ToolResult:
+        calls.append(tool_name)
+        agent_api.cancel_durable_task(task_id)
+        return ToolResult(success=True, tool_name=tool_name, output={"entries": []})
+
+    monkeypatch.setattr(agent_tool_registry, "dispatch", cancel_after_first)
+    acted = durable_client.post("/api/chat", json={
+        "query": "Run approved workspace plan",
+        "mode": "act",
+        "plan_id": planned["plan_id"],
+        "plan_version": planned["plan_version"],
+        "approval": True,
+        "context": {"workspace_path": str(tmp_path)},
+    })
+    assert acted.status_code == 200, acted.text
+    assert acted.json()["status"] == "CANCELLED"
+    assert calls == ["list_directory"]
 
 
 def test_bound_approval_rejects_scope_expansion_and_replay(tmp_path: Path) -> None:

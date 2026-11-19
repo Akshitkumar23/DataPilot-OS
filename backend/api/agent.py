@@ -291,9 +291,10 @@ def cancel_durable_task(task_id: str):
             {"requested": True},
             idempotency_key=f"cancel:{task_id}",
             expected_version=task["version"],
-            task_status="cancelled",
+            task_status="cancellation_requested",
         )
-        return {"task_id": task_id, "status": "cancelled", "cursor": cursor}
+        tools.cancel_running_command(task_id)
+        return {"task_id": task_id, "status": "cancellation_requested", "cursor": cursor}
     except VersionConflict as exc:
         return JSONResponse(status_code=409, content=create_error_envelope(
             code="TASK_STATE_CONFLICT", message=str(exc), stage="cancellation"

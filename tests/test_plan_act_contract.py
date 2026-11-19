@@ -349,7 +349,7 @@ def test_ambiguous_plan_fails_closed_without_execution(
     pd.testing.assert_frame_equal(before, dataset_registry.get_dataframe(plan_dataset))
 
 
-def test_act_with_plan_id_executes_exact_stored_commands_without_replanning(
+def test_legacy_plan_requires_migration_and_never_executes(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     plan_dataset: str,
@@ -380,27 +380,19 @@ def test_act_with_plan_id_executes_exact_stored_commands_without_replanning(
         },
     )
 
-    assert response.status_code == 200, response.text
-    assert len(executed_commands) == 1
-    assert executed_commands[0]["tool"] == record.intent["commands"][0]["tool"]
-    for key, value in record.intent["commands"][0]["arguments"].items():
-        assert executed_commands[0]["arguments"][key] == value
-    body = response.json()
-    assert body["workflow_id"] == "plan-approved-123"
-    assert body["plan"]["execution_mode"] == "act"
-    reported_args = body["plan"]["execution_steps"][0]["arguments"]
-    for key, value in record.intent["commands"][0]["arguments"].items():
-        assert reported_args[key] == value
+    assert response.status_code == 409, response.text
+    assert _response_payload(response)["error"]["code"] == "LEGACY_PLAN_REQUIRES_MIGRATION"
+    assert executed_commands == []
 
 
 @pytest.mark.parametrize(
     ("store_record", "request_overrides", "expected_code"),
     [
         (None, {}, "PLAN_NOT_FOUND"),
-        ("stale", {}, "PLAN_STALE"),
-        ("valid", {"plan_version": 4}, "PLAN_VERSION_MISMATCH"),
-        ("other_dataset", {}, "PLAN_DATASET_MISMATCH"),
-        ("valid", {"approval": False}, "PLAN_APPROVAL_REQUIRED"),
+        ("stale", {}, "LEGACY_PLAN_REQUIRES_MIGRATION"),
+        ("valid", {"plan_version": 4}, "LEGACY_PLAN_REQUIRES_MIGRATION"),
+        ("other_dataset", {}, "LEGACY_PLAN_REQUIRES_MIGRATION"),
+        ("valid", {"approval": False}, "LEGACY_PLAN_REQUIRES_MIGRATION"),
     ],
 )
 def test_act_rejects_untrusted_stored_plan_handoffs(
@@ -474,8 +466,8 @@ def test_dataset_bound_plan_without_persisted_hash_rejects_before_executor(
         },
     )
 
-    assert response.status_code == 422, response.text
-    assert _response_payload(response)["error"]["code"] == "PLAN_DATASET_HASH_REQUIRED"
+    assert response.status_code == 409, response.text
+    assert _response_payload(response)["error"]["code"] == "LEGACY_PLAN_REQUIRES_MIGRATION"
     assert not calls
 
 
@@ -506,8 +498,8 @@ def test_dataset_bound_plan_without_current_hash_rejects_before_executor(
         },
     )
 
-    assert response.status_code == 422, response.text
-    assert _response_payload(response)["error"]["code"] == "PLAN_DATASET_HASH_REQUIRED"
+    assert response.status_code == 409, response.text
+    assert _response_payload(response)["error"]["code"] == "LEGACY_PLAN_REQUIRES_MIGRATION"
     assert not calls
 
 
@@ -542,8 +534,9 @@ def test_datasetless_stored_plan_does_not_require_dataset_hash(
         },
     )
 
-    assert response.status_code == 200, response.text
-    assert executed_commands and executed_commands[0]["tool"] == "filter_data"
+    assert response.status_code == 409, response.text
+    assert _response_payload(response)["error"]["code"] == "LEGACY_PLAN_REQUIRES_MIGRATION"
+    assert executed_commands == []
 
 
 def test_plan_and_act_use_durable_versioned_task_state(

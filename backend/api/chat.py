@@ -75,30 +75,39 @@ def _task_envelope(req: "ChatRequest", query: str, plan_id: str) -> Dict[str, An
 
 def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: str) -> int:
     try:
-        from backend.agent.permissions import hash_tool_arguments
+        from backend.agent.permissions import CapabilityType, hash_tool_arguments
+        from backend.agent.registry import ToolCategory, agent_tool_registry
 
         store = _get_investigation_store()
         plan_id = str(plan["plan_id"])
         envelope = _task_envelope(req, req.query, plan_id)
         task_id = f"task-{uuid.uuid4().hex[:12]}"
-        approval_id = f"approval-{uuid.uuid4().hex}"
-        grant_id = f"grant-{uuid.uuid4().hex}"
-        approval_args = {
-            "plan_id": plan_id,
-            "plan_version": int(plan.get("plan_version") or 1),
-            "commands": plan.get("commands") or [],
-            "dataset_id": plan.get("dataset_id"),
-            "dataset_hash": plan.get("dataset_hash"),
-        }
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
-        plan["execution_approval"] = {
-            "approval_id": approval_id,
-            "task_id": task_id,
-            "tool_id": "execute_plan",
-            "arguments_hash": hash_tool_arguments(approval_args),
-            "grant_ids": [grant_id],
-            "expires_at": expires_at,
-        }
+        workspace_scope = envelope.get("workspace_path")
+        source_scope = None
+        if req.dataset_id and dataset_registry:
+            entry = dataset_registry.get(req.dataset_id)
+            source_scope = getattr(entry, "file_path", None) if entry else None
+        bindings = []
+        for index, command in enumerate(plan.get("commands") or []):
+            tool_id = str(command.get("tool") or "")
+            tool = agent_tool_registry.get(tool_id)
+            category = tool.category if tool else ToolCategory.READ_ONLY
+            capability = CapabilityType.PROCESS if category == ToolCategory.EXECUTE_COMMAND else (
+                CapabilityType.WRITE if category in {ToolCategory.WORKSPACE_WRITE, ToolCategory.DESTRUCTIVE} else CapabilityType.READ
+            )
+            bindings.append({
+                "step_index": index,
+                "approval_id": f"approval-{uuid.uuid4().hex}",
+                "task_id": task_id,
+                "tool_id": tool_id,
+                "arguments_hash": hash_tool_arguments(dict(command.get("arguments") or {})),
+                "grant_ids": [f"grant-{uuid.uuid4().hex}"],
+                "capability": capability.value,
+                "scope": str(workspace_scope or source_scope or plan_id),
+                "expires_at": expires_at,
+            })
+        plan["execution_approvals"] = bindings
         store.create_investigation(
             {"goal": req.query, "task_envelope": envelope},
             investigation_id=plan_id,
@@ -120,24 +129,18 @@ def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: 
             idempotency_key=f"{request_id}:task",
             status="awaiting_approval",
         )
-        store.record_grant(
-            plan_id,
-            "read",
-            str(envelope.get("workspace_path") or envelope.get("dataset_id") or plan_id),
-            grant_id=grant_id,
-            idempotency_key=f"{request_id}:grant",
-            metadata={"task_id": task_id, "purpose": "execute_exact_plan"},
-        )
-        store.record_approval(
-            task_id,
-            version,
-            "execute_plan",
-            plan["execution_approval"]["arguments_hash"],
-            [grant_id],
-            expires_at,
-            approval_id=approval_id,
-            idempotency_key=f"{request_id}:approval",
-        )
+        for binding in bindings:
+            store.record_grant(
+                plan_id, binding["capability"], binding["scope"],
+                grant_id=binding["grant_ids"][0],
+                idempotency_key=f"{request_id}:grant:{binding['step_index']}",
+                metadata={"task_id": task_id, "tool_id": binding["tool_id"]},
+            )
+            store.record_approval(
+                task_id, version, binding["tool_id"], binding["arguments_hash"], binding["grant_ids"], expires_at,
+                approval_id=binding["approval_id"],
+                idempotency_key=f"{request_id}:approval:{binding['step_index']}",
+            )
         return version
     except (InvestigationStoreError, KeyError, TypeError, ValueError) as exc:
         _stored_plan_error(
@@ -148,17 +151,7 @@ def _persist_durable_plan(req: "ChatRequest", plan: Dict[str, Any], request_id: 
         )
 
 
-def _approval_arguments(plan: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "plan_id": plan.get("plan_id"),
-        "plan_version": int(plan.get("plan_version") or 0),
-        "commands": plan.get("commands") or [],
-        "dataset_id": plan.get("dataset_id"),
-        "dataset_hash": plan.get("dataset_hash"),
-    }
-
-
-def _consume_durable_plan_approval(plan: Dict[str, Any]) -> str:
+def _authorize_plan_command(plan: Dict[str, Any], step_index: int) -> str:
     from backend.agent.permissions import (
         BoundApproval,
         CapabilityGrant,
@@ -168,24 +161,30 @@ def _consume_durable_plan_approval(plan: Dict[str, Any]) -> str:
         workspace_registry,
     )
 
-    binding = plan.get("execution_approval")
-    if not isinstance(binding, dict):
-        raise PermissionDeniedError("APPROVAL_BINDING_MISSING", "The plan has no bound execution approval.")
+    bindings = plan.get("execution_approvals") or []
+    commands = plan.get("commands") or []
+    if step_index >= len(bindings) or step_index >= len(commands) or not isinstance(bindings[step_index], dict):
+        raise PermissionDeniedError("APPROVAL_BINDING_MISSING", "The plan step has no bound execution approval.")
+    binding = bindings[step_index]
+    command = commands[step_index]
     approval_id = str(binding.get("approval_id") or "")
     consumed = _get_investigation_store().consume_approval(approval_id)
     grant_ids = list(binding.get("grant_ids") or [])
     task_id = str(binding.get("task_id") or "")
+    capability = CapabilityType(str(binding.get("capability") or "read"))
+    scope = str(binding.get("scope") or "")
     for grant_id in grant_ids:
         workspace_registry.register_capability_grant(CapabilityGrant(
             grant_id=str(grant_id),
             task_id=task_id,
-            capability=CapabilityType.READ,
+            capability=capability,
+            scope_path=scope if os.path.exists(scope) else None,
         ))
     workspace_registry.register_bound_approval(BoundApproval(
         token=approval_id,
         task_id=task_id,
         plan_version=str(plan.get("plan_version")),
-        tool_id=str(binding.get("tool_id") or "execute_plan"),
+        tool_id=str(binding.get("tool_id") or ""),
         arguments_hash=str(binding.get("arguments_hash") or ""),
         grant_ids=tuple(grant_ids),
         expires_at=datetime.fromisoformat(str(binding.get("expires_at"))),
@@ -193,11 +192,12 @@ def _consume_durable_plan_approval(plan: Dict[str, Any]) -> str:
     authorize_tool_call(
         task_id,
         str(plan.get("plan_version")),
-        str(binding.get("tool_id") or "execute_plan"),
-        _approval_arguments(plan),
+        str(binding.get("tool_id") or ""),
+        dict(command.get("arguments") or {}),
         grant_ids,
         approval_token=approval_id,
     )
+    workspace_registry.register_approval_token(approval_id)
     if consumed["task_id"] != task_id or consumed["normalized_args_hash"] != binding.get("arguments_hash"):
         raise PermissionDeniedError("APPROVAL_BINDING_MISMATCH", "Durable approval does not match this exact plan.")
     return task_id
@@ -205,10 +205,15 @@ def _consume_durable_plan_approval(plan: Dict[str, Any]) -> str:
 
 def _begin_durable_task(plan: Dict[str, Any], request_id: str) -> str:
     store = _get_investigation_store()
-    task_id = _consume_durable_plan_approval(plan)
+    bindings = plan.get("execution_approvals") or []
+    if not bindings:
+        raise InvestigationStoreError("Plan has no per-command approval bindings")
+    task_id = str(bindings[0].get("task_id") or "")
     task = store.resume_task(task_id)
     if task is None:
         raise InvestigationStoreError("Approved task does not exist")
+    if str(task["status"]).lower() in {"succeeded", "failed", "cancelled", "cancellation_requested"}:
+        raise ApprovalUnavailable(f"Task cannot be executed from terminal state: {task['status']}")
     store.append_event(
         task_id,
         "execution_started",
@@ -218,6 +223,26 @@ def _begin_durable_task(plan: Dict[str, Any], request_id: str) -> str:
         task_status="running",
     )
     return task_id
+
+
+def _task_cancel_requested(task_id: str) -> bool:
+    task = _get_investigation_store().resume_task(task_id)
+    return bool(task and str(task["status"]).lower() in {"cancellation_requested", "cancelled"})
+
+
+def _mark_task_cancelled(task_id: str, request_id: str) -> None:
+    store = _get_investigation_store()
+    task = store.resume_task(task_id)
+    if not task or str(task["status"]).lower() == "cancelled":
+        return
+    store.append_event(
+        task_id,
+        "execution_cancelled",
+        {"cancelled": True},
+        idempotency_key=f"{request_id}:cancelled",
+        expected_version=task["version"],
+        task_status="cancelled",
+    )
 
 
 def _finish_durable_task(task_id: str, request_id: str, status: str, payload: Dict[str, Any]) -> None:
@@ -500,6 +525,7 @@ class ChatRequest(BaseModel):
     plan_version: Optional[int] = Field(None, ge=1, description="Exact persisted plan version")
     approvals: List[Dict[str, Any]] = Field(default_factory=list)
     approval: bool = Field(False, description="Explicit approval for the persisted plan's gated steps")
+    source_authorization: Optional[str] = Field(None, description="One-use authorization for a selected local source")
 
 
 def _handle_plan_request(
@@ -509,12 +535,50 @@ def _handle_plan_request(
     request_id: str,
 ) -> CanonicalQueryResponse:
     """Build and persist an LLM-grounded plan without invoking an operator."""
-    planned = planning_agent.plan_query(
-        query_raw=query_raw,
-        df=df,
-        conversation_history=req.conversation_history,
-        context=req.context,
-    )
+    domain = _task_envelope(req, query_raw, "pending")["domain"]
+    if domain in {"WORKSPACE", "COORDINATED"}:
+        try:
+            from backend.agent.planner import generate_task_plan
+
+            workspace_plan = generate_task_plan(
+                user_prompt=query_raw,
+                workspace_path=(req.context or {}).get("workspace_path"),
+                context_files=(req.context or {}).get("context_files") or [],
+            )
+            workspace_steps = [
+                {
+                    "step_number": index,
+                    "step_name": step.tool_name,
+                    "description": step.explanation,
+                    "action_type": step.tool_name,
+                    "parameters": step.arguments,
+                    "requires_dataset": False,
+                    "side_effect_level": "mutation" if step.requires_approval else "read_only",
+                    "expected_artifacts": ["workspace_result"],
+                }
+                for index, step in enumerate(workspace_plan.steps, start=1)
+            ]
+            planned = {
+                "primary_intent": "WORKSPACE_AGENT" if domain == "WORKSPACE" else "COORDINATED_AGENT",
+                "execution_plan": workspace_steps,
+                "commands": [{"tool": step.tool_name, "arguments": step.arguments} for step in workspace_plan.steps],
+                "workspace_plan": workspace_plan.model_dump(),
+                "is_ambiguous": workspace_plan.is_ambiguous,
+                "needs_review": workspace_plan.is_ambiguous,
+                "clarification": workspace_plan.clarification_needed,
+            }
+        except Exception as exc:
+            planned = {
+                "error_code": getattr(exc, "code", "WORKSPACE_PLANNING_FAILED"),
+                "error_message": getattr(exc, "message", str(exc)),
+            }
+    else:
+        planned = planning_agent.plan_query(
+            query_raw=query_raw,
+            df=df,
+            conversation_history=req.conversation_history,
+            context=req.context,
+        )
     error_code = str(planned.get("error_code") or "")
     needs_review = bool(
         planned.get("needs_review")
@@ -693,15 +757,15 @@ def _load_stored_plan(
         stored_status = str(plan.get("status") or "")
         stored_dataset_ids = [plan.get("dataset_id")] if plan.get("dataset_id") else []
     else:
-        if workflow_store is None or not hasattr(workflow_store, "get"):
-            _stored_plan_error(request_id, "PLAN_STORE_UNAVAILABLE", "Persisted plan storage is unavailable.", 503)
-        record = workflow_store.get(req.plan_id)
-        if record is None:
-            _stored_plan_error(request_id, "PLAN_NOT_FOUND", "The requested persisted plan does not exist.", 404)
-        plan = dict(getattr(record, "intent", {}) or {})
-        stored_query = str(getattr(record, "user_query", "") or req.query)
-        stored_status = str(getattr(record, "status", ""))
-        stored_dataset_ids = list(getattr(record, "dataset_ids", []) or [])
+        legacy = workflow_store.get(req.plan_id) if workflow_store is not None and hasattr(workflow_store, "get") else None
+        if legacy is not None:
+            _stored_plan_error(
+                request_id,
+                "LEGACY_PLAN_REQUIRES_MIGRATION",
+                "This legacy plan has no durable bound approvals. Create a new Plan before Act.",
+                409,
+            )
+        _stored_plan_error(request_id, "PLAN_NOT_FOUND", "The requested persisted plan does not exist.", 404)
 
     if plan.get("plan_id") != req.plan_id or plan.get("mode") != "plan":
         _stored_plan_error(request_id, "PLAN_IDENTITY_MISMATCH", "Stored workflow is not the requested validated plan.")
@@ -756,6 +820,78 @@ def _load_stored_plan(
     return plan, stored_query, is_durable
 
 
+def _cancelled_response(plan: Dict[str, Any], request_id: str, task_id: str) -> CanonicalQueryResponse:
+    _mark_task_cancelled(task_id, request_id)
+    return CanonicalQueryResponse(
+        request_id=request_id,
+        status="CANCELLED",
+        decision="failed",
+        phase="CANCELLED",
+        plan={**plan, "execution_mode": "act", "task_id": task_id},
+        result={"task_id": task_id, "cancelled": True},
+        workflow_id=plan.get("plan_id"),
+    )
+
+
+def _execute_workspace_plan(plan: Dict[str, Any], request_id: str, task_id: str) -> CanonicalQueryResponse:
+    from backend.agent.orchestrator import task_orchestrator
+    from backend.agent.planner import WorkspaceTaskPlan
+    from backend.agent.registry import ToolCategory, agent_tool_registry
+    from backend.agent import tools as agent_tools
+
+    workspace_payload = plan.get("workspace_plan")
+    if not isinstance(workspace_payload, dict):
+        _stored_plan_error(request_id, "WORKSPACE_PLAN_INVALID", "Persisted workspace plan is missing.", 422)
+    workspace_plan = WorkspaceTaskPlan(**workspace_payload).model_copy(update={"task_id": task_id})
+    for step in workspace_plan.steps:
+        step.requires_approval = False
+        step.status = "PENDING"
+    task_orchestrator.register_plan(workspace_plan)
+    execution_steps = []
+    for index, command in enumerate(plan.get("commands") or []):
+        if _task_cancel_requested(task_id):
+            agent_tools.cancel_running_command(task_id)
+            return _cancelled_response(plan, request_id, task_id)
+        _authorize_plan_command(plan, index)
+        tool_name = str(command.get("tool") or "")
+        tool = agent_tool_registry.get(tool_name)
+        args = dict(command.get("arguments") or {})
+        if tool and tool.category != ToolCategory.READ_ONLY:
+            args["approval_token"] = plan["execution_approvals"][index]["approval_id"]
+        result = agent_tool_registry.dispatch(tool_name, args, task_id)
+        if _task_cancel_requested(task_id) or bool((result.output or {}).get("cancelled") if isinstance(result.output, dict) else False):
+            agent_tools.cancel_running_command(task_id)
+            return _cancelled_response(plan, request_id, task_id)
+        execution_steps.append({
+            "step_number": index + 1,
+            "tool": tool_name,
+            "arguments": command.get("arguments") or {},
+            "status": "SUCCEEDED" if result.success else "FAILED",
+            "result": result.output,
+        })
+        if not result.success:
+            return CanonicalQueryResponse(
+                request_id=request_id,
+                status="FAILED",
+                decision="failed",
+                phase="EXECUTING",
+                plan={**plan, "execution_mode": "act", "execution_steps": execution_steps, "task_id": task_id},
+                error=QueryErrorDetail(code=result.error_code or "WORKSPACE_TOOL_FAILED", message=result.error or "Workspace tool failed.", phase="EXECUTING", request_id=request_id),
+                result={"task_id": task_id, "steps": execution_steps},
+                workflow_id=plan.get("plan_id"),
+            )
+    return CanonicalQueryResponse(
+        request_id=request_id,
+        status="SUCCEEDED",
+        decision="execute",
+        phase="SUCCEEDED",
+        plan={**plan, "execution_mode": "act", "execution_steps": execution_steps, "task_id": task_id},
+        response=f"Completed {len(execution_steps)} approved workspace step(s).",
+        result={"task_id": task_id, "steps": execution_steps},
+        workflow_id=plan.get("plan_id"),
+    )
+
+
 def _execute_stored_plan(
     req: ChatRequest,
     plan: Dict[str, Any],
@@ -763,14 +899,22 @@ def _execute_stored_plan(
     df: Optional[pd.DataFrame],
     request_id: str,
     output_frames: List[pd.DataFrame],
+    task_id: str,
 ) -> CanonicalQueryResponse:
     """Execute persisted commands directly through the validated deterministic path."""
     from backend.ds_engine.dataset_profiler import DatasetProfiler
     from backend.ds_engine.execution_graph import ExecutionGraphCompiler
     from modules.capability_registry import capability_registry
 
+    domain = str((plan.get("task_envelope") or {}).get("domain") or "DATA_SCIENCE")
+    if domain in {"WORKSPACE", "COORDINATED"}:
+        return _execute_workspace_plan(plan, request_id, task_id)
+
     validated_executor = getattr(QueryOrchestrator, "process_validated_plan", None)
-    if callable(validated_executor):
+    if callable(validated_executor) and len(plan.get("commands") or []) == 1:
+        if _task_cancel_requested(task_id):
+            return _cancelled_response(plan, request_id, task_id)
+        _authorize_plan_command(plan, 0)
         response = validated_executor(
             plan_id=req.plan_id,
             plan_version=req.plan_version,
@@ -789,6 +933,8 @@ def _execute_stored_plan(
             "execution_result_plan": result_plan,
         }
         response.workflow_id = req.plan_id
+        if _task_cancel_requested(task_id):
+            return _cancelled_response(plan, request_id, task_id)
         return response
 
     try:
@@ -812,6 +958,9 @@ def _execute_stored_plan(
     final_response: Optional[CanonicalQueryResponse] = None
     execution_steps: List[Dict[str, Any]] = []
     for index, node in enumerate(graph.nodes):
+        if _task_cancel_requested(task_id):
+            return _cancelled_response(plan, request_id, task_id)
+        _authorize_plan_command(plan, index)
         command = {"tool": node.tool, "arguments": node.arguments}
         profile = DatasetProfiler.profile(current) if current is not None else None
         step_frames: List[pd.DataFrame] = []
@@ -826,6 +975,8 @@ def _execute_stored_plan(
             time.time(),
             step_frames,
         )
+        if _task_cancel_requested(task_id):
+            return _cancelled_response(plan, request_id, task_id)
         execution_steps.append({
             "step_number": index + 1,
             "tool": node.tool,
@@ -928,7 +1079,17 @@ def chat_copilot(req: ChatRequest):
             return _handle_folder_reconciliation(extracted_path, req, request_id)
 
         try:
-            entry, df_loaded, connect_res = connect_local_dataset(extracted_path)
+            if not req.source_authorization:
+                dataset_error(
+                    "SOURCE_AUTHORIZATION_REQUIRED",
+                    "Authorize the selected local source before connecting it through chat.",
+                    403,
+                )
+            entry, df_loaded, connect_res = connect_local_dataset(
+                extracted_path,
+                source_authorization=req.source_authorization,
+                require_authorization=True,
+            )
             resolved_id = entry.dataset_id
             df = df_loaded.copy(deep=True)
             context["dataset_id"] = resolved_id
@@ -1061,15 +1222,19 @@ def chat_copilot(req: ChatRequest):
                         raise
                 try:
                     response = _execute_stored_plan(
-                        req, stored_plan, stored_query, df, request_id, output_frames
+                        req, stored_plan, stored_query, df, request_id, output_frames, task_id
                     )
                 except Exception as exc:
                     if task_id:
-                        _finish_durable_task(task_id, request_id, "failed", {"error": str(exc)})
+                        if _task_cancel_requested(task_id):
+                            _mark_task_cancelled(task_id, request_id)
+                        else:
+                            _finish_durable_task(task_id, request_id, "failed", {"error": str(exc)})
                     raise
                 if task_id:
-                    status = "succeeded" if str(response.status).upper() == "SUCCEEDED" else "failed"
-                    _finish_durable_task(task_id, request_id, status, {"response_status": response.status})
+                    if str(response.status).upper() != "CANCELLED":
+                        status = "succeeded" if str(response.status).upper() == "SUCCEEDED" else "failed"
+                        _finish_durable_task(task_id, request_id, status, {"response_status": response.status})
                     response.plan = {**(response.plan or {}), "task_id": task_id}
                     response.result = {**(response.result or {}), "task_id": task_id}
             else:
