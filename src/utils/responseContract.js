@@ -10,6 +10,7 @@
 
 export const DECISION_TYPES = {
   EXECUTE: 'execute',
+  PLAN: 'plan',
   CLARIFY: 'clarify',
   UNSUPPORTED: 'unsupported',
   UNSAFE: 'unsafe',
@@ -18,6 +19,8 @@ export const DECISION_TYPES = {
 
 export const STATUS_TYPES = {
   SUCCEEDED: 'SUCCEEDED',
+  PLANNED: 'PLANNED',
+  NEEDS_REVIEW: 'NEEDS_REVIEW',
   NEEDS_CLARIFICATION: 'NEEDS_CLARIFICATION',
   UNSUPPORTED: 'UNSUPPORTED',
   UNSAFE: 'UNSAFE',
@@ -38,6 +41,7 @@ export function normalizeResponseContract(data) {
 
   if (!decision) {
     if (rawStatus === 'SUCCEEDED') decision = DECISION_TYPES.EXECUTE;
+    else if (rawStatus === 'PLANNED' || rawStatus === 'NEEDS_REVIEW') decision = DECISION_TYPES.PLAN;
     else if (rawStatus === 'NEEDS_CLARIFICATION') decision = DECISION_TYPES.CLARIFY;
     else if (rawStatus === 'UNSUPPORTED') decision = DECISION_TYPES.UNSUPPORTED;
     else if (rawStatus === 'UNSAFE') decision = DECISION_TYPES.UNSAFE;
@@ -68,6 +72,7 @@ export function normalizeResponseContract(data) {
     status: rawStatus,
     decision,
     analysisSpec: data.analysis_spec || data.plan || null,
+    plan: data.plan || null,
     executionGraph: data.execution_graph || null,
     result: data.result || null,
     manifest: data.manifest || data.result?.manifest || null,

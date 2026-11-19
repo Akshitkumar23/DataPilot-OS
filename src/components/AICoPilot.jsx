@@ -72,6 +72,8 @@ export default function AICoPilot({
   }, []);
 
   const [inputPrompt, setInputPrompt] = useState('');
+  const [copilotMode, setCopilotMode] = useState('plan');
+  const [latestPlan, setLatestPlan] = useState(null);
   const [isReadingScreen, setIsReadingScreen] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [recommendations, setRecommendations] = useState([]);
@@ -281,13 +283,14 @@ export default function AICoPilot({
   };
 
   // ── Send Custom Data Science Query ─────────────────────
-  const handleSendQuery = async (e, directQuery = null) => {
+  const handleSendQuery = async (e, directQuery = null, requestOverrides = null) => {
     if (e && e.preventDefault) e.preventDefault();
 
     const rawQuery = typeof directQuery === 'string' ? directQuery : inputPrompt;
     if (!rawQuery || !rawQuery.trim()) return;
 
     const userText = rawQuery.trim();
+    const submissionMode = requestOverrides?.mode || copilotMode;
     if (!directQuery) setInputPrompt('');
 
     // Cancel any previous in-flight request if user hits send again
@@ -311,12 +314,12 @@ export default function AICoPilot({
       // 1. Query Execution via onSubmitQuery prop or direct /api/chat fetch
       let data = null;
       if (onSubmitQuery) {
-        data = await onSubmitQuery(queryPayload);
+        data = await onSubmitQuery({ query: queryPayload, mode: submissionMode, ...requestOverrides });
       } else {
         const res = await fetch(`${API}/api/chat`, {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ query: queryPayload }),
+          body: JSON.stringify({ query: queryPayload, mode: submissionMode, ...requestOverrides }),
           signal: abortControllerRef.current.signal
         });
         if (!res.ok) {
@@ -343,6 +346,26 @@ export default function AICoPilot({
       }
 
       const resObj = data.result || data;
+      const planData = data.plan || resObj.plan || null;
+      const isPlanResponse = Boolean(
+        data.decision === 'plan' ||
+        data.status === 'PLANNED' ||
+        data.status === 'NEEDS_REVIEW'
+      );
+      const planReview = isPlanResponse && planData
+        ? {
+            ...planData,
+            original_query: queryPayload,
+            response_status: data.status,
+            clarification: data.clarification || planData.clarification || null,
+            error: data.error || planData.error || null
+          }
+        : null;
+      if (planReview?.plan_id) {
+        setLatestPlan(planReview);
+      } else if (submissionMode === 'act' && data.status === 'SUCCEEDED') {
+        setLatestPlan(null);
+      }
       const isClarification = Boolean(
         data.clarification ||
         data.status === 'NEEDS_CLARIFICATION' ||
@@ -459,7 +482,8 @@ export default function AICoPilot({
         multiResults: multiResults,
         thoughtProcess: thoughtProcess,
         executionTime: executionTime,
-        intentData: intentData,
+        intentData: isPlanResponse ? null : intentData,
+        planReview: planReview,
         errorState: errorState,
         candidateColumns: candidateCols,
         clarification: clarificationText,
@@ -514,11 +538,28 @@ export default function AICoPilot({
     }
   };
 
+  const isPlanExecutionBlocked = (plan) => {
+    const steps = plan?.steps || plan?.execution_plan || [];
+    return !steps.length || Boolean(plan?.needs_review || plan?.is_ambiguous || plan?.clarification || plan?.error_code || plan?.error);
+  };
+
+  const handleRunPlan = (plan) => {
+    if (!plan?.plan_id || !plan?.original_query || isPlanExecutionBlocked(plan)) return;
+    setCopilotMode('act');
+    handleSendQuery(null, plan.original_query, {
+      mode: 'act',
+      plan_id: plan.plan_id,
+      plan_version: plan.plan_version || 1,
+      approval: true
+    });
+  };
+
   const safeOllamaStatus =
     ollamaStatus && typeof ollamaStatus === 'object'
       ? ollamaStatus
       : { online: false, model: 'qwen2.5:3b-instruct' };
   const isStartingLocalEngine = !safeOllamaStatus.online && safeOllamaStatus.phase === 'starting';
+  const normalizedWorkflowPhase = String(workflowPhase || 'idle').toLowerCase();
 
   return (
     <div
@@ -906,6 +947,87 @@ export default function AICoPilot({
                   )}
                 </div>
               )}
+
+              {/* Reviewable Plan/Act handoff */}
+              {msg.planReview && (() => {
+                const plan = msg.planReview;
+                const steps = plan.steps || plan.execution_plan || [];
+                const approvals = Array.isArray(plan.approvals) ? plan.approvals : [];
+                const artifacts = Array.isArray(plan.artifacts) ? plan.artifacts : [];
+                const isLatest = latestPlan?.plan_id === plan.plan_id;
+                const executionBlocked = isPlanExecutionBlocked(plan);
+                return (
+                  <div
+                    style={{
+                      margin: '8px 0',
+                      background: '#08111f',
+                      border: '1px solid #1d4ed8',
+                      borderRadius: 8,
+                      padding: 10
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, color: '#93c5fd', fontSize: 12, fontWeight: 700 }}>
+                      <span><ListTree size={14} style={{ marginRight: 5, verticalAlign: 'middle' }} />Plan review</span>
+                      <span style={{ color: plan.response_status === 'NEEDS_REVIEW' ? '#fbbf24' : '#6ee7b7', fontSize: 10 }}>
+                        {plan.response_status === 'NEEDS_REVIEW' ? 'NEEDS REVIEW' : 'READY'} · v{plan.plan_version || 1}
+                      </span>
+                    </div>
+                    {plan.plan_id && <div style={{ marginTop: 4, color: '#64748b', fontSize: 10 }}>{plan.plan_id}</div>}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                      {steps.map((step, index) => (
+                        <div key={`${plan.plan_id || 'plan'}-${step.step_number || index}`} style={{ padding: 7, background: '#0b1728', borderRadius: 6 }}>
+                          <div style={{ color: '#dbeafe', fontSize: 11, fontWeight: 700 }}>
+                            {step.step_number || index + 1}. {step.step_name || step.action_type || step.tool || 'Analysis step'}
+                          </div>
+                          {step.description && <div style={{ marginTop: 2, color: '#94a3b8', fontSize: 10 }}>{step.description}</div>}
+                          {step.parameters && Object.keys(step.parameters).length > 0 && (
+                            <div style={{ marginTop: 3, color: '#93c5fd', fontSize: 10, wordBreak: 'break-word' }}>
+                              Parameters: {JSON.stringify(step.parameters)}
+                            </div>
+                          )}
+                          {Array.isArray(step.expected_artifacts) && step.expected_artifacts.length > 0 && (
+                            <div style={{ marginTop: 3, color: '#6ee7b7', fontSize: 10 }}>
+                              Outputs: {step.expected_artifacts.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    {artifacts.length > 0 && (
+                      <div style={{ marginTop: 7, color: '#a7f3d0', fontSize: 10 }}>
+                        Expected artifacts: {artifacts.join(', ')}
+                      </div>
+                    )}
+                    {approvals.length > 0 && (
+                      <div style={{ marginTop: 6, color: '#fbbf24', fontSize: 10 }}>
+                        Approval required for {approvals.length} step{approvals.length === 1 ? '' : 's'}. Running confirms this plan version.
+                      </div>
+                    )}
+                    {isLatest && (
+                      <button
+                        type="button"
+                        disabled={executionBlocked || isThinking}
+                        onClick={() => handleRunPlan(plan)}
+                        aria-label="Run approved plan in Act mode"
+                        style={{
+                          marginTop: 9,
+                          width: '100%',
+                          border: '1px solid #047857',
+                          borderRadius: 6,
+                          padding: '7px 10px',
+                          background: executionBlocked || isThinking ? '#172033' : '#047857',
+                          color: executionBlocked || isThinking ? '#64748b' : '#ffffff',
+                          cursor: executionBlocked || isThinking ? 'not-allowed' : 'pointer',
+                          fontSize: 11,
+                          fontWeight: 700
+                        }}
+                      >
+                        {executionBlocked ? 'Resolve review items before Act' : approvals.length > 0 ? 'Approve & Run in Act' : 'Run in Act'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Thought Process & Reasoning Plan Collapsible Drawer */}
               {!isUser && hasThoughtInfo && (
@@ -1626,42 +1748,44 @@ export default function AICoPilot({
           flexShrink: 0
         }}
       >
-        {workflowPhase === 'idle' && (
+        {normalizedWorkflowPhase === 'idle' && (
           <>
             <Activity size={12} /> Phase: Idle
           </>
         )}
-        {workflowPhase === 'analyzing' && (
+        {normalizedWorkflowPhase === 'analyzing' && (
           <>
             <Cpu size={12} className="spin" color="#38bdf8" />{' '}
             <span style={{ color: '#38bdf8' }}>Phase: Analyzing Request...</span>
           </>
         )}
-        {workflowPhase === 'planning' && (
+        {(normalizedWorkflowPhase === 'planning' || normalizedWorkflowPhase === 'plan_validation') && (
           <>
             <ListTree size={12} color="#facc15" />{' '}
-            <span style={{ color: '#facc15' }}>Phase: Planning Execution Graph...</span>
+            <span style={{ color: '#facc15' }}>
+              Phase: {normalizedWorkflowPhase === 'plan_validation' ? 'Plan Review' : 'Planning Execution Graph...'}
+            </span>
           </>
         )}
-        {workflowPhase === 'executing' && (
+        {normalizedWorkflowPhase === 'executing' && (
           <>
             <Play size={12} color="#10b981" />{' '}
             <span style={{ color: '#10b981' }}>Phase: Executing Graph Nodes...</span>
           </>
         )}
-        {workflowPhase === 'validated' && (
+        {normalizedWorkflowPhase === 'validated' && (
           <>
             <CheckCircle2 size={12} color="#34d399" />{' '}
             <span style={{ color: '#34d399' }}>Phase: Results Validated</span>
           </>
         )}
-        {workflowPhase === 'complete' && (
+        {normalizedWorkflowPhase === 'complete' && (
           <>
             <Sparkles size={12} color="#a78bfa" />{' '}
             <span style={{ color: '#a78bfa' }}>Phase: Workflow Complete</span>
           </>
         )}
-        {workflowPhase === 'error' && (
+        {(normalizedWorkflowPhase === 'error' || normalizedWorkflowPhase === 'failed') && (
           <>
             <ServerCrash size={12} color="#f43f5e" />{' '}
             <span style={{ color: '#f43f5e' }}>Phase: Execution Error</span>
@@ -1682,6 +1806,46 @@ export default function AICoPilot({
           flexShrink: 0
         }}
       >
+        <div
+          role="group"
+          aria-label="Copilot mode"
+          style={{
+            display: 'flex',
+            padding: 2,
+            gap: 2,
+            border: '1px solid #23352b',
+            borderRadius: 16,
+            background: '#121c17',
+            flexShrink: 0
+          }}
+        >
+          {['plan', 'act'].map(mode => {
+            const selected = copilotMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setCopilotMode(mode)}
+                title={mode === 'plan' ? 'Plan the work without executing it' : 'Execute through the validated workflow'}
+                style={{
+                  border: 'none',
+                  borderRadius: 12,
+                  padding: '6px 9px',
+                  background: selected ? (mode === 'plan' ? '#1d4ed8' : '#047857') : 'transparent',
+                  color: selected ? '#ffffff' : '#94a3b8',
+                  cursor: 'pointer',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase'
+                }}
+              >
+                {mode}
+              </button>
+            );
+          })}
+        </div>
         <input
           type="text"
           value={inputPrompt}

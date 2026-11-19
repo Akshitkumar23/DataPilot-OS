@@ -35,6 +35,8 @@ import ReceiptsModal from './components/ReceiptsModal';
 import { AppProvider, useWorkflow, useDatasets } from './state/AppContext';
 import { API, getAuthHeaders, fetchApiToken, formatApiError } from './apiConfig';
 import { logUserAction } from './utils/telemetry';
+import { normalizeResponseContract, STATUS_TYPES, DECISION_TYPES } from './utils/responseContract';
+import { createQueryPresentation } from './utils/queryResultPresentation';
 
 function AppContent() {
   const { state: workflowState, dispatch: workflowDispatch } = useWorkflow();
@@ -603,9 +605,12 @@ function AppContent() {
     workflowDispatch({ type: 'CLEAR_MESSAGES' });
   }, [workflowDispatch]);
 
-  const handleSubmitQuery = async (query) => {
+  const handleSubmitQuery = async (queryOrPayload, requestedMode = 'act') => {
+    const structuredPayload = queryOrPayload && typeof queryOrPayload === 'object' ? queryOrPayload : null;
+    const query = structuredPayload?.query ?? queryOrPayload;
+    const mode = structuredPayload?.mode ?? requestedMode;
     const activeDsId = datasetState?.activeDatasetId || activeDataset?.dataset_id || activeDataset?.id || null;
-    logUserAction('USER_QUERY_SUBMITTED', { query, active_dataset: activeDataset?.name, dataset_id: activeDsId, active_module: activeModule });
+    logUserAction('USER_QUERY_SUBMITTED', { query, mode, active_dataset: activeDataset?.name, dataset_id: activeDsId, active_module: activeModule });
     workflowDispatch({ type: 'SET_QUERY', payload: query });
     workflowDispatch({ type: 'SET_PHASE', payload: 'PLANNING' });
 
@@ -626,6 +631,10 @@ function AppContent() {
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           query,
+          mode,
+          ...(structuredPayload?.plan_id ? { plan_id: structuredPayload.plan_id } : {}),
+          ...(structuredPayload?.plan_version ? { plan_version: structuredPayload.plan_version } : {}),
+          ...(structuredPayload?.approval ? { approval: true } : {}),
           dataset_id: activeDsId,
           conversation_history: recentHistory,
           context: contextPayload
@@ -686,6 +695,26 @@ function AppContent() {
           candidate_columns: candidateCols,
           slot_filling: payload.slot_filling || normalized.slotFilling || null
         };
+      }
+
+      if (
+        decisionVal === DECISION_TYPES.PLAN ||
+        statusVal === STATUS_TYPES.PLANNED ||
+        statusVal === STATUS_TYPES.NEEDS_REVIEW
+      ) {
+        workflowDispatch({ type: 'SET_ERROR', payload: null });
+        workflowDispatch({ type: 'SET_PHASE', payload: payload.phase || 'PLAN_VALIDATION' });
+        workflowDispatch({
+          type: 'SET_EXECUTION',
+          payload: {
+            status: statusVal,
+            decision: DECISION_TYPES.PLAN,
+            output: null,
+            error: null,
+            artifacts: { plan: normalized.plan || payload.plan || null }
+          }
+        });
+        return payload;
       }
 
       if (statusVal === STATUS_TYPES.UNSUPPORTED || decisionVal === DECISION_TYPES.UNSUPPORTED || statusVal === STATUS_TYPES.UNSAFE || decisionVal === DECISION_TYPES.UNSAFE) {
