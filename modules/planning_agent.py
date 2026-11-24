@@ -115,6 +115,28 @@ class AIPlanningAgent:
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Use the canonical LLM planner and live ToolSpecs without executing a tool."""
+        from backend.investigation.campaign_planner import InvestigationCampaignPlanner
+
+        if df is not None and not df.empty and InvestigationCampaignPlanner.is_investigation_query(query_raw):
+            try:
+                commands = InvestigationCampaignPlanner.decompose_investigation(
+                    query_raw=query_raw, df=df, context=context
+                )
+                steps = self.construct_multi_step_plan(query_raw, {"commands": commands}, df)
+                return {
+                    "intent_type": "investigation",
+                    "commands": commands,
+                    "execution_plan": steps,
+                    "is_investigation": True,
+                }
+            except Exception as exc:
+                logger.exception("Autonomous investigation plan construction failed")
+                return {
+                    "error_code": "INTENT_PLAN_INVALID",
+                    "error_message": str(exc),
+                    "intent_type": "investigation",
+                }
+
         from backend.intelligence.ollama_service import ollama_service
         from modules.semantic_planner import SemanticPlanner
 

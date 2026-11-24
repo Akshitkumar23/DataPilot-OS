@@ -2653,9 +2653,10 @@ class SupervisedMLOperator(BaseTypedOperator):
         if task_type == "classification":
             extended_metrics["Balanced Accuracy"] = round(float(balanced_accuracy_score(y_test, preds)), 4)
             avg_mode = "binary" if y.nunique() == 2 else "weighted"
-            extended_metrics["Precision"] = round(float(precision_score(y_test, preds, average=avg_mode, zero_division=0)), 4)
-            extended_metrics["Recall"] = round(float(recall_score(y_test, preds, average=avg_mode, zero_division=0)), 4)
-            extended_metrics["F1 Score"] = round(float(f1_score(y_test, preds, average=avg_mode, zero_division=0)), 4)
+            pos_label = np.unique(y_test)[-1] if avg_mode == "binary" else 1
+            extended_metrics["Precision"] = round(float(precision_score(y_test, preds, average=avg_mode, pos_label=pos_label, zero_division=0)), 4)
+            extended_metrics["Recall"] = round(float(recall_score(y_test, preds, average=avg_mode, pos_label=pos_label, zero_division=0)), 4)
+            extended_metrics["F1 Score"] = round(float(f1_score(y_test, preds, average=avg_mode, pos_label=pos_label, zero_division=0)), 4)
 
             # Class distribution imbalance detection
             try:

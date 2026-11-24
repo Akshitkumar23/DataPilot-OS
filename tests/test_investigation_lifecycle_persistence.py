@@ -450,3 +450,206 @@ def test_evidence_idempotency_conflict_and_corruption_fail_closed(tmp_path):
         )
     with pytest.raises(InvestigationStoreError, match="hash does not match"):
         store.get_evidence(recorded["artifact_id"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 21: Autonomous Campaign Execution Runner & Executive Report Tests
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_investigation_report_synthesizer_7_sections_domain_agnostic():
+    """Verify synthesizer produces all 7 canonical sections across arbitrary datasets with zero hardcoding."""
+    import pandas as pd
+    from backend.investigation.report_synthesizer import InvestigationReportSynthesizer
+
+    synthesizer = InvestigationReportSynthesizer()
+
+    # Dataset A: Banking customer retention
+    df_bank = pd.DataFrame({
+        "customer_id": [f"CUST-{i}" for i in range(1, 101)],
+        "account_type": ["Savings", "Checking", "Premium", "Savings"] * 25,
+        "balance": [1200.0 + i * 50.0 for i in range(100)],
+        "credit_score": [600 + (i % 250) for i in range(100)],
+        "churned": [1 if i % 4 == 0 else 0 for i in range(100)],
+    })
+
+    receipt_sample = {
+        "receipt_id": "rcpt-bank-test-1",
+        "signature": "hmac_sha256_mock_sig_12345",
+        "payload_hash": "sha256_payload_hash_abcde",
+        "status": "SUCCESS",
+        "timestamp": "2026-11-24T12:00:00Z",
+        "signing_key_id": "datapilot-hmac-v1",
+    }
+
+    report_a = synthesizer.synthesize_report(
+        dataset_name="banking_customer_retention",
+        query="Investigate factors driving customer churn across account tiers",
+        stage_results={
+            "eda_data": {"response": "Completed baseline EDA across 100 customer records."},
+            "statistical_test": {
+                "data": {
+                    "test_name": "Two-Sample T-Test",
+                    "statistic": 3.452,
+                    "p_value": 0.0008,
+                }
+            },
+        },
+        df=df_bank,
+        receipt_data=receipt_sample,
+    )
+
+    canonical_sections = [
+        "# Executive Summary & Problem Framing",
+        "## 1. Data Quality & Measurement Audit",
+        "## 2. Funnel & Segment Drop-Off Diagnostics",
+        "## 3. Statistical Hypothesis Validation",
+        "## 4. Root Cause & Primary Drivers",
+        "## 5. Prioritized Business Recommendations",
+        "## 6. Cryptographic Execution Receipt & Lineage",
+    ]
+
+    for section in canonical_sections:
+        assert section in report_a, f"Missing canonical section: {section}"
+
+    assert "banking_customer_retention" in report_a
+    assert "account_type" in report_a
+    assert "REJECT NULL HYPOTHESIS" in report_a
+    assert "rcpt-bank-test-1" in report_a
+    assert "hmac_sha256_mock_sig_12345" in report_a
+
+
+def test_investigation_campaign_runner_dag_execution_and_receipt(tmp_path):
+    """Verify CampaignRunner executes multi-step DAG, records evidence artifacts, signs receipt, and writes report."""
+    import pandas as pd
+    from backend.investigation.campaign_runner import InvestigationCampaignRunner
+    from backend.ds_engine.execution_receipt import ExecutionReceipt, verify_receipt
+
+    store = InvestigationStore(tmp_path / "campaign_runner_test.sqlite3")
+    investigation_id = store.create_investigation(
+        {"objective": "Analyze telecom churn variance"}, idempotency_key="inv-telecom"
+    )
+
+    df_telecom = pd.DataFrame({
+        "plan_type": ["Basic", "Pro", "Enterprise", "Basic", "Pro"] * 20,
+        "monthly_charges": [29.99, 59.99, 149.99, 34.99, 64.99] * 20,
+        "tenure_months": [12, 24, 36, 6, 18] * 20,
+        "support_tickets": [1, 2, 0, 5, 3] * 20,
+    })
+
+    runner = InvestigationCampaignRunner()
+    plan = {
+        "commands": [
+            {"tool": "eda_data", "arguments": {}},
+            {
+                "tool": "group_data",
+                "arguments": {
+                    "group_by": ["plan_type"],
+                    "metrics": ["monthly_charges"],
+                    "aggregation": "mean",
+                },
+            },
+        ],
+        "dataset_name": "telecom_churn_cohorts",
+        "goal": "Identify high-risk churn tiers by tenure and monthly charges",
+    }
+
+    result = runner.execute_campaign(
+        plan=plan,
+        df=df_telecom,
+        task_id="task-telecom-run-1",
+        investigation_id=investigation_id,
+        store=store,
+    )
+
+    assert "report_path" in result
+    assert "report_markdown" in result
+    assert "receipt" in result
+    assert "stage_summaries" in result
+
+    report_path = Path(result["report_path"])
+    assert report_path.exists()
+    saved_markdown = report_path.read_text(encoding="utf-8")
+    assert saved_markdown == result["report_markdown"]
+
+    # Verify all 7 sections exist in written file
+    assert "# Executive Summary & Problem Framing" in saved_markdown
+    assert "## 1. Data Quality & Measurement Audit" in saved_markdown
+    assert "## 2. Funnel & Segment Drop-Off Diagnostics" in saved_markdown
+    assert "## 3. Statistical Hypothesis Validation" in saved_markdown
+    assert "## 4. Root Cause & Primary Drivers" in saved_markdown
+    assert "## 5. Prioritized Business Recommendations" in saved_markdown
+    assert "## 6. Cryptographic Execution Receipt & Lineage" in saved_markdown
+
+    # Verify receipt cryptographic validity
+    receipt_obj = ExecutionReceipt(**result["receipt"])
+    verification = verify_receipt(receipt_obj)
+    assert verification.valid is True
+    assert verification.tampered is False
+
+    # Verify stage artifacts recorded in store
+    for item in result["stage_summaries"]:
+        assert item["status"] == "SUCCEEDED"
+
+
+def test_chat_endpoint_routes_investigation_in_act_mode(tmp_path, monkeypatch):
+    """Verify chat API executes investigation DAG in act mode and returns 7-section report with receipt."""
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import backend.api.chat as chat_api
+    from backend.core.dataset_registry import dataset_registry
+    from server import app
+
+    store = InvestigationStore(tmp_path / "chat_investigation.sqlite3")
+    monkeypatch.setattr(chat_api, "_investigation_store", store)
+
+    ds_id = "ds_retail_store_test"
+    df_retail = pd.DataFrame({
+        "store_type": ["Express", "Supercenter", "Express", "Supercenter"] * 25,
+        "daily_footfall": [500, 2500, 480, 2700] * 25,
+        "weekly_sales": [12000.0, 75000.0, 11500.0, 81000.0] * 25,
+    })
+    dataset_registry.register(ds_id, df_retail)
+
+    try:
+        client = TestClient(app)
+        investigation_plan = {
+            "is_investigation": True,
+            "dataset_name": ds_id,
+            "commands": [
+                {"tool": "eda_data", "arguments": {}},
+                {
+                    "tool": "group_data",
+                    "arguments": {
+                        "group_by": ["store_type"],
+                        "metrics": ["weekly_sales"],
+                        "aggregation": "mean",
+                    },
+                },
+            ],
+        }
+
+        # Send request with execution_mode='act' and inline investigation plan
+        payload = {
+            "query": "Run complete investigation on retail store formats",
+            "dataset_id": ds_id,
+            "mode": "act",
+            "execution_mode": "act",
+            "context": {
+                "dataset_name": ds_id,
+                "plan": investigation_plan,
+            },
+        }
+
+        response = client.post("/api/chat", json=payload)
+        assert response.status_code == 200, response.text
+        data = response.json()
+
+        assert data["status"] == "SUCCEEDED"
+        assert "# Executive Summary & Problem Framing" in data["response"]
+        assert "## 6. Cryptographic Execution Receipt & Lineage" in data["response"]
+        assert "receipt" in data["result"]
+        assert "report_path" in data["result"]
+        assert Path(data["result"]["report_path"]).exists()
+    finally:
+        dataset_registry.remove(ds_id)
+

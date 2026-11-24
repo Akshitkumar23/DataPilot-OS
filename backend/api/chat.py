@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 from typing import Dict, Any, Optional, List
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.core.request_context import request_context_scope
 from backend.core.workflow_state import WorkflowMode
@@ -579,11 +579,22 @@ class ChatRequest(BaseModel):
         default=WorkflowMode.ACT,
         description="plan creates a validated non-executing plan; act executes through the canonical engine",
     )
+    execution_mode: Optional[str] = Field(None, description="Execution mode: plan | act")
     plan_id: Optional[str] = Field(None, description="Persisted plan to execute in Act mode")
     plan_version: Optional[int] = Field(None, ge=1, description="Exact persisted plan version")
     approvals: List[Dict[str, Any]] = Field(default_factory=list)
     approval: bool = Field(False, description="Explicit approval for the persisted plan's gated steps")
     source_authorization: Optional[str] = Field(None, description="One-use authorization for a selected local source")
+
+    @model_validator(mode="after")
+    def reconcile_execution_mode(self):
+        if self.execution_mode:
+            em = str(self.execution_mode).lower().strip()
+            if em == "act":
+                self.mode = WorkflowMode.ACT
+            elif em == "plan":
+                self.mode = WorkflowMode.PLAN
+        return self
 
 
 def _build_investigation_lifecycle(
@@ -1322,6 +1333,97 @@ def _execute_coordinated_plan(
     )
 
 
+def _is_investigation_plan(plan: Dict[str, Any]) -> bool:
+    if not isinstance(plan, dict):
+        return False
+    if plan.get("is_investigation") is True:
+        return True
+    commands = plan.get("commands") or []
+    if isinstance(commands, list) and len(commands) > 1:
+        investigation_tools = {
+            "eda_data", "clean_data", "group_data", "statistical_test",
+            "correlate_data", "train_model", "explain_features",
+            "detect_anomalies", "audit_metric_distribution",
+        }
+        if plan.get("investigation_lifecycle") or any(
+            isinstance(cmd, dict) and cmd.get("tool") in investigation_tools
+            for cmd in commands
+        ):
+            return True
+    return False
+
+
+def _execute_investigation_campaign(
+    req: ChatRequest,
+    plan: Dict[str, Any],
+    stored_query: str,
+    df: Optional[pd.DataFrame],
+    request_id: str,
+    task_id: str,
+) -> CanonicalQueryResponse:
+    if _task_cancel_requested(task_id):
+        return _cancelled_response(plan, request_id, task_id)
+    if df is None:
+        return CanonicalQueryResponse(
+            request_id=request_id,
+            status="FAILED",
+            decision="failed",
+            phase="EXECUTING",
+            plan=plan,
+            error=QueryErrorDetail(
+                code="NO_DATASET_LOADED",
+                message="An active dataset is required to execute an investigation campaign.",
+                phase="EXECUTING",
+                request_id=request_id,
+            ),
+            workflow_id=req.plan_id,
+        )
+    from backend.investigation.campaign_runner import InvestigationCampaignRunner
+    runner = InvestigationCampaignRunner()
+    store = _get_investigation_store()
+    investigation_id = str(plan.get("plan_id") or f"inv-{uuid.uuid4().hex[:8]}")
+    dataset_name = (
+        (req.context or {}).get("dataset_name")
+        or plan.get("dataset_name")
+        or (req.dataset_id or "dataset")
+    )
+    campaign_result = runner.execute_campaign(
+        plan=plan,
+        df=df,
+        task_id=task_id,
+        investigation_id=investigation_id,
+        store=store,
+        dataset_name=dataset_name,
+        query=stored_query or req.query,
+    )
+    receipt_dict = campaign_result.get("receipt") or {}
+    report_md = campaign_result.get("report_markdown") or ""
+    execution_steps = campaign_result.get("stage_summaries", [])
+
+    return CanonicalQueryResponse(
+        request_id=request_id,
+        status="SUCCEEDED",
+        decision="execute",
+        phase="SUCCEEDED",
+        plan={
+            **plan,
+            "execution_mode": "act",
+            "execution_steps": execution_steps,
+            "is_investigation": True,
+        },
+        response=report_md,
+        result={
+            "task_id": task_id,
+            "investigation_id": investigation_id,
+            "report_path": campaign_result.get("report_path"),
+            "report_markdown": report_md,
+            "receipt": receipt_dict,
+            "stage_summaries": execution_steps,
+        },
+        workflow_id=req.plan_id,
+    )
+
+
 def _execute_stored_plan(
     req: ChatRequest,
     plan: Dict[str, Any],
@@ -1341,6 +1443,9 @@ def _execute_stored_plan(
         return _execute_coordinated_plan(req, plan, stored_query, df, request_id, output_frames, task_id)
     if domain == "WORKSPACE":
         return _execute_workspace_plan(plan, request_id, task_id)
+
+    if _is_investigation_plan(plan):
+        return _execute_investigation_campaign(req, plan, stored_query, df, request_id, task_id)
 
     validated_executor = getattr(QueryOrchestrator, "process_validated_plan", None)
     if callable(validated_executor) and len(plan.get("commands") or []) == 1:
@@ -1717,14 +1822,25 @@ def chat_copilot(req: ChatRequest):
                         response.plan = {**(response.plan or {}), "task_id": task_id}
                         response.result = {**(response.result or {}), "task_id": task_id}
             else:
-                response = QueryOrchestrator.process_query(
-                    query_raw=query_raw,
-                    df=df,
-                    conversation_history=req.conversation_history,
-                    context=req.context,
-                    request_id=request_id,
-                    output_frames=output_frames,
-                )
+                inline_plan = (req.context or {}).get("plan") if isinstance(req.context, dict) else None
+                if (
+                    inline_plan
+                    and isinstance(inline_plan, dict)
+                    and (getattr(req, "execution_mode", None) == "act" or req.mode == WorkflowMode.ACT)
+                    and _is_investigation_plan(inline_plan)
+                ):
+                    response = _execute_investigation_campaign(
+                        req, inline_plan, inline_plan.get("goal") or query_raw, df, request_id, f"task-{uuid.uuid4().hex[:8]}"
+                    )
+                else:
+                    response = QueryOrchestrator.process_query(
+                        query_raw=query_raw,
+                        df=df,
+                        conversation_history=req.conversation_history,
+                        context=req.context,
+                        request_id=request_id,
+                        output_frames=output_frames,
+                    )
 
             _persist_workflow(req, response, request_id)
 

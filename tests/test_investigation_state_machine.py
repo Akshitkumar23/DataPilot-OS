@@ -322,3 +322,135 @@ def test_causal_claim_allowed_only_after_evidenced_proceed_gate():
             evidence_ids=[evidence.evidence_id],
         ),
     )
+
+
+def test_investigation_campaign_planner_query_detection():
+    from backend.investigation.campaign_planner import InvestigationCampaignPlanner
+
+    positive_queries = [
+        "Investigate why users exit early",
+        "Find root cause of drop-offs",
+        "Why do customers leave?",
+        "Perform full data scientist investigation on C:\\Users\\Mr\\Desktop\\data.csv",
+        "Why do users churn after day 7?",
+        "Deep dive into user retention",
+        "Full analysis on funnel drop-off",
+        "Why are users dropping off?",
+        "Investigate customer attrition across tiers",
+    ]
+    for q in positive_queries:
+        assert InvestigationCampaignPlanner.is_investigation_query(q), f"Failed to detect query: {q}"
+
+    negative_queries = [
+        "What is the average watch time?",
+        "Show me a bar chart of sales by category",
+        "Filter rows where age > 25",
+        "Sort data by created_at descending",
+        "What columns exist in this table?",
+        "",
+        "   ",
+    ]
+    for q in negative_queries:
+        assert not InvestigationCampaignPlanner.is_investigation_query(q), f"False positive for query: {q}"
+
+
+def test_investigation_campaign_planner_dag_decomposition():
+    import numpy as np
+    import pandas as pd
+    from backend.investigation.campaign_planner import InvestigationCampaignPlanner
+    from modules.capability_registry import capability_registry
+
+    # Diverse dataset 1: Binary churn with IDs, numerical and categorical features
+    df1 = pd.DataFrame({
+        "account_id": [f"ACC_{i:04d}" for i in range(100)],
+        "tenure_months": np.random.randint(1, 60, 100),
+        "monthly_spend": np.random.uniform(15.0, 150.0, 100),
+        "contract_type": np.random.choice(["month-to-month", "annual", "two-year"], 100),
+        "support_tickets": np.random.randint(0, 10, 100),
+        "churn": np.random.choice([0, 1], 100),
+    })
+
+    commands = InvestigationCampaignPlanner.decompose_investigation(
+        query_raw="Investigate why users churn early", df=df1
+    )
+    assert 6 <= len(commands) <= 8
+
+    tools = [c["tool"] for c in commands]
+    assert tools[0] == "eda_data"
+    assert tools[1] == "clean_data"
+    assert tools[2] == "group_data"
+    assert tools[3] == "correlate_data"
+    assert tools[4] == "statistical_test"
+    assert tools[5] == "train_model"
+    assert tools[6] == "explain_features"
+
+    # Every command must validate against live ToolSpec contracts
+    for cmd in commands:
+        validated = capability_registry.validate_tool_call(cmd["tool"], cmd["arguments"])
+        assert validated is not None
+
+    # Verify ID column 'account_id' was excluded from feature columns
+    train_args = commands[5]["arguments"]
+    assert "account_id" not in train_args["feature_columns"]
+    assert train_args["target_column"] == "churn"
+    assert train_args["task_type"] == "classification"
+
+    # Diverse dataset 2: Continuous numeric target without any standard names
+    df2 = pd.DataFrame({
+        "reading_id": range(50),
+        "sensor_temp": np.random.uniform(20.0, 100.0, 50),
+        "pressure_psi": np.random.uniform(1.0, 50.0, 50),
+        "machine_model": np.random.choice(["TypeA", "TypeB"], 50),
+        "energy_consumption": np.random.uniform(100.0, 1000.0, 50),
+    })
+
+    commands2 = InvestigationCampaignPlanner.decompose_investigation(
+        query_raw="Deep dive into root cause of energy_consumption", df=df2
+    )
+    assert 6 <= len(commands2) <= 8
+    train_args2 = commands2[5]["arguments"]
+    assert train_args2["target_column"] == "energy_consumption"
+    assert train_args2["task_type"] == "regression"
+
+
+def test_planning_agent_integration_with_investigation_planner(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from backend.intelligence.ollama_service import OllamaReadinessStatus, ollama_service
+    from modules.planning_agent import AIPlanningAgent
+
+    agent = AIPlanningAgent()
+    df = pd.DataFrame({
+        "visitor_id": [f"VIS_{i}" for i in range(40)],
+        "session_duration": np.random.uniform(10.0, 600.0, 40),
+        "pages_visited": np.random.randint(1, 15, 40),
+        "device_category": np.random.choice(["mobile", "desktop", "tablet"], 40),
+        "early_exit": np.random.choice([0, 1], 40),
+    })
+
+    result = agent.plan_query("Investigate why users exit early", df=df)
+
+    assert result.get("is_investigation") is True
+    assert result.get("intent_type") == "investigation"
+    assert "commands" in result
+    assert "execution_plan" in result
+    assert 6 <= len(result["commands"]) <= 8
+    assert len(result["execution_plan"]) == len(result["commands"])
+
+    # Verify each step has expected structure
+    for step in result["execution_plan"]:
+        assert "step_number" in step
+        assert "step_name" in step
+        assert "action_type" in step
+        assert "parameters" in step
+        assert "expected_artifacts" in step
+
+    # Ensure non-investigation query does not trigger investigation campaign
+    monkeypatch.setattr(
+        ollama_service,
+        "verify_ready",
+        lambda: OllamaReadinessStatus(ready=False, error_code="INTENT_PLANNER_UNAVAILABLE"),
+    )
+    non_inv = agent.plan_query("What is the average session duration?", df=df)
+    assert non_inv.get("intent_type") != "investigation"
+
