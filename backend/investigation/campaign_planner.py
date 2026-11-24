@@ -156,7 +156,9 @@ class InvestigationCampaignPlanner:
             "churn", "exit", "drop", "leave", "cancel", "status", "target", "label",
             "outcome", "y", "converted", "conversion", "attrition", "loss", "default",
             "retained", "retention", "churned", "delay", "duration", "time", "score",
-            "amount", "metric", "failure", "success", "completed", "error"
+            "amount", "metric", "failure", "success", "completed", "error",
+            "adverse", "event", "flag", "incident", "disease", "complication", "readmission",
+            "diagnosis", "response", "mortality"
         ]
 
         for col in cols:

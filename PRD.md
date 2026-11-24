@@ -94,3 +94,15 @@ DataPilot OS is an offline-first, air-gapped, verifiable AI data science operati
 - [x] **Task 14: Phase 21 Autonomous Multi-Stage Investigation Decomposer & Execution Runner**
   - Autonomous Campaign Planner decomposing natural language inquiries into 7-stage DAGs without hardcoding; Campaign Runner executing DAGs sequentially in Act mode; Report Synthesizer compiling 7-section senior data scientist executive reports sealed with HMAC-SHA256 receipts.
   - Verify: `pytest tests/test_autonomous_investigation_e2e.py` -> 4/4 must-haves passed (100%).
+
+- [x] **Task 15: Phase 22 Cross-Industry Evaluation Benchmark Suite**
+  - Generated realistic datasets in E-Commerce, Telecom, Clinical Trials, Media Streaming, and Banking.
+  - Implemented `CrossIndustryBenchmarkRunner` in `backend/investigation/benchmarks.py`.
+  - Zero domain leakage, dynamic target resolution (`has_churned`, `churn_label`, `adverse_event_flag`, `early_exit_drop`, `y`), and 100% valid cryptographic HMAC-SHA256 receipts across all 5 industries.
+  - Verify: `pytest tests/test_cross_industry_benchmarks.py` -> 6 passed (100%).
+
+- [x] **Task 16: Phase 23 Local LLM Fine-Tuning Pipeline & Trace Exporter**
+  - Implemented `FineTuningTraceExporter` in `backend/intelligence/fine_tuning_exporter.py` with multi-turn ChatML, ShareGPT, and Alpaca JSONL exports.
+  - Strict cryptographic tamper filter: unverified/tampered receipts and errored stages are rejected with `rejected_tampered >= 1`.
+  - Created `datapilot_finetune.py` CLI (`export`, `generate-config`) and production-grade `configs/qwen_lora_config.yaml` 4-bit QLoRA config for Unsloth/Axolotl.
+  - Verify: `pytest tests/test_fine_tuning_exporter.py tests/test_fine_tuning_pipeline.py` -> 10 passed (100%).
