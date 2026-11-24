@@ -408,6 +408,7 @@ function AppContent() {
       const sourceType = sourceTypeMap[ext] || 'csv';
 
       // 1. Try file_path connection if it's a real desktop string path and not fakepath
+      let resolvedFileName = '';
       if (filePath && !isFakePath) {
         try {
           const authorizationRes = await fetch(`${API}/api/datasets/authorize-source`, {
@@ -420,12 +421,17 @@ function AppContent() {
             throw new Error(formatApiError(errJson, authorizationRes.status) || 'Source authorization failed');
           }
           const authorization = await authorizationRes.json();
+          const targetPath = authorization.resolved_file_path || filePath;
+          resolvedFileName = authorization.safe_display_path || targetPath.split(/[/\\]/).pop();
+          const targetExt = targetPath.split('.').pop()?.toLowerCase();
+          const targetSourceType = sourceTypeMap[targetExt] || sourceType;
+
           const res = await fetch(`${API}/api/datasets/connect`, {
             method: 'POST',
             headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
-              file_path: filePath,
-              source_type: sourceType,
+              file_path: targetPath,
+              source_type: targetSourceType,
               source_authorization: authorization.source_authorization,
             }),
           });
@@ -469,7 +475,7 @@ function AppContent() {
       const colList = data.schema || data.columns || [];
       const colCount = data.column_count ?? data.col_count ?? data.colCount ?? (Array.isArray(colList) ? colList.length : Object.keys(colList || {}).length);
       const fileName = typeof fileInput === 'string'
-        ? fileInput.split(/[/\\]/).pop()
+        ? (resolvedFileName || fileInput.split(/[/\\]/).pop())
         : (fileInput?.name || data.name || 'Dataset');
       const dsId = data.dataset_id || data.id || `ds_${Date.now()}`;
 
@@ -1020,15 +1026,15 @@ function AppContent() {
     if (window.electron?.openDirectoryDialog) {
       window.electron.openDirectoryDialog().then(dirPath => {
         if (dirPath) {
-          handleSubmitQuery(`reconcile folder "${dirPath}"`);
+          handleConnect(dirPath);
         }
       }).catch(err => {
         console.warn('Native openDirectory failed:', err);
       });
     } else {
-      const manualPath = window.prompt('Enter local folder path to reconcile (e.g. C:/data/monthly_reports):');
+      const manualPath = window.prompt('Enter local folder path to open or reconcile (e.g. C:/data/monthly_reports):');
       if (manualPath && manualPath.trim()) {
-        handleSubmitQuery(`reconcile folder "${manualPath.trim()}"`);
+        handleConnect(manualPath.trim());
       }
     }
   };

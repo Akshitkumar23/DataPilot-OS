@@ -1,3 +1,4 @@
+import { useState, useRef, useEffect } from 'react';
 import {
   Home, PlugZap, Eraser, Shuffle, BrainCircuit, BarChart3, LineChart,
   FolderOpen, Folder, Save, Code2, Database, Table, ChevronUp, ChevronDown
@@ -33,6 +34,21 @@ export default function Ribbon({
   isCollapsed,
   onToggleCollapse
 }) {
+  const [isOpenMenuOpen, setIsOpenMenuOpen] = useState(false);
+  const openMenuRef = useRef(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (openMenuRef.current && !openMenuRef.current.contains(e.target)) {
+        setIsOpenMenuOpen(false);
+      }
+    };
+    if (isOpenMenuOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isOpenMenuOpen]);
+
   return (
     <div className={`ribbon ${isCollapsed ? 'ribbon--collapsed' : ''}`} style={{
       height: isCollapsed ? 32 : 'var(--ribbon-h)',
@@ -71,16 +87,99 @@ export default function Ribbon({
       <div className="ribbon__actions">
         {!isCollapsed && (
           <>
-            <button className="btn btn--ghost btn--sm" onClick={onOpenFile} title="Open CSV / Excel / Parquet File (Ctrl+O)" style={{ color: 'var(--accent)', fontWeight: 700 }}>
-              <FolderOpen size={13} color="var(--accent)" />
-              <span className="ribbon-action-label">Open File</span>
-            </button>
-            {onOpenFolder && (
-              <button className="btn btn--ghost btn--sm" onClick={onOpenFolder} title="Open Local Folder / Directory (Reconciliation & Multi-file)" style={{ color: '#38bdf8', fontWeight: 600 }}>
-                <Folder size={13} color="#38bdf8" />
-                <span className="ribbon-action-label">Open Folder</span>
+            <div style={{ position: 'relative' }} ref={openMenuRef}>
+              <button
+                className="btn btn--ghost btn--sm"
+                onClick={() => setIsOpenMenuOpen(prev => !prev)}
+                title="Open Dataset File or Folder (Ctrl+O)"
+                style={{
+                  color: 'var(--accent)',
+                  fontWeight: 700,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  background: isOpenMenuOpen ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
+                  border: isOpenMenuOpen ? '1px solid rgba(52, 211, 153, 0.4)' : undefined
+                }}
+              >
+                <FolderOpen size={13} color="var(--accent)" />
+                <span className="ribbon-action-label">Open Data</span>
+                <ChevronDown size={11} style={{ transform: isOpenMenuOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s ease' }} />
               </button>
-            )}
+
+              {isOpenMenuOpen && (
+                <div style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 4px)',
+                  left: 0,
+                  background: '#0d131f',
+                  border: '1px solid #1e293b',
+                  borderRadius: 8,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+                  padding: 5,
+                  minWidth: 260,
+                  zIndex: 100,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2
+                }}>
+                  <button
+                    onClick={() => { setIsOpenMenuOpen(false); onOpenFile?.(); }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 9,
+                      padding: '8px 10px',
+                      background: 'transparent',
+                      border: 'none',
+                      borderRadius: 6,
+                      color: '#f8fafc',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      transition: 'background 0.12s ease'
+                    }}
+                    onMouseEnter={e => e.currentTarget.style.background = '#1e293b'}
+                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <FolderOpen size={16} color="#34d399" />
+                    <div>
+                      <div style={{ color: '#34d399', fontWeight: 700 }}>Choose Dataset File...</div>
+                      <div style={{ fontSize: 10, color: '#94a3b8', fontWeight: 400 }}>CSV, Excel (.xlsx), Parquet, JSON, SQLite</div>
+                    </div>
+                  </button>
+
+                  <button
+                    onClick={() => { setIsOpenMenuOpen(false); onOpenFolder?.(); }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 9,
+                      padding: '8px 10px',
+                      background: 'transparent',
+                      border: 'none',
+                      borderRadius: 6,
+                      color: '#f8fafc',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      transition: 'background 0.12s ease'
+                    }}
+                    onMouseEnter={e => e.currentTarget.style.background = '#1e293b'}
+                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Folder size={16} color="#38bdf8" />
+                    <div>
+                      <div style={{ color: '#38bdf8', fontWeight: 700 }}>Choose Folder / Directory...</div>
+                      <div style={{ fontSize: 10, color: '#94a3b8', fontWeight: 400 }}>Auto-detects data file or reconciles folder</div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <button className="btn btn--ghost btn--sm" onClick={onOpenDbModal} title="Connect to Database (SQL/Cloud)">
               <Database size={13} />
               <span className="ribbon-action-label">Database</span>

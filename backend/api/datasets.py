@@ -167,7 +167,7 @@ _SOURCE_AUTHORIZATION_TTL_SECONDS = 120
 
 
 def _resolve_dataset_file(file_path: str) -> str:
-    """Resolve an existing dataset path without reading its contents."""
+    """Resolve an existing dataset path or directory without reading its contents."""
     target_path = sanitize_dataset_path(file_path)
     candidates = [
         target_path,
@@ -178,16 +178,42 @@ def _resolve_dataset_file(file_path: str) -> str:
     ]
     candidates.extend(os.path.abspath(value) for value in tuple(candidates))
     candidates.extend(os.path.expanduser(value) for value in tuple(candidates))
+
+    # 1. Direct file matches
     for candidate in candidates:
         if os.path.isfile(candidate):
             return os.path.realpath(candidate)
+
+    # 2. Directory auto-detection: If user selected or provided a folder path, find data files inside
+    valid_exts = (".csv", ".tsv", ".xlsx", ".xls", ".parquet", ".pq", ".json", ".sqlite", ".db", ".feather", ".arrow")
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            try:
+                entries = sorted(os.listdir(candidate))
+                dir_files = [
+                    os.path.join(candidate, f) for f in entries
+                    if os.path.isfile(os.path.join(candidate, f)) and f.lower().endswith(valid_exts)
+                ]
+                if dir_files:
+                    return os.path.realpath(dir_files[0])
+                # Scan immediate subdirectories if root of folder has no tabular files
+                for root, _, files in os.walk(candidate):
+                    sub_files = sorted([
+                        os.path.join(root, f) for f in files
+                        if f.lower().endswith(valid_exts)
+                    ])
+                    if sub_files:
+                        return os.path.realpath(sub_files[0])
+            except Exception as scan_err:
+                logger.warning("Error scanning directory '%s': %s", candidate, scan_err)
+
     raise HTTPException(
         status_code=404,
         detail={
             "error": True,
             "error_code": "DATASET_NOT_FOUND",
-            "message": f"Dataset file not found: {file_path}",
-            "required_action": "Provide a valid file path to an existing dataset file.",
+            "message": f"Dataset file or data folder not found: {file_path}",
+            "required_action": "Provide a valid file path or a folder containing supported data files (.csv, .xlsx, .parquet, .json, .sqlite).",
         },
     )
 
@@ -202,7 +228,11 @@ def issue_source_authorization(file_path: str) -> Dict[str, str]:
         for key in expired:
             _source_authorizations.pop(key, None)
         _source_authorizations[token] = (os.path.normcase(canonical), now + _SOURCE_AUTHORIZATION_TTL_SECONDS)
-    return {"source_authorization": token, "safe_display_path": os.path.basename(canonical)}
+    return {
+        "source_authorization": token,
+        "safe_display_path": os.path.basename(canonical),
+        "resolved_file_path": canonical
+    }
 
 
 def _consume_source_authorization(token: Optional[str], canonical_path: str) -> None:
