@@ -260,3 +260,115 @@ def test_save_result_dataset_metadata():
     assert entry is not None
     assert entry.is_source_native is False
     assert entry.source_storage == "managed_upload"
+
+
+def test_utf16_le_and_be_csv_tsv_loading(tmp_path):
+    """Verify UTF-16 LE and UTF-16 BE files (with and without BOM) load without null-byte false positives."""
+    raw_csv = "id,name,amount\n101,Alpha,120.5\n102,Beta,340.0\n103,Gamma,99.9\n"
+    raw_tsv = "code\tdept\tsalary\nX1\tEng\t150000\nX2\tSales\t120000\n"
+
+    # 1. UTF-16 LE with BOM
+    f_utf16_le_bom = tmp_path / "data_utf16_le_bom.csv"
+    f_utf16_le_bom.write_bytes(raw_csv.encode("utf-16"))
+    df_le_bom, res_le_bom = dataset_loader.load(str(f_utf16_le_bom))
+    assert res_le_bom.success is True
+    assert len(df_le_bom) == 3
+    assert list(df_le_bom.columns) == ["id", "name", "amount"]
+    assert "utf-16" in res_le_bom.encoding.lower()
+
+    # 2. UTF-16 LE without BOM
+    f_utf16_le_nobom = tmp_path / "data_utf16_le_nobom.csv"
+    f_utf16_le_nobom.write_bytes(raw_csv.encode("utf-16-le"))
+    df_le_nobom, res_le_nobom = dataset_loader.load(str(f_utf16_le_nobom))
+    assert res_le_nobom.success is True
+    assert len(df_le_nobom) == 3
+    assert list(df_le_nobom.columns) == ["id", "name", "amount"]
+
+    # 3. UTF-16 BE with BOM
+    f_utf16_be_bom = tmp_path / "data_utf16_be_bom.csv"
+    f_utf16_be_bom.write_bytes(b"\xfe\xff" + raw_csv.encode("utf-16-be"))
+    df_be_bom, res_be_bom = dataset_loader.load(str(f_utf16_be_bom))
+    assert res_be_bom.success is True
+    assert len(df_be_bom) == 3
+    assert list(df_be_bom.columns) == ["id", "name", "amount"]
+
+    # 4. UTF-16 BE without BOM
+    f_utf16_be_nobom = tmp_path / "data_utf16_be_nobom.csv"
+    f_utf16_be_nobom.write_bytes(raw_csv.encode("utf-16-be"))
+    df_be_nobom, res_be_nobom = dataset_loader.load(str(f_utf16_be_nobom))
+    assert res_be_nobom.success is True
+    assert len(df_be_nobom) == 3
+    assert list(df_be_nobom.columns) == ["id", "name", "amount"]
+
+    # 5. UTF-16 TSV with delimiter sniffing
+    f_utf16_tsv = tmp_path / "data_utf16.tsv"
+    f_utf16_tsv.write_bytes(raw_tsv.encode("utf-16"))
+    df_tsv, res_tsv = dataset_loader.load(str(f_utf16_tsv))
+    assert res_tsv.success is True
+    assert len(df_tsv) == 2
+    assert list(df_tsv.columns) == ["code", "dept", "salary"]
+
+
+def test_content_aware_magic_byte_extension_mismatch(tmp_path):
+    """Verify magic byte detection correctly classifies files despite mismatched extensions."""
+    # 1. Parquet file disguised as .csv
+    pq_as_csv = tmp_path / "disguised_parquet.csv"
+    df_sample = pd.DataFrame({"sku": ["A1", "B2"], "qty": [10, 20]})
+    df_sample.to_parquet(pq_as_csv)
+
+    fmt = dataset_loader.detect_format(str(pq_as_csv))
+    assert fmt == "PARQUET"
+    df_loaded, res = dataset_loader.load(str(pq_as_csv))
+    assert res.success is True
+    assert res.format == "PARQUET"
+    assert len(df_loaded) == 2
+    assert any("mismatch" in w.lower() for w in res.warnings)
+
+    # 2. SQLite database disguised as .csv
+    import sqlite3
+    sqlite_as_csv = tmp_path / "disguised_sqlite.csv"
+    conn = sqlite3.connect(sqlite_as_csv)
+    conn.execute("CREATE TABLE metrics (metric_name TEXT, val REAL)")
+    conn.execute("INSERT INTO metrics VALUES ('cpu', 45.2), ('mem', 78.1)")
+    conn.commit()
+    conn.close()
+
+    fmt_sql = dataset_loader.detect_format(str(sqlite_as_csv))
+    assert fmt_sql == "SQLITE"
+    df_sql, res_sql = dataset_loader.load(str(sqlite_as_csv))
+    assert res_sql.success is True
+    assert res_sql.format == "SQLITE"
+    assert len(df_sql) == 2
+
+
+def test_unsupported_format_and_binary_rejection(tmp_path):
+    """Verify unknown binary files and executables are rejected with explicit UNSUPPORTED_FORMAT errors."""
+    # 1. Windows PE Executable named .csv (MZ header)
+    exe_as_csv = tmp_path / "trojan.csv"
+    exe_as_csv.write_bytes(b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00" + b"\x00" * 64)
+
+    with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
+        dataset_loader.detect_format(str(exe_as_csv))
+
+    df, res = dataset_loader.load(str(exe_as_csv))
+    assert df is None
+    assert res.success is False
+    assert "UNSUPPORTED_FORMAT" in res.error
+
+    # 2. PDF file named .csv (%PDF header)
+    pdf_as_csv = tmp_path / "invoice.csv"
+    pdf_as_csv.write_bytes(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+
+    with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
+        dataset_loader.detect_format(str(pdf_as_csv))
+
+    df_pdf, res_pdf = dataset_loader.load(str(pdf_as_csv))
+    assert df_pdf is None
+    assert res_pdf.success is False
+    assert "UNSUPPORTED_FORMAT" in res_pdf.error
+
+    # 3. File with unsupported extension (.exe, .pdf, .bin)
+    unknown_file = tmp_path / "application.exe"
+    unknown_file.write_bytes(b"MZ" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
+        dataset_loader.detect_format(str(unknown_file))

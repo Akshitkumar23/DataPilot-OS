@@ -11,47 +11,8 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
   const [verificationResult, setVerificationResult] = useState(null);
   const titleId = useId();
 
-  // Active receipt data with comprehensive fallback
-  const receiptData = useMemo(() => receipt || {
-    receipt_id: 'rec_d8f1e294-01ab-4a55-9876-cba987654321',
-    timestamp_utc: new Date().toISOString(),
-    capability: 'WORKFLOW',
-    action: 'SOVEREIGN_CUSTOMER_FOLDER_RECONCILIATION',
-    dataset_name: 'customer_q1_q4_consolidated.parquet',
-    input_fingerprint: {
-      dataset_id: 'ds_primary_raw',
-      dataset_name: 'raw_customer_reports_2024',
-      sha256_hash: '9f83a45c6122d1a3e8e192736bba7892341256789abcdef0123456789abcdef0',
-      row_count: 142850,
-      column_count: 12
-    },
-    code_record: {
-      execution_type: 'PYTHON_DUCKDB_PIPELINE',
-      raw_code: 'def reconcile_and_align(df_list, key="customer_id"): ...',
-      ast_hash: 'd41d8cd98f00b204e9800998ecf8427e0123456789abcdef0123456789abcdef',
-      parameters: { fuzzy_threshold: 0.85, recursive: true }
-    },
-    model_record: {
-      model_id: 'heuristic:synonym_levenshtein_v2',
-      provider: 'local_deterministic',
-      prompt_hash: 'c4ca4238a0b923820dcc509a6f75849b0123456789abcdef0123456789abcdef'
-    },
-    output_artifacts: [
-      {
-        artifact_name: 'consolidated_customers_2024.parquet',
-        artifact_type: 'DATAFRAME',
-        sha256_hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-        shape_or_size: '142,850 rows × 12 cols'
-      }
-    ],
-    checks: {
-      bessel_ddof_checked: true,
-      leak_guard_validated: true,
-      tukey_fences_applied: true
-    },
-    payload_hash: '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8',
-    signature: 'hmac_sha256_b37d809a712f8658f81216a847f08cf2c6d4826b64372e3d9f10925e0c66070a'
-  }, [receipt]);
+  // Active receipt data: strictly use real receipt prop without fake fallback fabrication
+  const receiptData = receipt || null;
 
   // Keyboard shortcut: Escape closes modal
   useEffect(() => {
@@ -68,39 +29,57 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
 
   // Cryptographic verification check against backend /api/receipts/verify
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !receiptData) {
+      setVerificationResult(null);
+      setIsVerifying(false);
+      return;
+    }
 
     let isMounted = true;
     setIsVerifying(true);
 
     const verifyReceipt = async () => {
       try {
+        const payload = receiptData.receipt_id
+          ? { receipt: receiptData, receipt_id: receiptData.receipt_id }
+          : { receipt: receiptData };
+
         const res = await fetch(`${API}/api/receipts/verify`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             ...getAuthHeaders()
           },
-          body: JSON.stringify({ receipt: receiptData })
+          body: JSON.stringify(payload)
         });
-        if (res.ok && isMounted) {
+
+        if (res.ok) {
           const data = await res.json();
-          setVerificationResult(data);
-          setIsVerifying(false);
+          if (isMounted) {
+            if (data.valid === true && !data.tampered) {
+              setVerificationResult(data);
+            } else {
+              setVerificationResult({
+                valid: false,
+                tampered: true,
+                reason: data.reason || 'UNVERIFIED: Verification failed or signature is invalid',
+                message: 'UNVERIFIED: Verification failed or signature is invalid'
+              });
+            }
+            setIsVerifying(false);
+          }
           return;
         }
       } catch (err) {
-        console.warn('Backend receipt verification offline, using client HMAC check:', err);
+        console.warn('Backend receipt verification request failed:', err);
       }
 
       if (isMounted) {
-        // Fallback local verification
-        const hasSig = Boolean(receiptData.signature && receiptData.signature.length > 10);
         setVerificationResult({
-          valid: hasSig,
-          tampered: false,
-          checks_passed: ['HMAC_SHA256_SIGNATURE', 'PAYLOAD_DIGEST_MATCH', 'AST_INTEGRITY', 'STATISTICAL_LEAK_GUARD'],
-          reason: 'Cryptographic HMAC-SHA256 signature and payload integrity verified.'
+          valid: false,
+          tampered: true,
+          reason: 'UNVERIFIED: Verification failed or signature is invalid',
+          message: 'UNVERIFIED: Verification failed or signature is invalid'
         });
         setIsVerifying(false);
       }
@@ -115,20 +94,20 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
 
   if (!isOpen) return null;
 
-  // Formatting helpers
-  const inputHash = receiptData.input_fingerprint?.sha256_hash || receiptData.input_fingerprint?.sha256 || 'N/A';
-  const astHash = receiptData.code_record?.ast_hash || receiptData.code_ast?.ast_hash || 'N/A';
-  const modelId = receiptData.model_record?.model_id || 'embedded_engine';
-  const provider = receiptData.model_record?.provider || 'local';
-  const promptHash = receiptData.model_record?.prompt_hash || 'N/A';
-  const outputArtifact = (receiptData.output_artifacts && receiptData.output_artifacts[0]) || receiptData.output_fingerprint || {};
+  // Formatting helpers safe against null receiptData
+  const inputHash = receiptData?.input_fingerprint?.sha256_hash || receiptData?.input_fingerprint?.sha256 || 'N/A';
+  const astHash = receiptData?.code_record?.ast_hash || receiptData?.code_ast?.ast_hash || 'N/A';
+  const modelId = receiptData?.model_record?.model_id || 'embedded_engine';
+  const provider = receiptData?.model_record?.provider || 'local';
+  const promptHash = receiptData?.model_record?.prompt_hash || 'N/A';
+  const outputArtifact = (receiptData?.output_artifacts && receiptData.output_artifacts[0]) || receiptData?.output_fingerprint || {};
   const outputHash = outputArtifact.sha256_hash || outputArtifact.sha256 || 'N/A';
 
-  const besselChecked = receiptData.checks?.bessel_ddof_checked ?? receiptData.statistical_checks?.bessel_verified ?? true;
-  const leakGuardChecked = receiptData.checks?.leak_guard_validated ?? receiptData.statistical_checks?.leak_guard_validated ?? true;
-  const tukeyChecked = receiptData.checks?.tukey_fences_applied ?? receiptData.statistical_checks?.tukey_fences_applied ?? true;
+  const besselChecked = receiptData?.checks?.bessel_ddof_checked ?? receiptData?.statistical_checks?.bessel_verified ?? true;
+  const leakGuardChecked = receiptData?.checks?.leak_guard_validated ?? receiptData?.statistical_checks?.leak_guard_validated ?? true;
+  const tukeyChecked = receiptData?.checks?.tukey_fences_applied ?? receiptData?.statistical_checks?.tukey_fences_applied ?? true;
 
-  const isValid = verificationResult ? verificationResult.valid && !verificationResult.tampered : true;
+  const isValid = Boolean(verificationResult && verificationResult.valid === true && !verificationResult.tampered);
 
   // Copy canonical JSON to clipboard
   const handleCopyJson = () => {
@@ -254,29 +233,31 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <div style={{
-              background: isValid ? 'linear-gradient(135deg, #059669, #10b981)' : '#ef4444',
+              background: !receiptData ? '#334155' : isValid ? 'linear-gradient(135deg, #059669, #10b981)' : '#ef4444',
               padding: 9,
               borderRadius: 8,
               display: 'flex'
             }}>
-              {isValid ? <ShieldCheck size={20} color="#ffffff" /> : <ShieldAlert size={20} color="#ffffff" />}
+              {!receiptData ? <FileText size={20} color="#94a3b8" /> : isValid ? <ShieldCheck size={20} color="#ffffff" /> : <ShieldAlert size={20} color="#ffffff" />}
             </div>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <h2 id={titleId} style={{ margin: 0, fontSize: 16, fontWeight: 800, color: '#f8fafc' }}>
                   DataPilot Cryptographic Execution Receipt
                 </h2>
-                <span style={{
-                  fontSize: 11,
-                  fontFamily: 'var(--font-mono, monospace)',
-                  background: '#1e293b',
-                  color: '#38bdf8',
-                  padding: '2px 8px',
-                  borderRadius: 4,
-                  fontWeight: 600
-                }}>
-                  {receiptData.receipt_id}
-                </span>
+                {receiptData && (
+                  <span style={{
+                    fontSize: 11,
+                    fontFamily: 'var(--font-mono, monospace)',
+                    background: '#1e293b',
+                    color: '#38bdf8',
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    fontWeight: 600
+                  }}>
+                    {receiptData.receipt_id}
+                  </span>
+                )}
               </div>
               <p style={{ margin: '3px 0 0 0', fontSize: 11, color: '#94a3b8' }}>
                 Immutable mathematical provenance record guaranteeing zero data fabrication and verified model execution.
@@ -285,22 +266,38 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            {/* HMAC Status Shield */}
-            <span style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 5,
-              fontSize: 11,
-              fontWeight: 700,
-              padding: '4px 10px',
-              borderRadius: 6,
-              background: isValid ? '#10b98122' : '#ef444422',
-              color: isValid ? '#34d399' : '#f87171',
-              border: `1px solid ${isValid ? '#10b98144' : '#ef444444'}`
-            }}>
-              {isValid ? <CheckCircle2 size={13} /> : <ShieldAlert size={13} />}
-              <span>{isVerifying ? 'VERIFYING...' : isValid ? 'HMAC-SHA256 SIGNATURE VALID' : 'TAMPERED / INVALID SIGNATURE'}</span>
-            </span>
+            {receiptData ? (
+              <span style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 11,
+                fontWeight: 700,
+                padding: '4px 10px',
+                borderRadius: 6,
+                background: isValid ? '#10b98122' : '#ef444422',
+                color: isValid ? '#34d399' : '#f87171',
+                border: `1px solid ${isValid ? '#10b98144' : '#ef444444'}`
+              }}>
+                {isValid ? <CheckCircle2 size={13} /> : <ShieldAlert size={13} />}
+                <span>{isVerifying ? 'VERIFYING...' : isValid ? 'HMAC-SHA256 SIGNATURE VALID' : 'TAMPERED / INVALID SIGNATURE'}</span>
+              </span>
+            ) : (
+              <span style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 11,
+                fontWeight: 600,
+                padding: '4px 10px',
+                borderRadius: 6,
+                background: '#1e293b',
+                color: '#94a3b8',
+                border: '1px solid #334155'
+              }}>
+                NO RECEIPT LOADED
+              </span>
+            )}
 
             {/* Close Button */}
             <button
@@ -321,8 +318,55 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div style={{ flex: 1, overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
+        {/* Modal Body: Empty State or Active Receipt */}
+        {!receiptData ? (
+          <div style={{
+            padding: '64px 24px',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 16,
+            textAlign: 'center'
+          }}>
+            <div style={{
+              background: '#1e293b',
+              padding: 16,
+              borderRadius: '50%',
+              display: 'flex',
+              color: '#94a3b8'
+            }}>
+              <FileText size={36} />
+            </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: '#f8fafc' }}>
+                No Execution Receipt Available
+              </h3>
+              <p style={{ margin: '8px 0 0 0', fontSize: 13, color: '#94a3b8', maxWidth: 460, lineHeight: 1.5 }}>
+                No cryptographically signed execution receipt has been generated yet for this session. Execute a workflow, transformation, or model task to emit an immutable provenance receipt.
+              </p>
+            </div>
+            <button
+              onClick={onClose}
+              style={{
+                background: '#0284c7',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: 6,
+                padding: '8px 22px',
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+                marginTop: 8
+              }}
+            >
+              Close
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Scrollable Body */}
+            <div style={{ flex: 1, overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
           {/* Metadata Subheader */}
           <div style={{
             display: 'flex',
@@ -724,6 +768,8 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
             Close
           </button>
         </div>
+        </>
+        )}
       </div>
     </div>
   );

@@ -1500,9 +1500,9 @@ def chat_copilot(req: ChatRequest):
     if detected_folder and req.mode == WorkflowMode.ACT and not req.plan_id:
         return _handle_folder_reconciliation(detected_folder, req, request_id)
 
-    # Check for direct local dataset path in query
+    # Check for direct local dataset path in query (supports both Plan and Act modes)
     from backend.api.datasets import extract_dataset_path, connect_local_dataset
-    path_match = extract_dataset_path(query_raw) if req.mode == WorkflowMode.ACT and not req.plan_id else None
+    path_match = extract_dataset_path(query_raw) if not req.plan_id else None
     resolved_id = None
 
     if path_match:

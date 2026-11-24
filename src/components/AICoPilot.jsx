@@ -1846,6 +1846,44 @@ export default function AICoPilot({
             );
           })}
         </div>
+        <button
+          type="button"
+          onClick={async () => {
+            if (typeof window !== 'undefined' && window.electron?.openFile) {
+              try {
+                const res = await window.electron.openFile();
+                if (res && res.length > 0) {
+                  const selectedPath = res[0];
+                  setInputPrompt(prev => prev ? `${prev} ${selectedPath}` : `Analyze ${selectedPath}`);
+                }
+              } catch (err) {
+                console.warn('Native openFile failed:', err);
+              }
+            } else {
+              const manualPath = window.prompt('Enter or paste local dataset file path (e.g. C:/data/sales.csv):');
+              if (manualPath && manualPath.trim()) {
+                setInputPrompt(prev => prev ? `${prev} ${manualPath.trim()}` : `Analyze ${manualPath.trim()}`);
+              }
+            }
+          }}
+          title="Select local file path (Zero-upload, in-place access)"
+          style={{
+            border: '1px solid #23352b',
+            borderRadius: 16,
+            padding: '6px 10px',
+            background: '#121c17',
+            color: '#6ee7b7',
+            cursor: 'pointer',
+            fontSize: 11,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            flexShrink: 0
+          }}
+        >
+          📁 Browse Path
+        </button>
         <input
           type="text"
           value={inputPrompt}

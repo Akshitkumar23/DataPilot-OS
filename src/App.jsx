@@ -73,6 +73,7 @@ function AppContent() {
   const [isDbModalOpen, setIsDbModalOpen] = useState(false);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState(null);
+  const [systemMemory, setSystemMemory] = useState(null);
 
   const handleOpenReceiptModal = (receiptData = null) => {
     setActiveReceipt(receiptData);
@@ -228,6 +229,44 @@ function AppContent() {
       if (timerId) clearTimeout(timerId);
     };
   }, [workflowDispatch, backendLifecycle]);
+
+  // Out-of-core streaming physical RAM telemetry polling (every 7 seconds)
+  useEffect(() => {
+    let isMounted = true;
+    let timerId = null;
+
+    const pollMemoryStatus = async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch(`${API}/api/streaming/memory`, { headers });
+        if (res.ok) {
+          const data = await res.json();
+          if (isMounted) {
+            setSystemMemory(data);
+          }
+        } else {
+          if (isMounted) {
+            setSystemMemory(null);
+          }
+        }
+      } catch {
+        if (isMounted) {
+          setSystemMemory(null);
+        }
+      } finally {
+        if (isMounted) {
+          timerId = setTimeout(pollMemoryStatus, 7000);
+        }
+      }
+    };
+
+    pollMemoryStatus();
+
+    return () => {
+      isMounted = false;
+      if (timerId) clearTimeout(timerId);
+    };
+  }, []);
 
   // Fetch Table Preview Data
   const fetchTableData = useCallback(async (datasetId = null) => {
@@ -640,6 +679,26 @@ function AppContent() {
       filters: datasetState?.activeFilters || []
     };
 
+    let sourceAuth = structuredPayload?.source_authorization || null;
+    if (!sourceAuth && typeof query === 'string') {
+      const pathMatch = query.match(/(?:[A-Za-z]:[\\/]|(?:\.\.?|\~)[\\/])(?:[^:*?"<>|\r\n]+)/);
+      if (pathMatch) {
+        try {
+          const authRes = await fetch(`${API}/api/datasets/authorize-source`, {
+            method: 'POST',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ file_path: pathMatch[0].trim() })
+          });
+          if (authRes.ok) {
+            const authData = await authRes.json();
+            sourceAuth = authData.source_authorization;
+          }
+        } catch (err) {
+          console.warn('Auto source authorization failed:', err);
+        }
+      }
+    }
+
     try {
       const res = await fetch(`${API}/api/chat`, {
         method: 'POST',
@@ -647,6 +706,7 @@ function AppContent() {
         body: JSON.stringify({
           query,
           mode,
+          ...(sourceAuth ? { source_authorization: sourceAuth } : {}),
           ...(structuredPayload?.plan_id ? { plan_id: structuredPayload.plan_id } : {}),
           ...(structuredPayload?.plan_version ? { plan_version: structuredPayload.plan_version } : {}),
           ...(structuredPayload?.approval ? { approval: true } : {}),
@@ -1662,6 +1722,10 @@ function AppContent() {
         colCount={schema ? (Array.isArray(schema) ? schema.length : Object.keys(schema).length) : 0}
         dirtyCount={0}
         activeModule={activeModule}
+        memoryUsedBytes={systemMemory?.used_bytes ?? null}
+        memoryTotalBytes={systemMemory?.total_bytes ?? null}
+        streamingActive={systemMemory?.recommended_mode === 'streaming' || Boolean(systemMemory?.pressure_detected)}
+        spillingActive={false}
       />
 
       {/* Modals */}

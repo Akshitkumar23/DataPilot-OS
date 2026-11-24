@@ -65,19 +65,19 @@ MONTH_MAP = {
     "dec": "12", "december": "12",
 }
 
-# Domain dictionary of business synonym clusters for schema alignment
+# Domain dictionary of canonical cross-domain synonym clusters for schema alignment
 BUSINESS_SYNONYM_CLUSTERS: Dict[str, Set[str]] = {
     "customer_id": {
         "cust_id", "customer_id", "customer_number", "cust_no", "cust_num",
         "client_id", "account_id", "acct_num", "acct_id", "cid", "user_id",
     },
     "transaction_date": {
-        "date", "txn_date", "transaction_date", "order_date", "invoice_date",
-        "timestamp", "tx_date", "payment_date", "event_date", "created_at",
+        "date", "txn_date", "transaction_date", "order_date",
+        "timestamp", "tx_date", "event_date", "created_at",
     },
     "amount": {
-        "amount", "txn_amt", "transaction_amount", "total", "total_amount", "sales", "revenue",
-        "price", "amt", "order_amount", "subtotal", "gross_amount", "net_amount",
+        "amount", "txn_amt", "transaction_amount", "total", "total_amount",
+        "amt", "order_amount",
     },
     "customer_name": {
         "cust_name", "customer_name", "client_name", "account_name",
@@ -89,7 +89,6 @@ BUSINESS_SYNONYM_CLUSTERS: Dict[str, Set[str]] = {
     },
     "status": {
         "status", "order_status", "txn_status", "state", "stage",
-        "payment_status", "delivery_status",
     },
 }
 
@@ -162,6 +161,7 @@ class ColumnSynonymMapping(BaseModel):
     source_file: str
     match_confidence: float
     strategy: str  # "EXACT" | "NORMALIZED" | "SYNONYM_DICT" | "LEVENSHTEIN"
+    requires_confirmation: bool = False
 
 
 class TypeResolution(BaseModel):
@@ -183,6 +183,7 @@ class SchemaAlignmentReport(BaseModel):
     synonym_mappings: List[ColumnSynonymMapping]
     type_resolutions: List[TypeResolution]
     missing_fields_by_file: Dict[str, List[str]]
+    ambiguous_mappings: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class DriftAnalysisResult(BaseModel):
@@ -214,6 +215,8 @@ class FolderReconciliationResult(BaseModel):
     master_dataset_path: Optional[str] = None
     receipt_id: Optional[str] = None
     receipt_signature: Optional[str] = None
+    warnings: List[str] = Field(default_factory=list)
+    clarification_requests: List[Dict[str, Any]] = Field(default_factory=list)
 
     def model_post_init(self, __context: Any) -> None:
         if self.master_dataset_shape is None:
@@ -253,6 +256,8 @@ class FolderReconciliationResult(BaseModel):
             "synonym_mappings": [m.model_dump() for m in self.schema_report.synonym_mappings] if self.schema_report else [],
             "receipt_id": self.receipt_id,
             "receipt_signature": self.receipt_signature,
+            "warnings": self.warnings,
+            "clarification_requests": self.clarification_requests,
         }
 
 
@@ -261,6 +266,96 @@ class FolderScanner:
     Recursively scans folders for tabular data files, extracts chronological periods,
     and computes SHA-256 fingerprints.
     """
+
+    @staticmethod
+    def detect_utf16_encoding(sample: bytes) -> Optional[str]:
+        """
+        Detects whether sample bytes represent UTF-16 LE or UTF-16 BE text,
+        handling both BOM (Byte Order Mark) and BOM-less UTF-16 text.
+        Returns 'utf-16-le', 'utf-16-be', or 'utf-16' if valid, else None.
+        """
+        if len(sample) < 2:
+            return None
+        if sample.startswith(b"\xff\xfe") or sample.startswith(b"\xfe\xff"):
+            return "utf-16"
+
+        even_len = (len(sample) // 2) * 2
+        if even_len < 4:
+            return None
+        aligned = sample[:even_len]
+
+        even_bytes = aligned[0::2]
+        odd_bytes = aligned[1::2]
+        null_ratio_odd = odd_bytes.count(0) / len(odd_bytes)
+        printable_even = sum(1 for b in even_bytes if 0x20 <= b <= 0x7E or b in (0x09, 0x0A, 0x0D)) / len(even_bytes)
+        if null_ratio_odd >= 0.50 and printable_even >= 0.50:
+            try:
+                decoded = aligned.decode("utf-16-le")
+                if any(c in decoded for c in (",", "\t", ";", "|", "\n", "\r")):
+                    return "utf-16-le"
+            except UnicodeDecodeError:
+                pass
+
+        null_ratio_even = even_bytes.count(0) / len(even_bytes)
+        printable_odd = sum(1 for b in odd_bytes if 0x20 <= b <= 0x7E or b in (0x09, 0x0A, 0x0D)) / len(odd_bytes)
+        if null_ratio_even >= 0.50 and printable_odd >= 0.50:
+            try:
+                decoded = aligned.decode("utf-16-be")
+                if any(c in decoded for c in (",", "\t", ";", "|", "\n", "\r")):
+                    return "utf-16-be"
+            except UnicodeDecodeError:
+                pass
+
+        return None
+
+    @classmethod
+    def derive_year_from_dataframe(cls, df: Optional[pd.DataFrame]) -> Optional[int]:
+        """
+        Derives reference year from row-level date/time columns or metadata.
+        Returns the year as integer if consistently identifiable, else None.
+        """
+        if df is None or df.empty:
+            return None
+
+        # Check explicit year columns
+        for col in df.columns:
+            c_norm = str(col).lower().strip()
+            if c_norm in ("year", "yr", "fiscal_year", "fy"):
+                try:
+                    num_series = pd.to_numeric(df[col], errors="coerce").dropna()
+                    if not num_series.empty:
+                        years = [int(y) for y in num_series if 1990 <= int(y) <= 2100]
+                        if years:
+                            from collections import Counter
+                            top_year, count = Counter(years).most_common(1)[0]
+                            if count / len(years) >= 0.70:
+                                return top_year
+                except Exception:
+                    pass
+
+        # Check date/timestamp columns
+        date_candidates = []
+        for col in df.columns:
+            c_norm = str(col).lower().strip()
+            if any(term in c_norm for term in ("date", "time", "timestamp", "created_at", "dt", "period")):
+                date_candidates.append(col)
+            elif pd.api.types.is_datetime64_any_dtype(df[col]):
+                date_candidates.append(col)
+
+        for col in date_candidates:
+            try:
+                dt_series = pd.to_datetime(df[col], errors="coerce").dropna()
+                if not dt_series.empty:
+                    years = [int(y) for y in dt_series.dt.year if 1990 <= int(y) <= 2100]
+                    if years:
+                        from collections import Counter
+                        top_year, count = Counter(years).most_common(1)[0]
+                        if count / len(years) >= 0.70:
+                            return top_year
+            except Exception:
+                pass
+
+        return None
 
     @staticmethod
     def compute_sha256(file_path: str) -> str:
@@ -272,7 +367,7 @@ class FolderScanner:
         return hasher.hexdigest()
 
     @classmethod
-    def infer_period(cls, text: str) -> Optional[str]:
+    def infer_period(cls, text: str, df: Optional[pd.DataFrame] = None) -> Optional[str]:
         """
         Extract chronological period from file name or directory name.
         Supports:
@@ -281,6 +376,7 @@ class FolderScanner:
           - Quarters: 2024Q1, 2024-Q1, Q1_2024
           - Fiscal Periods: FY24_P1, FY2024-P01, FY24P03
           - Year-only: 2024
+          - Standalone Month / Quarter without year: resolves from row timestamps or returns AMBIGUOUS_PERIOD:MM/Q#
         """
         clean_text = text.strip()
 
@@ -340,16 +436,24 @@ class FolderScanner:
             full_year = f"20{y_str}" if len(y_str) == 2 else y_str
             return f"{full_year}-{month_num}"
 
-        # 8. Standalone month name: january_sales, february, march -> default to 2024-MM
+        # 8. Standalone month name: january_sales, february, march
         m_alone = re.search(r"(?:^|[\W_])(" + month_names + r")(?:[\W_]|$)", clean_text, re.IGNORECASE)
         if m_alone:
             m_str = m_alone.group(1).lower()
-            return f"2024-{MONTH_MAP[m_str]}"
+            month_num = MONTH_MAP[m_str]
+            derived_year = cls.derive_year_from_dataframe(df) if df is not None else None
+            if derived_year:
+                return f"{derived_year}-{month_num}"
+            return f"AMBIGUOUS_PERIOD:{m_str.upper()}"
 
-        # 9. Standalone quarter without year: Q1, Q2, Q3, Q4 -> default to 2024-Q#
+        # 9. Standalone quarter without year: Q1, Q2, Q3, Q4
         q_alone = re.search(r"(?:^|[\W_])[Qq]([1-4])(?:[\W_]|$)", clean_text)
         if q_alone:
-            return f"2024-Q{q_alone.group(1)}"
+            q_num = q_alone.group(1)
+            derived_year = cls.derive_year_from_dataframe(df) if df is not None else None
+            if derived_year:
+                return f"{derived_year}-Q{q_num}"
+            return f"AMBIGUOUS_PERIOD:Q{q_num}"
 
         # 10. Year-only: 2024
         y_match = re.search(r"(?:^|[\W_])(20\d{2})(?:[\W_]|$)", clean_text)
@@ -357,6 +461,9 @@ class FolderScanner:
             return y_match.group(1)
 
         return None
+
+    # Alias for canonical naming
+    infer_period_from_name = infer_period
 
     @classmethod
     def scan_directory(cls, folder_path: str, recursive: bool = True) -> List[DiscoveredFile]:
@@ -443,7 +550,7 @@ class MultiFormatFileLoader:
     Tags loaded DataFrames with provenance tracking columns.
     """
 
-    SUPPORTED_ENCODINGS = ["utf-8", "utf-8-sig", "latin1", "cp1252"]
+    SUPPORTED_ENCODINGS = ["utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "latin1", "cp1252"]
 
     @classmethod
     def load_file(cls, file_info: DiscoveredFile) -> Tuple[pd.DataFrame, FileIngestResult]:
@@ -463,6 +570,17 @@ class MultiFormatFileLoader:
                 df = cls._load_parquet(file_info)
             else:
                 raise ValueError(f"Unsupported file format: {file_info.file_format}")
+
+            # If inferred period was ambiguous, check if row timestamps can resolve the year
+            if file_info.inferred_period and "AMBIGUOUS" in file_info.inferred_period:
+                resolved_year = FolderScanner.derive_year_from_dataframe(df)
+                if resolved_year:
+                    amb_tag = file_info.inferred_period.split(":", 1)[1] if ":" in file_info.inferred_period else ""
+                    if amb_tag.startswith("Q"):
+                        file_info.inferred_period = f"{resolved_year}-{amb_tag}"
+                    elif amb_tag.lower() in MONTH_MAP:
+                        file_info.inferred_period = f"{resolved_year}-{MONTH_MAP[amb_tag.lower()]}"
+                    logger.info(f"Resolved ambiguous period for {file_info.file_name} to {file_info.inferred_period} using dataframe timestamps.")
 
             # Append provenance tracking columns
             df["_datapilot_source_file"] = file_info.file_name
@@ -501,13 +619,17 @@ class MultiFormatFileLoader:
     def _load_delimited(cls, file_info: DiscoveredFile) -> pd.DataFrame:
         """Loads delimited CSV/TSV with delimiter sniffing, null byte checks, and encoding fallback."""
         # Check for binary corruption / null bytes
+        utf16_enc = None
         with open(file_info.file_path, "rb") as bf:
             sample_bytes = bf.read(4096)
             if b"\x00" in sample_bytes:
-                raise ValueError(
-                    f"Binary null bytes detected in delimited text file: {file_info.file_name} is corrupted or not text."
-                )
+                utf16_enc = FolderScanner.detect_utf16_encoding(sample_bytes)
+                if not utf16_enc:
+                    raise ValueError(
+                        f"Binary null bytes detected in delimited text file: {file_info.file_name} is corrupted or not text."
+                    )
 
+        enc_list = [utf16_enc, "utf-16", "utf-16-le", "utf-16-be"] if utf16_enc else cls.SUPPORTED_ENCODINGS
         last_exception = None
 
         for encoding in cls.SUPPORTED_ENCODINGS:
@@ -517,6 +639,7 @@ class MultiFormatFileLoader:
                     df = pd.read_csv(file_info.file_path, sep="\t", encoding=encoding)
                     if df.empty or len(df.columns) == 0:
                         raise ValueError(f"File contains 0 valid data rows: {file_info.file_name}")
+                    df.columns = [str(c).lstrip('\ufeff') for c in df.columns]
                     return df
 
                 # Sniff delimiter from first 8KB
@@ -543,6 +666,7 @@ class MultiFormatFileLoader:
                 df = pd.read_csv(file_info.file_path, sep=delimiter, encoding=encoding)
                 if df.empty or len(df.columns) == 0:
                     raise ValueError(f"Delimited text file contains 0 valid data rows: {file_info.file_name}")
+                df.columns = [str(c).lstrip('\ufeff') for c in df.columns]
                 return df
             except Exception as e:
                 last_exception = e
@@ -589,10 +713,13 @@ class SchemaAlignmentEngine:
         cls,
         source_col: str,
         existing_canonical: List[str],
+        source_dtype: Optional[str] = None,
+        canonical_type_map: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[str, float, str]:
         """
         Attempts to match a source column to an existing canonical name or known business cluster.
         Returns: (canonical_name, confidence, strategy)
+        Enforces high confidence thresholds (>= 0.90) and prevents silent consolidation of ambiguous columns.
         """
         norm_source = cls.normalize_header(source_col)
 
@@ -612,20 +739,20 @@ class SchemaAlignmentEngine:
                 # If an existing canonical column already represents this cluster, reuse it
                 for canon in existing_canonical:
                     if cls.normalize_header(canon) in synonyms or canon == cluster_canonical:
-                        return canon, 1.0, "SYNONYM_DICT"
-                return cluster_canonical, 1.0, "SYNONYM_DICT"
+                        return canon, 0.95, "SYNONYM_DICT"
+                return cluster_canonical, 0.95, "SYNONYM_DICT"
 
-        # 4. Suffix/Prefix stripped match
+        # 4. Suffix/Prefix stripped match (high threshold >= 0.90)
         stripped = re.sub(r"^(id_|num_|cust_|customer_)", "", norm_source)
         stripped = re.sub(r"(_id|_number|_num|_amt|_amount|_date|_name)$", "", stripped)
-        if stripped:
+        if stripped and len(stripped) >= 3:
             for canon in existing_canonical:
                 canon_stripped = re.sub(r"^(id_|num_|cust_|customer_)", "", cls.normalize_header(canon))
                 canon_stripped = re.sub(r"(_id|_number|_num|_amt|_amount|_date|_name)$", "", canon_stripped)
                 if stripped == canon_stripped and len(stripped) >= 3:
                     return canon, 0.90, "NORMALIZED"
 
-        # 5. Levenshtein distance match against existing canonicals (threshold >= 0.85)
+        # 5. Levenshtein distance match against existing canonicals (threshold >= 0.90)
         best_canon = None
         best_sim = 0.0
         for canon in existing_canonical:
@@ -634,8 +761,13 @@ class SchemaAlignmentEngine:
                 best_sim = sim
                 best_canon = canon
 
-        if best_canon and best_sim >= 0.85:
-            return best_canon, best_sim, "LEVENSHTEIN"
+        if best_canon:
+            if best_sim >= 0.90:
+                return best_canon, best_sim, "LEVENSHTEIN"
+            elif best_sim >= 0.70:
+                # Ambiguous: do NOT silently merge into best_canon!
+                # Keep separate as its own canonical column and flag for user confirmation.
+                return norm_source or source_col, best_sim, f"AMBIGUOUS_LEVENSHTEIN(near '{best_canon}')"
 
         # 6. Default to normalized source column as a new canonical
         return norm_source or source_col, 1.0, "EXACT"
@@ -652,6 +784,7 @@ class SchemaAlignmentEngine:
         canonical_columns: List[str] = []
         synonym_mappings: List[ColumnSynonymMapping] = []
         file_mapped_canonical: Dict[str, Set[str]] = {f: set() for f in dataframes_by_file}
+        ambiguous_mappings: List[Dict[str, Any]] = []
 
         # Track types for each canonical column: canonical -> {source_file: dtype_str}
         canonical_type_map: Dict[str, Dict[str, str]] = {}
@@ -663,10 +796,15 @@ class SchemaAlignmentEngine:
                 if str(raw_col).startswith("_datapilot_"):
                     continue
 
+                col_dtype = str(df[raw_col].dtype)
                 canonical_name, confidence, strategy = cls.find_synonym_match(
                     str(raw_col),
                     canonical_columns,
+                    source_dtype=col_dtype,
+                    canonical_type_map=canonical_type_map,
                 )
+
+                req_conf = (confidence < 0.90 and strategy != "EXACT") or "AMBIGUOUS" in strategy
 
                 if canonical_name not in canonical_columns:
                     canonical_columns.append(canonical_name)
@@ -677,13 +815,23 @@ class SchemaAlignmentEngine:
                     source_file=file_name,
                     match_confidence=confidence,
                     strategy=strategy,
+                    requires_confirmation=req_conf,
                 )
                 synonym_mappings.append(mapping)
                 file_mapped_canonical[file_name].add(canonical_name)
 
+                if req_conf:
+                    ambiguous_mappings.append({
+                        "file_name": file_name,
+                        "source_column": str(raw_col),
+                        "assigned_canonical": canonical_name,
+                        "strategy": strategy,
+                        "match_confidence": confidence,
+                    })
+
                 if canonical_name not in canonical_type_map:
                     canonical_type_map[canonical_name] = {}
-                canonical_type_map[canonical_name][file_name] = str(df[raw_col].dtype)
+                canonical_type_map[canonical_name][file_name] = col_dtype
 
         # 2. Determine missing fields per file
         missing_fields_by_file: Dict[str, List[str]] = {}
@@ -713,6 +861,7 @@ class SchemaAlignmentEngine:
             synonym_mappings=synonym_mappings,
             type_resolutions=type_resolutions,
             missing_fields_by_file=missing_fields_by_file,
+            ambiguous_mappings=ambiguous_mappings,
         )
 
     @classmethod
@@ -835,7 +984,7 @@ class CrossFileDriftDetector:
         Detects missing sequential periods from a list of period strings.
         Supports YYYY-MM, YYYY-Q#, and FYYYYY-P## patterns.
         """
-        valid_periods = [p for p in periods if p and p != "UNKNOWN"]
+        valid_periods = [p for p in periods if p and p != "UNKNOWN" and not p.startswith("AMBIGUOUS_")]
         if len(valid_periods) < 2:
             return []
 
@@ -1092,7 +1241,7 @@ class CrossFileDriftDetector:
             period_dfs.append((period, df))
 
         # Sort chronologically
-        period_dfs.sort(key=lambda x: (0 if x[0] != "UNKNOWN" else 1, x[0]))
+        period_dfs.sort(key=lambda x: (0 if x[0] != "UNKNOWN" and not x[0].startswith("AMBIGUOUS_") else 1, x[0]))
 
         periods = [p for p, _ in period_dfs]
         period_volumes = [(p, len(df)) for p, df in period_dfs]
@@ -2048,6 +2197,27 @@ class CustomerFolderReconciler:
             except Exception as e:
                 logger.warning(f"Could not export consolidated master dataset: {e}")
 
+        # Collect warnings and clarification requests
+        warnings: List[str] = []
+        clarification_requests: List[Dict[str, Any]] = []
+
+        for df_file in discovered_files:
+            if df_file.inferred_period and "AMBIGUOUS" in df_file.inferred_period:
+                clarification_requests.append({
+                    "file_name": df_file.file_name,
+                    "ambiguous_period": df_file.inferred_period,
+                    "reason": "Filename contains month/quarter without year, and row timestamps could not resolve year.",
+                    "action_required": "Please specify the reference year for this period.",
+                })
+                warnings.append(
+                    f"File '{df_file.file_name}' has ambiguous period '{df_file.inferred_period}' requiring year clarification."
+                )
+
+        if schema_report.ambiguous_mappings:
+            warnings.append(
+                f"Schema alignment detected {len(schema_report.ambiguous_mappings)} ambiguous column mappings requiring confirmation."
+            )
+
         reconciliation_result = FolderReconciliationResult(
             workflow_id=workflow_id,
             status=status,
@@ -2060,6 +2230,8 @@ class CustomerFolderReconciler:
             master_column_count=len(master_df.columns),
             master_dataset_shape=(len(master_df), len(master_df.columns)),
             master_dataset_path=master_path,
+            warnings=warnings,
+            clarification_requests=clarification_requests,
         )
 
         # Generate cryptographic execution receipt

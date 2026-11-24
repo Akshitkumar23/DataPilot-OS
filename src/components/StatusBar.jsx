@@ -7,8 +7,8 @@ export default function StatusBar({
   colCount,
   dirtyCount = 0,
   activeModule,
-  memoryUsedBytes = 1.2 * 1024 * 1024 * 1024,
-  memoryTotalBytes = 16 * 1024 * 1024 * 1024,
+  memoryUsedBytes = null,
+  memoryTotalBytes = null,
   streamingActive = false,
   spillingActive = false,
   isAirGapped = true,
@@ -16,23 +16,35 @@ export default function StatusBar({
   const connected = connectionStatus === 'connected';
 
   // Dynamic Engine Memory footprint calculation & 3-tier pressure status
-  const usedGB = (memoryUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
-  const totalGB = (memoryTotalBytes / (1024 * 1024 * 1024)).toFixed(1);
-  const ratio = memoryTotalBytes > 0 ? (memoryUsedBytes / memoryTotalBytes) : 0;
-  const percent = Math.round(ratio * 100);
+  const isMemoryAvailable = typeof memoryUsedBytes === 'number' &&
+    typeof memoryTotalBytes === 'number' &&
+    memoryTotalBytes > 0 &&
+    !isNaN(memoryUsedBytes) &&
+    !isNaN(memoryTotalBytes);
 
-  let memoryColor = '#10b981';
-  let memoryLabel = `RAM: ${usedGB} GB / ${totalGB} GB`;
-  let memoryStatusTitle = `Engine Memory: ${percent}% used. Safe operating threshold (<40%).`;
+  let memoryColor = '#94a3b8';
+  let memoryLabel = 'RAM: Unavailable';
+  let memoryStatusTitle = 'Host memory telemetry unavailable (backend offline or disconnected).';
 
-  if (spillingActive || ratio > 0.7) {
-    memoryColor = '#ef4444';
-    memoryLabel = `RAM: ${usedGB} GB (Disk Spilling)`;
-    memoryStatusTitle = `Critical Memory Pressure (${percent}%): DuckDB spilling to disk scratch storage.`;
-  } else if (streamingActive || ratio >= 0.4) {
-    memoryColor = '#f59e0b';
-    memoryLabel = `RAM: ${usedGB} GB (DuckDB Streaming)`;
-    memoryStatusTitle = `Active Streaming Mode (${percent}%): Out-of-core DuckDB streaming active.`;
+  if (isMemoryAvailable) {
+    const usedGB = (memoryUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
+    const totalGB = (memoryTotalBytes / (1024 * 1024 * 1024)).toFixed(1);
+    const ratio = memoryTotalBytes > 0 ? (memoryUsedBytes / memoryTotalBytes) : 0;
+    const percent = Math.round(ratio * 100);
+
+    memoryColor = '#10b981';
+    memoryLabel = `RAM: ${usedGB} GB / ${totalGB} GB`;
+    memoryStatusTitle = `Engine Memory: ${percent}% used. Safe operating threshold (<40%).`;
+
+    if (spillingActive || ratio > 0.7) {
+      memoryColor = '#ef4444';
+      memoryLabel = `RAM: ${usedGB} GB (Disk Spilling)`;
+      memoryStatusTitle = `Critical Memory Pressure (${percent}%): DuckDB spilling to disk scratch storage.`;
+    } else if (streamingActive || ratio >= 0.4) {
+      memoryColor = '#f59e0b';
+      memoryLabel = `RAM: ${usedGB} GB (DuckDB Streaming)`;
+      memoryStatusTitle = `Active Streaming Mode (${percent}%): Out-of-core DuckDB streaming active.`;
+    }
   }
 
   return (

@@ -1,10 +1,10 @@
 # DataPilot OS — GSD Execution State
 
 ## Current Position
-- **Milestone:** Enterprise Sovereign Workstation (Closing VC Gaps)
-- **Active Phase:** Phase 18 — Generic Data-Science Investigation Engine
-- **Status:** Phase 17 COMPLETED; Phase 18 atomic plans checked and ready for execution.
-- **Verification Evidence:** Phase 17 final acceptance 153 passed, 10 skipped; Vite build passed (1,809 modules); 12/12 truths verified; final review verdict Ship.
+- **Milestone:** Enterprise Sovereign Workstation (Autonomous Data Scientist)
+- **Active Phase:** Phase 18 COMPLETED; Phase 19/20 Active (Safe In-Place Execution & Lean Consolidation)
+- **Status:** Phase 18 atomic transitions and durable evidence payload remediations verified (72/72 tests passed).
+- **Verification Evidence:** Phase 18 suite 72 passed, 0 failed; Vite build passed (1,809 modules); zero mock bypasses; transition ledger and hash-verified evidence artifacts active.
 
 ---
 
@@ -20,7 +20,10 @@
 - [x] Phase 15: Adversarial Real-World Verification & Black-Box Test Suite (34 tests passed)
 - [x] Phase 16: Unified Plan/Act Investigation Workflow (45-test verifier suite; 8/8 must-haves)
 - [x] Phase 17: Unified Durable Agent Runtime (153 passed, 10 skipped; 12/12 acceptance truths)
-- [ ] Phase 18–23: Generic DS loop, safe workspace/desktop autonomy, lean consolidation, evaluation, and fine-tuning gate
+- [x] Phase 18: Generic Reversible 14-Stage DS Investigation Lifecycle Engine (72 passed; transition ledger & retrievable evidence certified)
+- [ ] Phase 19: Safe Autonomous Workspace Execution & In-Place Local Path Investigation
+- [ ] Phase 20: Lean UI & Backend Consolidation (Purging 7,800+ lines of dead unrendered components)
+- [ ] Phase 21–23: Desktop broker, cross-industry benchmarks, evaluation-driven local LLM fine-tuning gate
 
 ---
 

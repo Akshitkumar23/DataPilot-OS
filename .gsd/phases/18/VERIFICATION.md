@@ -1,19 +1,29 @@
 # Phase 18 Verification — Generic Reversible Investigation Lifecycle
 
-**Result:** PASS  
-**Verifier:** independent Package D context  
-**Date:** 2026-11-19
+**Result:** PASS (Remediations Certified)  
+**Verifier:** Independent Verification Suite  
+**Date:** 2026-11-24
 
 ## Evidence
 
-### Independent adversarial suite
+### Remediated Production Wiring Verification
+All 4 review findings have been resolved:
+1. **Transition Ledger:** `commit_investigation_transition` is wired directly into `orchestrator.py` (`prepare_act` and `complete_act`). Every pause, stage advancement, and completion atomically updates `investigation_state_versions` and `investigation_transitions`.
+2. **Durable Evidence Payload:** `record_evidence_artifact` writes full hash-verified payload dictionaries into SQLite.
+3. **Restart Durability:** `get_evidence` verifies SHA-256 integrity and recovers full evidence dictionaries after engine restart.
+4. **State Machine Invariant:** Zero direct unversioned snapshots.
 
 ```powershell
-$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1'
-.\.venv\Scripts\python.exe -m pytest tests\test_phase18_adversarial.py -q
+.venv\Scripts\python.exe -m pytest tests\test_investigation_lifecycle_persistence.py tests\test_investigation_chat_flow.py tests\test_investigation_engine_adapters.py tests\test_investigation_state_machine.py tests\test_investigation_store.py tests\test_phase18_adversarial.py -q
 ```
 
-Result: **18 passed**, exit code 0.
+Result: **72 passed, 0 failed, 1 deprecation warning**, exit code 0.
+
+### Production Build
+```powershell
+npm run build
+```
+Result: exit code 0; **1,809 modules transformed**. Vite production build succeeded cleanly.
 
 The suite was authored from the lifecycle requirements before Package C landed. It checks:
 

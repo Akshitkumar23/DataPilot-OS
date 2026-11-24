@@ -18,6 +18,7 @@ import pytest
 from backend.licensing.node_license import (
     DEFAULT_MASTER_KEY,
     HardwareFingerprintGenerator,
+    HardwareIdentityError,
     LicensePayload,
     LicenseTier,
     LicenseValidationResult,
@@ -112,6 +113,70 @@ class TestHardwareFingerprintGenerator:
         fp = HardwareFingerprintGenerator.get_hardware_fingerprint(force_refresh=True)
         assert fp.startswith("DPNODE-")
         assert len(fp) == 71
+
+    def test_windows_winreg_direct_harvest(self):
+        """Verify Windows winreg direct harvesting reads MachineGuid and BIOS details without subprocess."""
+        mock_winreg = MagicMock()
+        mock_crypto_key = MagicMock()
+        mock_bios_key = MagicMock()
+
+        def open_key_side_effect(hkey, subkey):
+            if "Cryptography" in subkey:
+                return mock_crypto_key
+            elif "BIOS" in subkey:
+                return mock_bios_key
+            raise FileNotFoundError(f"Key not found: {subkey}")
+
+        mock_winreg.OpenKey.side_effect = open_key_side_effect
+        mock_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+
+        def query_val_side_effect(key, val_name):
+            if val_name == "MachineGuid":
+                return ("12345678-ABCD-EF01-2345-6789ABCDEF01", 1)
+            elif val_name == "SystemManufacturer":
+                return ("AcmeMotherboards", 1)
+            elif val_name == "BaseBoardProduct":
+                return ("X99-PRO", 1)
+            raise FileNotFoundError(f"Value not found: {val_name}")
+
+        mock_winreg.QueryValueEx.side_effect = query_val_side_effect
+
+        with patch.dict("sys.modules", {"winreg": mock_winreg}):
+            res = HardwareFingerprintGenerator._harvest_windows_registry()
+            assert res is not None
+            assert "12345678-ABCD-EF01-2345-6789ABCDEF01" in res
+            assert "AcmeMotherboards" in res
+            assert "X99-PRO" in res
+
+    def test_in_memory_fingerprint_caching(self):
+        """Verify process-level in-memory caching returns identical fingerprint and avoids re-harvesting."""
+        HardwareFingerprintGenerator.clear_cache()
+        fp1 = HardwareFingerprintGenerator.get_hardware_fingerprint()
+
+        with patch.object(HardwareFingerprintGenerator, "get_raw_components") as mock_get_comps:
+            fp2 = HardwareFingerprintGenerator.get_hardware_fingerprint()
+            assert fp1 == fp2
+            mock_get_comps.assert_not_called()
+
+    def test_persistent_node_identity_creation_and_reuse(self, tmp_path):
+        """Verify persistent node identity file is created and reused when hardware harvesting fails."""
+        id_file = tmp_path / "sub" / "node_identity"
+        with patch.dict(os.environ, {"DATAPILOT_NODE_IDENTITY_FILE": str(id_file)}):
+            node_id_1 = HardwareFingerprintGenerator._get_or_create_persistent_node_identity()
+            assert id_file.exists()
+            assert node_id_1.startswith("PERSISTENT-NODE-")
+
+            node_id_2 = HardwareFingerprintGenerator._get_or_create_persistent_node_identity()
+            assert node_id_1 == node_id_2
+
+    def test_hardware_identity_error_raised_when_unrecoverable(self, tmp_path):
+        """Verify HardwareIdentityError is raised when hardware commands fail and persistent identity cannot be written."""
+        with patch.object(HardwareFingerprintGenerator, "_harvest_windows_registry", return_value=None), \
+             patch("subprocess.run", side_effect=RuntimeError("Subprocess failed")), \
+             patch.object(HardwareFingerprintGenerator, "_get_or_create_persistent_node_identity", side_effect=HardwareIdentityError("Disk full")), \
+             patch("platform.node", return_value=""):
+            with pytest.raises(HardwareIdentityError):
+                HardwareFingerprintGenerator._harvest_windows_uuid()
 
 
 class TestNodeLicenseGenerationAndValidation:

@@ -186,10 +186,15 @@ class InvestigationLifecycleOrchestrator:
                 changed = node.model_copy(update={"status": StageStatus.AWAITING_INPUT, "blockers": evaluation.blockers})
                 nodes = [changed if item.stage == stage else item for item in nodes]
                 paused = state.model_copy(update={"nodes": nodes, "current_stage": stage, "revision": state.revision + 1})
-                self.store.append_investigation_state(
+                self.store.commit_investigation_transition(
                     investigation_id,
                     paused.model_dump(mode="json"),
                     expected_revision=state.revision,
+                    from_stage=state.current_stage.value,
+                    to_stage=stage.value,
+                    reason="; ".join(evaluation.blockers) if evaluation.blockers else f"Awaiting input at {stage.value}",
+                    invalidated_node_ids=[],
+                    invalidated_evidence_ids=[],
                     idempotency_key=f"{request_id}:lifecycle:pause:{stage.value}",
                 )
                 raise InvestigationPause(stage, evaluation.blockers)
@@ -209,14 +214,19 @@ class InvestigationLifecycleOrchestrator:
                 raise InvestigationPause(target.stage, evaluation.blockers or [evaluation.decision.reason])
             if target.stage == InvestigationStage.ML_GATE:
                 operation_id = target.operation_ids[0]
-                artifact_id = self.store.record_artifact(
+                evidence_artifact = self.store.record_evidence_artifact(
                     task_id,
                     "ml_gate_evidence",
-                    f"investigation://{investigation_id}/ml-gate/{state.revision}",
+                    {
+                        "status": "passed",
+                        "operation_id": operation_id,
+                        "investigation_id": investigation_id,
+                        "revision": state.revision,
+                        "dataset_fingerprint": current_fingerprint,
+                    },
                     idempotency_key=f"{request_id}:lifecycle:ml-gate",
-                    fingerprint=current_fingerprint,
-                    metadata={"status": "passed", "operation_id": operation_id},
                 )
+                artifact_id = evidence_artifact["artifact_id"]
                 evidence = InvestigationEngineAdapters.evidence(
                     state=state,
                     spec=spec,
@@ -231,10 +241,15 @@ class InvestigationLifecycleOrchestrator:
         running = target.model_copy(update={"status": StageStatus.RUNNING, "blockers": []})
         nodes = [running if item.node_id == target.node_id else item for item in state.nodes]
         prepared = state.model_copy(update={"nodes": nodes, "current_stage": target.stage, "revision": state.revision + 1})
-        self.store.append_investigation_state(
+        self.store.commit_investigation_transition(
             investigation_id,
             prepared.model_dump(mode="json"),
             expected_revision=state.revision,
+            from_stage=state.current_stage.value,
+            to_stage=target.stage.value,
+            reason=f"Transitioning to {target.stage.value} execution",
+            invalidated_node_ids=[],
+            invalidated_evidence_ids=[],
             idempotency_key=f"{request_id}:lifecycle:running",
         )
         return prepared
@@ -253,14 +268,21 @@ class InvestigationLifecycleOrchestrator:
             raise ValueError("Investigation lifecycle state is missing.")
         state = InvestigationState.model_validate(record["payload"])
         operation_id = spec.operations[-1].operation_id
-        artifact_id = self.store.record_artifact(
+        fingerprint = next(iter(state.source_fingerprints.values()))
+        evidence_artifact = self.store.record_evidence_artifact(
             task_id,
             "investigation_result",
-            f"investigation://{investigation_id}/revision/{state.revision}",
+            {
+                "investigation_id": investigation_id,
+                "revision": state.revision,
+                "operation_id": operation_id,
+                "dataset_fingerprint": fingerprint,
+                "result_hash": _canonical_hash(response),
+                "response": dict(response),
+            },
             idempotency_key=f"{request_id}:lifecycle:artifact",
-            fingerprint=next(iter(state.source_fingerprints.values())),
-            metadata={"result_hash": _canonical_hash(response)},
         )
+        artifact_id = evidence_artifact["artifact_id"]
         evidence = InvestigationEngineAdapters.evidence(
             state=state,
             spec=spec,
@@ -289,10 +311,15 @@ class InvestigationLifecycleOrchestrator:
             "current_stage": InvestigationStage.REPRODUCTION_MONITORING,
             "revision": state.revision + 1,
         })
-        self.store.append_investigation_state(
+        self.store.commit_investigation_transition(
             investigation_id,
             completed.model_dump(mode="json"),
             expected_revision=state.revision,
+            from_stage=state.current_stage.value,
+            to_stage=InvestigationStage.REPRODUCTION_MONITORING.value,
+            reason="Investigation lifecycle completed successfully",
+            invalidated_node_ids=[],
+            invalidated_evidence_ids=[],
             idempotency_key=f"{request_id}:lifecycle:completed",
         )
         return completed

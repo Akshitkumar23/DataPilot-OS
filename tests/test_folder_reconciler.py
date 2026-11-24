@@ -421,3 +421,68 @@ class TestCustomerFolderReconcilerE2E:
         failed_results = [r for r in result.ingest_results if r.status == "FAILED"]
         assert len(failed_results) == 1
         assert failed_results[0].discovered_file.file_name == "corrupted_2024-02.csv"
+
+    def test_infer_period_ambiguous_without_hardcoded_year(self):
+        """Verify standalone month/quarter does not assume hardcoded 2024 and resolves via row timestamps."""
+        # 1. Standalone month without year or dataframe returns explicit ambiguous indicator
+        amb_m = FolderScanner.infer_period("sales_january.csv")
+        assert amb_m == "AMBIGUOUS_PERIOD:JANUARY"
+        assert "2024" not in amb_m
+
+        # 2. Standalone quarter without year returns explicit ambiguous indicator
+        amb_q = FolderScanner.infer_period("q3_financials.csv")
+        assert amb_q == "AMBIGUOUS_PERIOD:Q3"
+        assert "2024" not in amb_q
+
+        # 3. Dynamic year derivation from row-level dates
+        df_2026 = pd.DataFrame({"txn_date": ["2026-01-05", "2026-01-15", "2026-01-25"]})
+        resolved_m = FolderScanner.infer_period("sales_january.csv", df=df_2026)
+        assert resolved_m == "2026-01"
+
+        df_2025_q = pd.DataFrame({"created_at": ["2025-07-01", "2025-08-01"]})
+        resolved_q = FolderScanner.infer_period("q3_report.csv", df=df_2025_q)
+        assert resolved_q == "2025-Q3"
+
+        # 4. Explicit year column
+        df_year_col = pd.DataFrame({"year": [2027, 2027], "val": [1, 2]})
+        resolved_yr = FolderScanner.infer_period("march_metrics.xlsx", df=df_year_col)
+        assert resolved_yr == "2027-03"
+
+    def test_rejection_of_silent_retail_synonym_merging(self):
+        """Verify retail domain concepts (price, revenue, delivery_status) are NOT silently consolidated."""
+        df1 = pd.DataFrame({"amount": [100.0], "price": [10.0], "delivery_status": ["DELIVERED"]})
+        df2 = pd.DataFrame({"revenue": [5000.0], "payment_status": ["SETTLED"]})
+
+        report = SchemaAlignmentEngine.align_schemas({"f1.csv": df1, "f2.csv": df2})
+
+        # 'price' and 'revenue' must NOT be silently collapsed into 'amount'
+        assert "price" in report.canonical_columns
+        assert "revenue" in report.canonical_columns
+        assert "amount" in report.canonical_columns
+
+        # 'delivery_status' and 'payment_status' must NOT be silently merged
+        assert "delivery_status" in report.canonical_columns
+        assert "payment_status" in report.canonical_columns
+
+    def test_e2e_reconciliation_with_utf16_and_ambiguous_period_resolution(self, temp_workspace: Path):
+        """Verify end-to-end reconciliation with UTF-16 files and row-level period derivation."""
+        # UTF-16 LE CSV file with standalone month in filename
+        utf16_file = temp_workspace / "january_orders.csv"
+        csv_text = "cust_id,amount,txn_date\n101,55.0,2025-01-10\n102,95.0,2025-01-20\n"
+        utf16_file.write_bytes(csv_text.encode("utf-16"))
+
+        # Second file with explicit 2025-02
+        feb_file = temp_workspace / "sales_2025-02.csv"
+        feb_file.write_text("cust_id,amount,txn_date\n103,150.0,2025-02-15\n", encoding="utf-8")
+
+        reconciler = CustomerFolderReconciler()
+        master_df, result = reconciler.reconcile_folder(str(temp_workspace))
+
+        assert result.status == "SUCCESS"
+        assert len(master_df) == 3
+        assert result.master_row_count == 3
+
+        # Period for january_orders must be dynamically derived as 2025-01 from row timestamps
+        ingest_jan = next(r for r in result.ingest_results if r.discovered_file.file_name == "january_orders.csv")
+        assert ingest_jan.discovered_file.inferred_period == "2025-01"
+        assert "2024" not in ingest_jan.discovered_file.inferred_period

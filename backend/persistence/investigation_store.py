@@ -319,6 +319,131 @@ class InvestigationStore:
             ).fetchall()
         return [self._lifecycle_transition_record(row) for row in rows]
 
+    def commit_investigation_transition(
+        self,
+        investigation_id: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_revision: int,
+        from_stage: str,
+        to_stage: str,
+        reason: str,
+        invalidated_node_ids: Sequence[str],
+        invalidated_evidence_ids: Sequence[str],
+        idempotency_key: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Atomically append the next lifecycle snapshot and its transition."""
+        if not isinstance(payload, Mapping):
+            raise InvestigationStoreError("Lifecycle state payload must be a JSON object")
+        state = dict(payload)
+        if state.get("schema_version") != self.LIFECYCLE_SCHEMA_VERSION:
+            raise InvestigationStoreError(
+                f"Lifecycle state schema_version must be {self.LIFECYCLE_SCHEMA_VERSION}"
+            )
+        if expected_revision < 1:
+            raise InvestigationStoreError("A lifecycle transition requires an existing state revision")
+        if not all(isinstance(value, str) and value for value in (from_stage, to_stage, reason)):
+            raise InvestigationStoreError("Lifecycle transition stages and reason are required")
+        if state.get("current_stage") != to_stage:
+            raise InvestigationStoreError("Transition destination stage does not match the new state")
+        nodes = list(invalidated_node_ids)
+        evidence = list(invalidated_evidence_ids)
+        if not all(isinstance(value, str) and value for value in nodes + evidence):
+            raise InvestigationStoreError("Invalidation IDs must be non-empty strings")
+
+        encoded = _json(state)
+        state_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        nodes_json = _json(nodes)
+        evidence_json = _json(evidence)
+        state_key = f"{idempotency_key}:state"
+        next_revision = expected_revision + 1
+        with self._transaction(write=True) as connection:
+            duplicate_transition = connection.execute(
+                "SELECT * FROM investigation_transitions WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if duplicate_transition is not None:
+                duplicate_state = connection.execute(
+                    "SELECT * FROM investigation_state_versions WHERE idempotency_key = ?", (state_key,)
+                ).fetchone()
+                if duplicate_state is None:
+                    raise InvestigationStoreError("Committed transition is missing its lifecycle state")
+                matches = (
+                    duplicate_transition["investigation_id"] == investigation_id
+                    and int(duplicate_transition["from_revision"]) == expected_revision
+                    and int(duplicate_transition["to_revision"]) == next_revision
+                    and duplicate_transition["from_stage"] == from_stage
+                    and duplicate_transition["to_stage"] == to_stage
+                    and duplicate_transition["reason"] == reason
+                    and duplicate_transition["invalidated_node_ids_json"] == nodes_json
+                    and duplicate_transition["invalidated_evidence_ids_json"] == evidence_json
+                    and duplicate_state["investigation_id"] == investigation_id
+                    and hmac.compare_digest(duplicate_state["state_hash"], state_hash)
+                )
+                if not matches:
+                    raise InvestigationStoreError("Lifecycle commit idempotency key conflicts")
+                return {
+                    "state": self._lifecycle_snapshot_record(duplicate_state),
+                    "transition": self._lifecycle_transition_record(duplicate_transition),
+                }
+
+            previous = connection.execute(
+                "SELECT * FROM investigation_state_versions WHERE investigation_id = ? AND revision = ?",
+                (investigation_id, expected_revision),
+            ).fetchone()
+            latest = connection.execute(
+                "SELECT COALESCE(MAX(revision), 0) FROM investigation_state_versions WHERE investigation_id = ?",
+                (investigation_id,),
+            ).fetchone()[0]
+            if previous is None or int(latest) != expected_revision:
+                raise VersionConflict("Investigation lifecycle revision changed")
+            previous_payload = self._lifecycle_snapshot_record(previous)["payload"]
+            if previous_payload.get("current_stage") != from_stage:
+                raise InvestigationStoreError("Transition source stage does not match the persisted state")
+
+            state_id = _identifier(None, "state")
+            state_created_at = _now()
+            connection.execute(
+                "INSERT INTO investigation_state_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    state_id,
+                    investigation_id,
+                    next_revision,
+                    self.LIFECYCLE_SCHEMA_VERSION,
+                    state_hash,
+                    encoded,
+                    state_key,
+                    state_created_at,
+                ),
+            )
+            transition_id = _identifier(None, "transition")
+            transition_created_at = _now()
+            connection.execute(
+                "INSERT INTO investigation_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    transition_id,
+                    investigation_id,
+                    expected_revision,
+                    next_revision,
+                    from_stage,
+                    to_stage,
+                    reason,
+                    nodes_json,
+                    evidence_json,
+                    idempotency_key,
+                    transition_created_at,
+                ),
+            )
+            state_row = connection.execute(
+                "SELECT * FROM investigation_state_versions WHERE id = ?", (state_id,)
+            ).fetchone()
+            transition_row = connection.execute(
+                "SELECT * FROM investigation_transitions WHERE id = ?", (transition_id,)
+            ).fetchone()
+        return {
+            "state": self._lifecycle_snapshot_record(state_row),
+            "transition": self._lifecycle_transition_record(transition_row),
+        }
+
     def create_investigation(
         self,
         spec: Mapping[str, Any],
@@ -656,6 +781,104 @@ class InvestigationStore:
                 (artifact_id, task_id, kind, uri, fingerprint, _json(dict(metadata or {})), idempotency_key, _now()),
             )
         return artifact_id
+
+    @staticmethod
+    def _artifact_record(row: sqlite3.Row) -> dict[str, Any]:
+        metadata = _decode(row["metadata_json"])
+        if not isinstance(metadata, dict):
+            raise InvestigationStoreError("Stored artifact metadata must be a JSON object")
+        payload = None
+        if metadata.get("schema_version") == "investigation.evidence.v1":
+            payload = metadata.get("payload")
+            if not isinstance(payload, dict):
+                raise InvestigationStoreError("Stored evidence payload must be a JSON object")
+            encoded = _json(payload)
+            payload_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if (
+                not isinstance(row["fingerprint"], str)
+                or not isinstance(metadata.get("payload_hash"), str)
+                or not hmac.compare_digest(payload_hash, row["fingerprint"])
+                or not hmac.compare_digest(payload_hash, metadata["payload_hash"])
+            ):
+                raise InvestigationStoreError("Stored evidence hash does not match its payload")
+        return {
+            "artifact_id": row["artifact_id"],
+            "task_id": row["task_id"],
+            "kind": row["kind"],
+            "uri": row["uri"],
+            "fingerprint": row["fingerprint"],
+            "metadata": metadata,
+            "payload": payload,
+            "idempotency_key": row["idempotency_key"],
+            "created_at": row["created_at"],
+        }
+
+    def record_evidence_artifact(
+        self,
+        task_id: str,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+        artifact_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvestigationStoreError("Evidence payload must be a JSON object")
+        evidence = dict(payload)
+        encoded = _json(evidence)
+        payload_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        metadata = {
+            "schema_version": "investigation.evidence.v1",
+            "payload": evidence,
+            "payload_hash": payload_hash,
+        }
+        artifact_id = _identifier(artifact_id, "artifact")
+        with self._transaction(write=True) as connection:
+            duplicate = connection.execute(
+                "SELECT * FROM artifacts WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if duplicate is not None:
+                if (
+                    duplicate["task_id"] != task_id
+                    or duplicate["kind"] != kind
+                    or not isinstance(duplicate["fingerprint"], str)
+                    or not hmac.compare_digest(duplicate["fingerprint"], payload_hash)
+                ):
+                    raise InvestigationStoreError("Evidence idempotency key conflicts with another artifact")
+                return self._artifact_record(duplicate)
+            created_at = _now()
+            connection.execute(
+                "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    artifact_id,
+                    task_id,
+                    kind,
+                    f"sqlite://artifacts/{artifact_id}",
+                    payload_hash,
+                    _json(metadata),
+                    idempotency_key,
+                    created_at,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+            ).fetchone()
+        return self._artifact_record(row)
+
+    def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+            ).fetchone()
+        return None if row is None else self._artifact_record(row)
+
+    def get_evidence(self, artifact_id: str) -> dict[str, Any] | None:
+        artifact = self.get_artifact(artifact_id)
+        if artifact is None:
+            return None
+        if artifact["payload"] is None:
+            raise InvestigationStoreError("Artifact is not a lifecycle evidence payload")
+        return artifact
 
     def record_checkpoint(
         self,

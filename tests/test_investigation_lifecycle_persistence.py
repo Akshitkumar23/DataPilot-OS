@@ -302,3 +302,151 @@ def test_version_one_database_migrates_without_losing_investigation(tmp_path):
     assert record["revision"] == 1
     with sqlite3.connect(database) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_atomic_transition_commits_snapshot_and_transition_together(tmp_path):
+    store, investigation_id = _store(tmp_path)
+    store.append_investigation_state(
+        investigation_id, _state("decision_contract"), expected_revision=0, idempotency_key="state:1"
+    )
+
+    committed = store.commit_investigation_transition(
+        investigation_id,
+        _state("authorization_discovery"),
+        expected_revision=1,
+        from_stage="decision_contract",
+        to_stage="authorization_discovery",
+        reason="source approved",
+        invalidated_node_ids=[],
+        invalidated_evidence_ids=[],
+        idempotency_key="commit:1",
+    )
+
+    assert committed["state"]["revision"] == 2
+    assert committed["transition"]["to_revision"] == 2
+    assert store.commit_investigation_transition(
+        investigation_id,
+        _state("authorization_discovery"),
+        expected_revision=1,
+        from_stage="decision_contract",
+        to_stage="authorization_discovery",
+        reason="source approved",
+        invalidated_node_ids=[],
+        invalidated_evidence_ids=[],
+        idempotency_key="commit:1",
+    ) == committed
+
+    reopened = InvestigationStore(tmp_path / "lifecycle.sqlite3")
+    assert reopened.get_investigation_state(investigation_id) == committed["state"]
+    assert reopened.list_investigation_transitions(investigation_id) == [committed["transition"]]
+
+
+def test_atomic_transition_rolls_back_snapshot_when_transition_insert_fails(tmp_path):
+    store, investigation_id = _store(tmp_path)
+    original = store.append_investigation_state(
+        investigation_id, _state("decision_contract"), expected_revision=0, idempotency_key="state:1"
+    )
+    with sqlite3.connect(store.db_path) as connection:
+        connection.executescript(
+            """
+            CREATE TRIGGER reject_test_transition
+            BEFORE INSERT ON investigation_transitions
+            BEGIN
+                SELECT RAISE(ABORT, 'forced transition failure');
+            END;
+            """
+        )
+
+    with pytest.raises(InvestigationStoreError, match="forced transition failure"):
+        store.commit_investigation_transition(
+            investigation_id,
+            _state("authorization_discovery"),
+            expected_revision=1,
+            from_stage="decision_contract",
+            to_stage="authorization_discovery",
+            reason="source approved",
+            invalidated_node_ids=[],
+            invalidated_evidence_ids=[],
+            idempotency_key="commit:rollback",
+        )
+
+    assert store.get_investigation_state(investigation_id) == original
+    assert store.list_investigation_transitions(investigation_id) == []
+
+
+def test_atomic_transition_rejects_state_stage_mismatch_without_writing(tmp_path):
+    store, investigation_id = _store(tmp_path)
+    original = store.append_investigation_state(
+        investigation_id, _state("decision_contract"), expected_revision=0, idempotency_key="state:1"
+    )
+    with pytest.raises(InvestigationStoreError, match="destination stage"):
+        store.commit_investigation_transition(
+            investigation_id,
+            _state("schema_semantics"),
+            expected_revision=1,
+            from_stage="decision_contract",
+            to_stage="authorization_discovery",
+            reason="mismatched state",
+            invalidated_node_ids=[],
+            invalidated_evidence_ids=[],
+            idempotency_key="commit:mismatch",
+        )
+    assert store.get_investigation_state(investigation_id) == original
+
+
+def _task_for_evidence(store, investigation_id):
+    version = store.append_plan_version(
+        investigation_id,
+        {"steps": [{"step_id": "profile"}]},
+        expected_version=0,
+        idempotency_key="evidence-plan",
+    )
+    return store.create_task_run(investigation_id, version, idempotency_key="evidence-task")
+
+
+def test_evidence_payload_is_hash_verified_and_retrievable_after_restart(tmp_path):
+    store, investigation_id = _store(tmp_path)
+    task_id = _task_for_evidence(store, investigation_id)
+    payload = {
+        "dataset_fingerprint": "sha256:abc",
+        "operation_id": "profile",
+        "result": {"rows": 42, "columns": ["âge", "revenue"]},
+    }
+    recorded = store.record_evidence_artifact(
+        task_id, "measurement_audit", payload, idempotency_key="evidence:1"
+    )
+
+    assert recorded["payload"] == payload
+    assert recorded["uri"].startswith("sqlite://artifacts/")
+    reopened = InvestigationStore(tmp_path / "lifecycle.sqlite3")
+    assert reopened.get_artifact(recorded["artifact_id"]) == recorded
+    assert reopened.get_evidence(recorded["artifact_id"]) == recorded
+    assert reopened.record_evidence_artifact(
+        task_id, "measurement_audit", payload, idempotency_key="evidence:1"
+    ) == recorded
+
+
+def test_evidence_idempotency_conflict_and_corruption_fail_closed(tmp_path):
+    store, investigation_id = _store(tmp_path)
+    task_id = _task_for_evidence(store, investigation_id)
+    recorded = store.record_evidence_artifact(
+        task_id, "quality_gate", {"passed": True}, idempotency_key="evidence:1"
+    )
+    with pytest.raises(InvestigationStoreError, match="idempotency key conflicts"):
+        store.record_evidence_artifact(
+            task_id, "quality_gate", {"passed": False}, idempotency_key="evidence:1"
+        )
+
+    with sqlite3.connect(store.db_path) as connection:
+        metadata = json.loads(
+            connection.execute(
+                "SELECT metadata_json FROM artifacts WHERE artifact_id = ?", (recorded["artifact_id"],)
+            ).fetchone()[0]
+        )
+        metadata["payload"]["passed"] = False
+        connection.execute(
+            "UPDATE artifacts SET metadata_json = ? WHERE artifact_id = ?",
+            (json.dumps(metadata), recorded["artifact_id"]),
+        )
+    with pytest.raises(InvestigationStoreError, match="hash does not match"):
+        store.get_evidence(recorded["artifact_id"])

@@ -1,10 +1,25 @@
 """
-Domain Packs Module for DataPilot OS.
-This module provides domain-specific KPI calculations and chart code generators.
+DataPilot OS — Domain Packs Module (QUARANTINED / DEPRECATED).
+
+DEPRECATION & QUARANTINE NOTICE:
+This module is legacy Phase 1 prototype code and has been formally quarantined as of
+Phase 0 Defect Remediation. It is NOT imported or utilized by any active backend,
+API, or execution pipeline in DataPilot OS.
+
+Retained strictly for backward compatibility with external scripts or historic workflows.
+Do not import in new production code.
 """
+from __future__ import annotations
 
 import logging
-from typing import Dict, Any
+import warnings
+from typing import Any, Dict
+
+warnings.warn(
+    "modules.domain_packs is deprecated and quarantined. It will be removed in a future release.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 # Configure logger
 logger = logging.getLogger(__name__)

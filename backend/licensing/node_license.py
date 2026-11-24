@@ -31,6 +31,11 @@ class LicenseFormatError(ValueError):
     pass
 
 
+class HardwareIdentityError(RuntimeError):
+    """Raised when deterministic hardware identity cannot be established reliably."""
+    pass
+
+
 class LicenseTier(str, Enum):
     """Supported license tiers for DataPilot OS node deployments."""
     COMMUNITY = "COMMUNITY"
@@ -72,28 +77,122 @@ class HardwareFingerprintGenerator:
     Zero network calls, zero external telemetry.
     """
     _cached_fingerprint: Optional[str] = None
+    _cached_components: Optional[Dict[str, str]] = None
+
+    @classmethod
+    def _get_persistent_identity_path(cls) -> Path:
+        """Returns the configured or default path for the persistent node identity file."""
+        env_val = os.getenv("DATAPILOT_NODE_IDENTITY_FILE")
+        if env_val:
+            return Path(env_val)
+        return Path(".datapilot/node_identity")
+
+    @classmethod
+    def _get_or_create_persistent_node_identity(cls) -> str:
+        """
+        Retrieve or persist an immutable node identity token in .datapilot/node_identity.
+        Ensures machine identity remains immutable even when hardware subsystem calls fail.
+        """
+        target_path = cls._get_persistent_identity_path()
+        try:
+            if target_path.exists() and target_path.is_file():
+                content = target_path.read_text(encoding="utf-8").strip()
+                if content:
+                    return content
+
+            # Generate new deterministic persistent node identifier
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            new_id = f"PERSISTENT-NODE-{uuid.uuid4()}"
+            target_path.write_text(new_id, encoding="utf-8")
+            try:
+                os.chmod(target_path, 0o600)
+            except Exception:
+                pass
+            return new_id
+        except Exception as e:
+            logger.warning("Failed to access persistent node identity file %s: %s", target_path, e)
+            raise HardwareIdentityError(f"Cannot establish or persist node identity: {e}") from e
+
+    @classmethod
+    def _harvest_windows_registry(cls) -> Optional[str]:
+        """
+        Fast, direct registry reading via built-in winreg (<0.1 ms, zero subprocesses).
+        Reads MachineGuid from HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography,
+        and BaseBoardProduct / SystemManufacturer from HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\BIOS.
+        """
+        try:
+            import winreg
+
+            guid: Optional[str] = None
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                    val, _ = winreg.QueryValueEx(key, "MachineGuid")
+                    if val and str(val).strip():
+                        guid = str(val).strip()
+            except Exception:
+                pass
+
+            extra: List[str] = []
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as bios_key:
+                    try:
+                        mfg, _ = winreg.QueryValueEx(bios_key, "SystemManufacturer")
+                        if mfg and str(mfg).strip():
+                            extra.append(str(mfg).strip())
+                    except Exception:
+                        pass
+                    try:
+                        prod, _ = winreg.QueryValueEx(bios_key, "BaseBoardProduct")
+                        if prod and str(prod).strip():
+                            extra.append(str(prod).strip())
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            if guid:
+                if extra:
+                    return f"{guid}_{'_'.join(extra)}"
+                return guid
+            elif extra:
+                return "_".join(extra)
+        except Exception:
+            pass
+        return None
 
     @classmethod
     def _harvest_windows_cpu(cls) -> str:
-        """Inspect CPU ID on Windows via PowerShell CIM or fallback wmic."""
+        """Inspect CPU ID on Windows via direct registry read, PowerShell CIM, or fallback wmic."""
+        # 1. Direct registry reading (<0.1ms, zero subprocesses)
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                val, _ = winreg.QueryValueEx(key, "Identifier")
+                if val and str(val).strip():
+                    return str(val).strip()
+        except Exception:
+            pass
+
+        # 2. PowerShell CIM
         try:
             res = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Processor).ProcessorId"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=5,
             )
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
         except Exception:
             pass
 
+        # 3. Fallback WMIC
         try:
             res = subprocess.run(
                 ["wmic", "cpu", "get", "processorid"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=3,
             )
             if res.returncode == 0:
                 lines = [line.strip() for line in res.stdout.splitlines() if line.strip() and "processorid" not in line.lower()]
@@ -106,25 +205,38 @@ class HardwareFingerprintGenerator:
 
     @classmethod
     def _harvest_windows_uuid(cls) -> str:
-        """Inspect Motherboard/System UUID on Windows via PowerShell CIM or fallback wmic."""
+        """
+        Inspect Motherboard/System UUID on Windows.
+        Prefers fast, direct registry reading (<0.1 ms, zero subprocesses).
+        Falls back to PowerShell CIM (with adequate timeout), WMIC,
+        or persistent node identity file.
+        Never silently falls back to a transient volatile identity.
+        """
+        # 1. Direct Registry read (MachineGuid + BIOS details)
+        reg_id = cls._harvest_windows_registry()
+        if reg_id:
+            return reg_id
+
+        # 2. PowerShell CIM
         try:
             res = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=5,
             )
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
         except Exception:
             pass
 
+        # 3. Fallback WMIC
         try:
             res = subprocess.run(
                 ["wmic", "csproduct", "get", "uuid"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=3,
             )
             if res.returncode == 0:
                 lines = [line.strip() for line in res.stdout.splitlines() if line.strip() and "uuid" not in line.lower()]
@@ -133,7 +245,18 @@ class HardwareFingerprintGenerator:
         except Exception:
             pass
 
-        return str(uuid.getnode())
+        # 4. Reliable persistent node identity file in .datapilot/node_identity
+        try:
+            return cls._get_or_create_persistent_node_identity()
+        except Exception:
+            pass
+
+        # 5. Stable platform node identifier
+        node_name = platform.node()
+        if node_name:
+            return f"NODE_{node_name}"
+
+        raise HardwareIdentityError("Unable to establish deterministic hardware identity on Windows host.")
 
     @classmethod
     def _harvest_linux_cpu(cls) -> str:
@@ -172,6 +295,15 @@ class HardwareFingerprintGenerator:
         except Exception:
             pass
 
+        try:
+            return cls._get_or_create_persistent_node_identity()
+        except Exception:
+            pass
+
+        node_name = platform.node()
+        if node_name:
+            return f"NODE_{node_name}"
+
         return str(uuid.getnode())
 
     @classmethod
@@ -182,7 +314,7 @@ class HardwareFingerprintGenerator:
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=3,
             )
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
@@ -199,7 +331,7 @@ class HardwareFingerprintGenerator:
                 ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=3,
             )
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
@@ -211,6 +343,15 @@ class HardwareFingerprintGenerator:
                                 return val
         except Exception:
             pass
+
+        try:
+            return cls._get_or_create_persistent_node_identity()
+        except Exception:
+            pass
+
+        node_name = platform.node()
+        if node_name:
+            return f"NODE_{node_name}"
 
         return str(uuid.getnode())
 
@@ -247,12 +388,17 @@ class HardwareFingerprintGenerator:
         return ":".join(f"{(mac_num >> (8 * i)) & 0xFF:02X}" for i in reversed(range(6)))
 
     @classmethod
-    def get_raw_components(cls) -> Dict[str, str]:
+    def get_raw_components(cls, force_refresh: bool = False) -> Dict[str, str]:
         """Collect normalized hardware component dictionary."""
+        if cls._cached_components is not None and not force_refresh:
+            return dict(cls._cached_components)
+
         cpu = " ".join(cls.get_cpu_id().split()).strip()
         mb = " ".join(cls.get_system_uuid().split()).strip()
         mac = " ".join(cls.get_mac_address().split()).strip()
-        return {"cpu": cpu, "mb": mb, "mac": mac}
+        comps = {"cpu": cpu, "mb": mb, "mac": mac}
+        cls._cached_components = comps
+        return comps
 
     @classmethod
     def get_hardware_fingerprint(cls, force_refresh: bool = False) -> str:
@@ -264,12 +410,18 @@ class HardwareFingerprintGenerator:
         if cls._cached_fingerprint is not None and not force_refresh:
             return cls._cached_fingerprint
 
-        components = cls.get_raw_components()
+        components = cls.get_raw_components(force_refresh=force_refresh)
         canonical_raw = f"CPU:{components['cpu']}|MB:{components['mb']}|MAC:{components['mac']}"
         digest = hashlib.sha256(canonical_raw.encode("utf-8")).hexdigest()
         canonical_fp = f"DPNODE-{digest}"
         cls._cached_fingerprint = canonical_fp
         return canonical_fp
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Clear cached fingerprint and hardware components."""
+        cls._cached_fingerprint = None
+        cls._cached_components = None
 
 
 def get_hardware_fingerprint(force_refresh: bool = False) -> str:
