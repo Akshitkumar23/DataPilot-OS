@@ -743,7 +743,7 @@ export default function AICoPilot({
               DataPilot Reasoning Copilot
             </div>
             <p style={{ maxWidth: 320, margin: '0 auto 14px auto', lineHeight: 1.5, color: '#94a3b8' }}>
-              Type any question, paste a local file path (e.g. <code>C:/data/sales.csv</code>), or folder path to reconcile.
+              Open a dataset from top <strong>Open File</strong> or <strong>Open Folder</strong>, drag & drop a file, or ask any data science question.
             </p>
           </div>
         )}
@@ -1688,7 +1688,9 @@ export default function AICoPilot({
             gap: 6,
             overflowX: 'auto',
             flexShrink: 0,
-            borderTop: '1px solid #1a2921'
+            borderTop: '1px solid #1a2921',
+            scrollbarWidth: 'none',
+            msOverflowStyle: 'none'
           }}
         >
           <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', whiteSpace: 'nowrap' }}>
@@ -1846,51 +1848,14 @@ export default function AICoPilot({
             );
           })}
         </div>
-        <button
-          type="button"
-          onClick={async () => {
-            if (typeof window !== 'undefined' && window.electron?.openFile) {
-              try {
-                const res = await window.electron.openFile();
-                if (res && res.length > 0) {
-                  const selectedPath = res[0];
-                  setInputPrompt(prev => prev ? `${prev} ${selectedPath}` : `Analyze ${selectedPath}`);
-                }
-              } catch (err) {
-                console.warn('Native openFile failed:', err);
-              }
-            } else {
-              const manualPath = window.prompt('Enter or paste local dataset file path (e.g. C:/data/sales.csv):');
-              if (manualPath && manualPath.trim()) {
-                setInputPrompt(prev => prev ? `${prev} ${manualPath.trim()}` : `Analyze ${manualPath.trim()}`);
-              }
-            }
-          }}
-          title="Select local file path (Zero-upload, in-place access)"
-          style={{
-            border: '1px solid #23352b',
-            borderRadius: 16,
-            padding: '6px 10px',
-            background: '#121c17',
-            color: '#6ee7b7',
-            cursor: 'pointer',
-            fontSize: 11,
-            fontWeight: 600,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            flexShrink: 0
-          }}
-        >
-          📁 Browse Path
-        </button>
         <input
           type="text"
           value={inputPrompt}
           onChange={e => setInputPrompt(e.target.value)}
-          placeholder="Type any question, paste a local file path (e.g. C:/data/sales.csv), or folder path to reconcile..."
+          placeholder={copilotMode === 'plan' ? 'Ask a question or describe plan (Planning Mode)...' : 'Ask a question or enter analysis instructions (Action Mode)...'}
           style={{
             flex: 1,
+            minWidth: 0,
             background: '#121c17',
             border: '1px solid #23352b',
             borderRadius: 20,

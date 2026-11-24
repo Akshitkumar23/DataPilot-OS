@@ -1,6 +1,6 @@
 import {
   Home, PlugZap, Eraser, Shuffle, BrainCircuit, BarChart3, LineChart,
-  FolderOpen, Save, Code2, Database, Table, ChevronUp, ChevronDown
+  FolderOpen, Folder, Save, Code2, Database, Table, ChevronUp, ChevronDown
 } from 'lucide-react';
 
 const TABS = [
@@ -20,6 +20,7 @@ export default function Ribbon({
   onModuleChange,
   datasetLoaded,
   onOpenFile,
+  onOpenFolder,
   onOpenDbModal,
   onOpenReceiptModal,
   onSaveFile,
@@ -74,6 +75,12 @@ export default function Ribbon({
               <FolderOpen size={13} color="var(--accent)" />
               <span className="ribbon-action-label">Open File</span>
             </button>
+            {onOpenFolder && (
+              <button className="btn btn--ghost btn--sm" onClick={onOpenFolder} title="Open Local Folder / Directory (Reconciliation & Multi-file)" style={{ color: '#38bdf8', fontWeight: 600 }}>
+                <Folder size={13} color="#38bdf8" />
+                <span className="ribbon-action-label">Open Folder</span>
+              </button>
+            )}
             <button className="btn btn--ghost btn--sm" onClick={onOpenDbModal} title="Connect to Database (SQL/Cloud)">
               <Database size={13} />
               <span className="ribbon-action-label">Database</span>

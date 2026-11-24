@@ -91,10 +91,22 @@ function AppContent() {
     return localStorage.getItem('datapilot_right_panel_collapsed') === 'true';
   });
 
+  const [isLeftSidebarCollapsed, setIsLeftSidebarCollapsed] = useState(() => {
+    return localStorage.getItem('datapilot_left_sidebar_collapsed') === 'true';
+  });
+
   const toggleRightPanel = () => {
     setIsRightPanelCollapsed(prev => {
       const next = !prev;
       localStorage.setItem('datapilot_right_panel_collapsed', String(next));
+      return next;
+    });
+  };
+
+  const toggleLeftSidebar = () => {
+    setIsLeftSidebarCollapsed(prev => {
+      const next = !prev;
+      localStorage.setItem('datapilot_left_sidebar_collapsed', String(next));
       return next;
     });
   };
@@ -989,6 +1001,8 @@ function AppContent() {
         if (filePaths && filePaths.length > 0) {
           handleConnect(filePaths[0]);
         }
+      }).catch(err => {
+        console.warn('Native openFile failed:', err);
       });
     } else {
       const input = document.createElement('input');
@@ -999,6 +1013,23 @@ function AppContent() {
         if (file) handleConnect(file);
       };
       input.click();
+    }
+  };
+
+  const handleOpenFolderPrompt = () => {
+    if (window.electron?.openDirectoryDialog) {
+      window.electron.openDirectoryDialog().then(dirPath => {
+        if (dirPath) {
+          handleSubmitQuery(`reconcile folder "${dirPath}"`);
+        }
+      }).catch(err => {
+        console.warn('Native openDirectory failed:', err);
+      });
+    } else {
+      const manualPath = window.prompt('Enter local folder path to reconcile (e.g. C:/data/monthly_reports):');
+      if (manualPath && manualPath.trim()) {
+        handleSubmitQuery(`reconcile folder "${manualPath.trim()}"`);
+      }
     }
   };
 
@@ -1114,6 +1145,7 @@ function AppContent() {
         }}
         datasetLoaded={!!activeDataset}
         onOpenFile={handleOpenFilePrompt}
+        onOpenFolder={handleOpenFolderPrompt}
         onOpenDbModal={() => setIsDbModalOpen(true)}
         onOpenReceiptModal={() => handleOpenReceiptModal()}
         onSaveFile={handleSaveFile}
@@ -1133,7 +1165,7 @@ function AppContent() {
         {/* VIEW 1: HOME (3-Column AI Data Science Workspace) */}
         {activeModule === 'home' && (
           <div style={{ display: 'flex', flex: 1, overflow: 'hidden', width: '100%' }}>
-            {/* LEFT SIDEBAR (Width 280px) */}
+            {/* LEFT SIDEBAR (Width 260px or 48px collapsed) */}
             <Sidebar
               activeTab={leftTab}
               onTabChange={setLeftTab}
@@ -1149,10 +1181,12 @@ function AppContent() {
               workflows={workflows}
               onLoadWorkflow={handleLoadWorkflow}
               onDeleteWorkflow={handleDeleteWorkflow}
+              isCollapsed={isLeftSidebarCollapsed}
+              onToggleCollapse={toggleLeftSidebar}
             />
 
             {/* CENTER COLUMN (Flex 1) */}
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#070a12' }}>
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#070a12' }}>
               {/* Top Half: Code Panel */}
               <div style={{ flex: 1, minHeight: 180, borderBottom: '1px solid #1e293b', overflow: 'hidden' }}>
                 <CodePanel
@@ -1263,10 +1297,19 @@ function AppContent() {
               </div>
             </div>
 
-            {/* RIGHT SIDEBAR (Width 380px) */}
+            {/* RIGHT SIDEBAR (Fluid responsive width: clamp(310px, 28vw, 420px)) */}
             <div style={{
-              width: 380, borderLeft: '1px solid #1e293b', background: '#0e1424',
-              display: 'flex', flexDirection: 'column', flexShrink: 0, overflow: 'hidden', height: '100%'
+              width: 'clamp(310px, 28vw, 420px)',
+              minWidth: 280,
+              maxWidth: 440,
+              borderLeft: '1px solid #1e293b',
+              background: '#0e1424',
+              display: 'flex',
+              flexDirection: 'column',
+              flexShrink: 0,
+              overflow: 'hidden',
+              height: '100%',
+              transition: 'width 0.2s ease'
             }}>
               <div style={{
                 flex: isRightPanelCollapsed ? 1 : '1 1 54%',

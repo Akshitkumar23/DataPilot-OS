@@ -116,21 +116,37 @@ export default function TitleBar({
             </span>
           </div>
         ) : (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 5,
-            background: '#1e293b',
-            border: '1px solid #334155',
-            borderRadius: 14,
-            padding: '3px 10px',
-            fontSize: 11,
-            color: '#94a3b8',
-            fontWeight: 600,
-            whiteSpace: 'nowrap'
-          }}>
+          <div
+            onClick={onOpenFile}
+            title="Click to Open Dataset File (CSV, Excel, Parquet, JSON, SQLite)"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+              background: '#1e293b',
+              border: '1px solid #334155',
+              borderRadius: 14,
+              padding: '3px 10px',
+              fontSize: 11,
+              color: '#94a3b8',
+              fontWeight: 600,
+              whiteSpace: 'nowrap',
+              cursor: onOpenFile ? 'pointer' : 'default',
+              transition: 'all 0.15s ease'
+            }}
+            onMouseEnter={e => {
+              if (onOpenFile) {
+                e.currentTarget.style.borderColor = '#10b981';
+                e.currentTarget.style.color = '#34d399';
+              }
+            }}
+            onMouseLeave={e => {
+              e.currentTarget.style.borderColor = '#334155';
+              e.currentTarget.style.color = '#94a3b8';
+            }}
+          >
             <Database size={11} color="#34d399" />
-            <span>No Dataset Loaded</span>
+            <span>No Dataset Loaded — Click to Open</span>
           </div>
         )}
       </div>
