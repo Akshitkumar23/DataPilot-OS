@@ -11,6 +11,8 @@ if exist "%~dp0package.json" (
     set "PROJECT_DIR=%~dp0"
 ) else if exist "%~dp0DataPilot OS\package.json" (
     set "PROJECT_DIR=%~dp0DataPilot OS"
+) else if exist "C:\Users\Mr\Desktop\DataPilot OS\package.json" (
+    set "PROJECT_DIR=C:\Users\Mr\Desktop\DataPilot OS"
 ) else (
     echo [ERROR] DataPilot OS directory could not be located.
     pause
@@ -29,7 +31,7 @@ if errorlevel 1 (
     echo [Launcher] Ollama is already running.
 )
 
-:: 2. Launch the current workspace source, never a stale packaged executable.
+:: 2. Check Prerequisites (npm, python venv)
 where npm >NUL 2>NUL
 if errorlevel 1 (
     echo [ERROR] npm was not found. Install Node.js and reopen this launcher.
@@ -44,16 +46,22 @@ if not exist "%PROJECT_DIR%\node_modules\electron\dist\electron.exe" (
     exit /b 1
 )
 
-:: A packaged instance owns the same Electron single-instance lock and would
-:: otherwise keep showing its old bundled UI.
+if not exist "%PROJECT_DIR%\.venv\Scripts\python.exe" (
+    echo [ERROR] Python virtual environment missing (.venv\Scripts\python.exe).
+    pause
+    exit /b 1
+)
+
+:: 3. Clean up any stale packaged instances that hold Electron single-instance lock
 tasklist /FI "IMAGENAME eq DataPilot OS.exe" 2>NUL | find /I "DataPilot OS.exe" >NUL
 if not errorlevel 1 (
-    echo [Launcher] Closing the stale packaged DataPilot OS instance...
+    echo [Launcher] Closing stale packaged DataPilot OS instance...
     taskkill /F /IM "DataPilot OS.exe" >NUL 2>NUL
     timeout /t 1 /nobreak >NUL
 )
 
-echo [Launcher] Building the current workspace UI...
+:: 4. Build current workspace UI (guarantees latest Plan/Act, browse path, and autonomous engines)
+echo [Launcher] Building the latest workspace UI...
 call npm run build
 if errorlevel 1 (
     echo.
@@ -62,14 +70,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [Launcher] Starting the current workspace UI and backend...
-echo [Launcher] Keep this window open while DataPilot OS is running.
+:: 5. Launch current workspace UI and Python backend
+echo [Launcher] Starting DataPilot OS Desktop Workstation...
+echo [Launcher] Keep this console window open while using DataPilot OS.
+echo ===================================================
 echo.
 set "NODE_ENV=development"
-call npx --no-install concurrently --kill-others "npm run preview -- --port 5173 --strictPort" "wait-on http://localhost:5173 && electron ."
+call npx --no-install concurrently --kill-others "npm run preview -- --port 5173 --strictPort" "npx wait-on http://localhost:5173 && electron ."
 if errorlevel 1 (
     echo.
-    echo [ERROR] DataPilot OS failed to start. Review the error above.
+    echo [ERROR] DataPilot OS exited or failed to start. Review errors above.
     pause
     exit /b 1
 )
