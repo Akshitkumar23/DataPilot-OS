@@ -24,6 +24,7 @@
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "start": "cross-env NODE_ENV=development concurrently --kill-others \"npm run preview -- --port 5173 --strictPort\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:dev": "cross-env NODE_ENV=development concurrently --kill-others \"npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
     "backend:build": "node scripts/build-backend.cjs",
     "electron:build": "npm run build && npm run backend:build && electron-builder",
