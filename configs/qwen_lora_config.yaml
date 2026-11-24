@@ -1,0 +1,60 @@
+# DataPilot OS — Autonomous Senior Data Scientist LoRA Fine-Tuning Configuration
+# Model: Qwen/Qwen2.5-Coder-14B-Instruct
+# Target Framework: Axolotl (4-bit QLoRA)
+
+base_model: Qwen/Qwen2.5-Coder-14B-Instruct
+model_type: AutoModelForCausalLM
+tokenizer_type: AutoTokenizer
+load_in_8bit: false
+load_in_4bit: true
+strict: false
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+lora_target_linear: true
+datasets:
+- path: data/finetune_traces.jsonl
+  type: chatml
+  roles:
+    system:
+    - system
+    user:
+    - user
+    assistant:
+    - assistant
+val_set_size: 0.05
+output_dir: ./lora-out-qwen2_5-coder-14b-instruct
+sequence_len: 4096
+sample_packing: true
+pad_to_sequence_len: true
+micro_batch_size: 2
+gradient_accumulation_steps: 4
+num_epochs: 3
+optimizer: paged_adamw_8bit
+learning_rate: 0.0002
+lr_scheduler: cosine
+warmup_ratio: 0.03
+weight_decay: 0.01
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+flash_attention: true
+bf16: auto
+fp16: false
+tf32: true
+logging_steps: 10
+eval_steps: 50
+save_strategy: steps
+save_steps: 100
+save_total_limit: 3
+seed: 42

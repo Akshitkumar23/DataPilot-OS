@@ -901,6 +901,89 @@ class InvestigationStore:
             )
         return checkpoint_id
 
+    def update_task_status(self, task_id: str, status: str) -> None:
+        with self._transaction(write=True) as connection:
+            connection.execute(
+                "UPDATE task_runs SET status = ?, updated_at = ? WHERE task_id = ?",
+                (status, _now(), task_id),
+            )
+
+    def record_receipt(
+        self,
+        task_id: str,
+        receipt: Mapping[str, Any] | str,
+        *,
+        idempotency_key: str,
+        receipt_id: str | None = None,
+    ) -> str:
+        receipt_id = _identifier(receipt_id, "receipt")
+        receipt_json = receipt if isinstance(receipt, str) else _json(dict(receipt))
+        with self._transaction(write=True) as connection:
+            existing = connection.execute(
+                "SELECT receipt_id FROM receipts WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            connection.execute(
+                "INSERT INTO receipts VALUES (?, ?, ?, ?, ?)",
+                (receipt_id, task_id, receipt_json, idempotency_key, _now()),
+            )
+        return receipt_id
+
+    def get_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM receipts WHERE receipt_id = ?", (receipt_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "receipt_id": row["receipt_id"],
+            "task_id": row["task_id"],
+            "receipt": _decode(row["receipt_json"]),
+            "idempotency_key": row["idempotency_key"],
+            "created_at": row["created_at"],
+        }
+
+    def list_receipts(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        with self._transaction() as connection:
+            if task_id:
+                rows = connection.execute(
+                    "SELECT * FROM receipts WHERE task_id = ? ORDER BY created_at", (task_id,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM receipts ORDER BY created_at"
+                ).fetchall()
+        return [
+            {
+                "receipt_id": r["receipt_id"],
+                "task_id": r["task_id"],
+                "receipt": _decode(r["receipt_json"]),
+                "idempotency_key": r["idempotency_key"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def list_investigations(self) -> list[dict[str, Any]]:
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT * FROM investigations ORDER BY created_at ASC"
+            ).fetchall()
+        return [
+            {
+                "investigation_id": r["investigation_id"],
+                "spec": _decode(r["spec_json"]),
+                "status": r["status"],
+                "version": int(r["version"]),
+                "idempotency_key": r["idempotency_key"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
     def resume_task(self, task_id: str) -> dict[str, Any] | None:
         with self._transaction() as connection:
             task = connection.execute("SELECT * FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()

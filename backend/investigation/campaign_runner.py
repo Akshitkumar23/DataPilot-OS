@@ -201,6 +201,11 @@ class InvestigationCampaignRunner:
             status="SUCCESS",
         )
         receipt_dict = receipt.model_dump()
+        try:
+            from backend.ds_engine.execution_receipt import receipt_repo
+            receipt_repo.save_receipt(receipt)
+        except Exception as exc:
+            logger.warning("Could not persist receipt in receipt_repo: %s", exc)
 
         # Synthesize 7-section Executive Decision Report
         report_markdown = self.synthesizer.synthesize_report(
@@ -223,6 +228,21 @@ class InvestigationCampaignRunner:
 
         # Record final report artifact in store
         if store is not None:
+            try:
+                store.update_task_status(resolved_task_id, "completed")
+            except Exception as exc:
+                logger.warning("Could not update task status: %s", exc)
+
+            try:
+                store.record_receipt(
+                    task_id=resolved_task_id,
+                    receipt=receipt_dict,
+                    idempotency_key=f"{resolved_inv_id}:{resolved_task_id}:receipt:final",
+                    receipt_id=receipt_dict.get("receipt_id"),
+                )
+            except Exception as exc:
+                logger.warning("Could not persist final receipt in receipts table: %s", exc)
+
             try:
                 store.record_evidence_artifact(
                     task_id=resolved_task_id,
