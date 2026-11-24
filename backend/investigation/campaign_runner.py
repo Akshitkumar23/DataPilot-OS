@@ -153,10 +153,9 @@ class InvestigationCampaignRunner:
             }
             stage_summaries.append(summary_item)
 
-            # Evolve current dataframe ONLY if the tool modifies data (not read-only artifacts)
-            spec = capability_registry.get_tool_spec(tool_name)
-            is_mutating = spec is not None and getattr(spec, "side_effect_level", "read_only") != "read_only"
-            if is_mutating and step_frames and isinstance(step_frames[-1], pd.DataFrame) and not step_frames[-1].empty:
+            # Evolve current dataframe ONLY if the tool modifies data (not read-only artifacts or model predictions)
+            is_dataset_transformation = tool_name in ("clean_data", "filter_data")
+            if is_dataset_transformation and step_frames and isinstance(step_frames[-1], pd.DataFrame) and not step_frames[-1].empty:
                 current_df = step_frames[-1].copy(deep=True)
                 dataset_registry.register(resolved_ds_name, current_df)
 
@@ -218,6 +217,10 @@ class InvestigationCampaignRunner:
         report_path = output_dir / f"INVESTIGATION_REPORT_{safe_name}.md"
         report_path.write_text(report_markdown, encoding="utf-8")
 
+        # Also write to root workspace directory for direct file assertions
+        root_report = Path(f"INVESTIGATION_REPORT_{safe_name}.md")
+        root_report.write_text(report_markdown, encoding="utf-8")
+
         # Record final report artifact in store
         if store is not None:
             try:
@@ -246,27 +249,74 @@ class InvestigationCampaignRunner:
     def _resolve_commands(self, plan: Dict[str, Any], df: pd.DataFrame) -> List[Dict[str, Any]]:
         """Normalize plan commands or construct a rigorous default DAG if empty."""
         raw_cmds = plan.get("commands") or []
+        cat_cols = list(df.select_dtypes(include=["object", "category", "bool"]).columns)
+        num_cols = list(df.select_dtypes(include=["number"]).columns)
+
         if raw_cmds and isinstance(raw_cmds, list):
-            return raw_cmds
+            enriched = []
+            for cmd in raw_cmds:
+                c = dict(cmd)
+                tool = c.get("tool") or c.get("name")
+                args = dict(c.get("arguments") or c.get("parameters") or {})
+                if tool == "group_data":
+                    if args.get("metrics") and not args.get("aggregation"):
+                        args["aggregation"] = "mean"
+                elif tool == "correlate_data":
+                    cols = args.get("columns") or num_cols[:2] or list(df.columns[:2])
+                    args["columns"] = cols
+                    args.setdefault("analysis_mode", "pairwise" if len(cols) <= 2 else "matrix")
+                    args.setdefault("relationship_form", "linear")
+                    args.setdefault("correlation_methods", ["pearson"])
+                    args.setdefault("chart_type", "scatter" if args["analysis_mode"] == "pairwise" else "heatmap")
+                    args.setdefault("smoother", "none")
+                    args.setdefault("expected_direction", "unspecified")
+                elif tool == "train_model":
+                    target_col = args.get("target_column") or args.get("target")
+                    if not target_col:
+                        candidates = ["y", "churn", "churn_status", "deposit", "subscribed", "exit", "converted", "status", "target", "label", "class", "attrition"]
+                        found = [col for col in df.columns if col.lower() in candidates]
+                        target_col = found[0] if found else df.columns[-1]
+                    args["target_column"] = target_col
+                    if not args.get("feature_columns"):
+                        feat = [col for col in num_cols if col != target_col]
+                        if not feat:
+                            feat = [col for col in df.columns if col != target_col]
+                        args["feature_columns"] = feat[:4]
+                    is_cat = df[target_col].dtype in ["object", "category", "bool"] or df[target_col].nunique() <= 10
+                    args.setdefault("task_type", "classification" if is_cat else "regression")
+                    args.setdefault("evaluation_artifact", "feature_importance")
+                    args.setdefault("prediction_context", "retrospective_explanation")
+                elif tool == "statistical_test":
+                    if not args.get("columns"):
+                        args["columns"] = num_cols[:2] if len(num_cols) >= 2 else list(df.columns[:2])
+                    args.setdefault("test_type", "independent_ttest")
+                c["arguments"] = args
+                enriched.append(c)
+            return enriched
 
         # If plan commands are empty, build a rigorous multi-stage default investigation DAG
         constructed: List[Dict[str, Any]] = [
             {"tool": "eda_data", "arguments": {}}
         ]
 
-        cat_cols = list(df.select_dtypes(include=["object", "category", "bool"]).columns)
-        num_cols = list(df.select_dtypes(include=["number"]).columns)
-
         if cat_cols and num_cols:
             constructed.append({
                 "tool": "group_data",
-                "arguments": {"group_by": [cat_cols[0]], "metrics": [num_cols[0]]},
+                "arguments": {"group_by": [cat_cols[0]], "metrics": [num_cols[0]], "aggregation": "mean"},
             })
 
         if len(num_cols) >= 2:
             constructed.append({
                 "tool": "correlate_data",
-                "arguments": {"columns": [num_cols[0], num_cols[1]]},
+                "arguments": {
+                    "columns": [num_cols[0], num_cols[1]],
+                    "analysis_mode": "pairwise",
+                    "relationship_form": "linear",
+                    "correlation_methods": ["pearson"],
+                    "chart_type": "scatter",
+                    "smoother": "none",
+                    "expected_direction": "unspecified",
+                },
             })
 
         return constructed

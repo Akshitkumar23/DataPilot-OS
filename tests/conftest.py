@@ -2,6 +2,8 @@ import os
 import sys
 import pytest
 
+os.environ.setdefault("DATAPILOT_SIGNING_KEY", "datapilot-phase21-autonomous-investigation-key")
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 

@@ -1758,7 +1758,7 @@ def chat_copilot(req: ChatRequest):
                         if isinstance(exc, PermissionDeniedError):
                             _stored_plan_error(request_id, "PLAN_APPROVAL_INVALID", exc.message, 422)
                         raise
-                if task_id and stored_plan.get("investigation_lifecycle"):
+                if task_id and stored_plan.get("investigation_lifecycle") and not _is_investigation_plan(stored_plan):
                     try:
                         lifecycle_context = _prepare_investigation_act(stored_plan, df, request_id, task_id)
                     except Exception as exc:

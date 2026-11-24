@@ -78,3 +78,19 @@ DataPilot OS is an offline-first, air-gapped, verifiable AI data science operati
 - [x] **Task 10D: Independent Adversarial Verification**
   - Test mutation boundaries, restart/replay/races, path escape, command bypass, corrupt persistence, and no-hidden-upload behavior.
   - Verify: `python -m pytest tests/test_phase17_adversarial.py -q` plus the exact regression files in `.gsd/phases/17/1-PLAN.md`.
+
+- [x] **Task 11: Phase 18 Reversible 14-Stage DS Investigation Lifecycle Engine**
+  - Implement durable state transitions, hash-verified evidence artifacts, and mid-run pause context recovery.
+  - Verify: `pytest tests/test_investigation_lifecycle_persistence.py tests/test_investigation_state_machine.py` -> 72 passed.
+
+- [x] **Task 12: Phase 19 Safe In-Place Local Path Investigation (Zero Uploads)**
+  - Native local path picker in Home Copilot, auto-source authorization grant, direct in-place DuckDB/Pandas querying without HTTP upload.
+  - Verify: `pytest tests/test_inplace_chat_integration.py` -> 13 passed.
+
+- [x] **Task 13: Phase 20 Lean UI & Backend Consolidation**
+  - Purged 7 unrendered studio components (~3,410 lines) and 4 dead backend files (~4,200 lines).
+  - Verify: `npm run build` -> 1,809 modules transformed in 760ms (0 errors).
+
+- [x] **Task 14: Phase 21 Autonomous Multi-Stage Investigation Decomposer & Execution Runner**
+  - Autonomous Campaign Planner decomposing natural language inquiries into 7-stage DAGs without hardcoding; Campaign Runner executing DAGs sequentially in Act mode; Report Synthesizer compiling 7-section senior data scientist executive reports sealed with HMAC-SHA256 receipts.
+  - Verify: `pytest tests/test_autonomous_investigation_e2e.py` -> 4/4 must-haves passed (100%).

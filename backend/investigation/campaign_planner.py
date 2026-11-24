@@ -318,13 +318,17 @@ class InvestigationCampaignPlanner:
             group_args: Dict[str, Any] = {
                 "group_by": [group_col],
                 "metric": target_col,
+                "metrics": [target_col],
                 "aggregation": "mean",
                 "chart_type": "bar",
             }
         else:
+            metric_col = numeric_features[0] if numeric_features else (categorical_features[0] if categorical_features else df.columns[0])
             group_args = {
                 "group_by": [group_col],
-                "aggregation": "count",
+                "metric": metric_col,
+                "metrics": [metric_col],
+                "aggregation": "mean" if (numeric_features and metric_col in numeric_features) else "count",
                 "chart_type": "bar",
             }
         commands.append({"tool": "group_data", "arguments": group_args})

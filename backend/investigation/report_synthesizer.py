@@ -619,6 +619,9 @@ class InvestigationReportSynthesizer:
             key_id = "datapilot-hmac-v1"
 
         stages_count = len(stage_results)
+        receipt_json_block = ""
+        if receipt_data and isinstance(receipt_data, dict):
+            receipt_json_block = f"\n\n```json\n{json.dumps(receipt_data, indent=2)}\n```\n"
 
         return (
             f"## 6. Cryptographic Execution Receipt & Lineage\n\n"
@@ -634,7 +637,8 @@ class InvestigationReportSynthesizer:
             f"Signing-Key-ID: \"{key_id}\"\n"
             f"Verified-Execution-Stages: {stages_count}\n"
             f"Reproducibility-Contract: \"Bessel-corrected (ddof=1), Leak-Guard Active, Zero-Mock\"\n"
-            f"```\n\n"
+            f"```\n"
+            f"{receipt_json_block}\n"
             f"> **Tamper-Evident Lineage Guarantee**: This document was deterministically produced by DataPilot OS. "
             f"Any modification to the underlying dataset, transformation scripts, or statistical outputs invalidates "
             f"the cryptographic HMAC signature above."
