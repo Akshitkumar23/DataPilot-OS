@@ -841,12 +841,15 @@ def delete_file(
             return ToolResult(success=False, tool_name="delete_file", path=path, error=f"Target does not exist: {path}", error_code="PATH_NOT_FOUND")
 
         authorized_roots = workspace_registry.get_authorized_workspaces()
-        containing_roots = [
-            root
-            for root in authorized_roots
-            if os.path.commonpath([os.path.normcase(os.path.abspath(resolved_path)), os.path.normcase(os.path.abspath(root))])
-            == os.path.normcase(os.path.abspath(root))
-        ]
+        containing_roots = []
+        for root in authorized_roots:
+            try:
+                target_abs = os.path.normcase(os.path.abspath(resolved_path))
+                root_abs = os.path.normcase(os.path.abspath(root))
+                if os.path.commonpath([target_abs, root_abs]) == root_abs:
+                    containing_roots.append(root)
+            except ValueError:
+                continue
         if not containing_roots:
             return ToolResult(success=False, tool_name="delete_file", path=resolved_path, error="No containing workspace is authorized.", error_code="PATH_NOT_AUTHORIZED")
         effect_workspace = max(containing_roots, key=len)
