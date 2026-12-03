@@ -1,4 +1,5 @@
 import json
+import io
 import subprocess
 import sys
 import time
@@ -74,14 +75,18 @@ def test_broker_rejects_method_before_worker_launch():
 def test_broker_timeout_terminates_worker(monkeypatch):
     class HungProcess:
         killed = False
+        stdin = io.BytesIO()
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
 
-        def communicate(self, *_args, **kwargs):
-            if "timeout" in kwargs:
-                raise subprocess.TimeoutExpired("worker", kwargs["timeout"])
-            return b"", b""
+        def poll(self):
+            return None
 
         def kill(self):
             self.killed = True
+
+        def wait(self, **_kwargs):
+            return 0
 
     process = HungProcess()
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: process)

@@ -125,11 +125,15 @@ class UIAAdapter:
         process = self._process(pid)
         rect = info.rectangle
         exe = process.exe()
-        dpi = 96
         try:
-            dpi = int(self._win32.GetDpiForWindow(int(info.handle)))
-        except Exception:
-            pass
+            dpi = int(ctypes.windll.user32.GetDpiForWindow(int(info.handle)))
+            import win32api
+
+            monitor_id = f"monitor:{int(win32api.MonitorFromWindow(int(info.handle), 2))}"
+        except Exception as exc:
+            raise UIAError("per-monitor DPI or monitor identity is unavailable") from exc
+        if not dpi:
+            raise UIAError("per-monitor DPI could not be determined")
         integrity_level, elevated = _integrity_level(pid)
         return DesktopWindowRef(
             hwnd=int(info.handle),
@@ -139,7 +143,7 @@ class UIAAdapter:
             executable_sha256=_sha256_file(exe),
             title_snapshot=str(info.name or ""),
             bounds=Bounds(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
-            monitor_id=f"window-monitor:{int(info.handle)}",
+            monitor_id=monitor_id,
             dpi_x=dpi,
             dpi_y=dpi,
             integrity_level=integrity_level,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import ctypes
 from typing import Any, Callable
 
 from .uia import UIAAdapter
@@ -67,24 +68,41 @@ class WorkerServer:
         return {"version": PROTOCOL_VERSION, "id": request["id"], "ok": True, "result": result}
 
 
-def main() -> int:
-    raw = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 2)
-    request_id = None
+def _enable_per_monitor_dpi_v2() -> None:
+    if sys.platform != "win32":
+        return
     try:
-        request = decode_frame(raw)
-        request_id = request["id"]
-        response = WorkerServer().dispatch(request)
+        if not ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            raise OSError("SetProcessDpiAwarenessContext returned false")
     except Exception as exc:
-        response = {
-            "version": PROTOCOL_VERSION,
-            "id": request_id,
-            "ok": False,
-            "error": {"code": type(exc).__name__, "message": str(exc)[:1000]},
-        }
-    encoded = json.dumps(response, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
-    sys.stdout.buffer.write(encoded)
-    sys.stdout.buffer.flush()
-    return 0 if response["ok"] else 2
+        raise RuntimeError("desktop worker requires Per-Monitor-DPI-Aware V2") from exc
+
+
+def main() -> int:
+    _enable_per_monitor_dpi_v2()
+    server = WorkerServer()
+    had_error = False
+    while True:
+        raw = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 2)
+        if not raw:
+            break
+        request_id = None
+        try:
+            request = decode_frame(raw)
+            request_id = request["id"]
+            response = server.dispatch(request)
+        except Exception as exc:
+            had_error = True
+            response = {
+                "version": PROTOCOL_VERSION,
+                "id": request_id,
+                "ok": False,
+                "error": {"code": type(exc).__name__, "message": str(exc)[:1000]},
+            }
+        encoded = json.dumps(response, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+        sys.stdout.buffer.write(encoded)
+        sys.stdout.buffer.flush()
+    return 2 if had_error else 0
 
 
 if __name__ == "__main__":
