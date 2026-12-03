@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, Field
 
 from backend.agent.audit import agent_audit
+from backend.agent.command_broker import SandboxUnavailableError, command_broker
+from backend.agent.command_manifest import CommandLimits, CommandManifest
 from backend.agent.permissions import (
     AgentAction,
     PermissionDeniedError,
@@ -1275,48 +1277,42 @@ def execute_command(
 
 
 
-        start_time = time.time()
-        timed_out = False
-        cancelled = False
-
-        # Set creationflags on Windows to avoid opening extra consoles
-        creationflags = 0
-        if sys.platform == "win32":
-            creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-
-        proc = subprocess.Popen(
-            cmd_list,
+        safe_env = {
+            key: os.environ[key]
+            for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT")
+            if key in os.environ
+        }
+        manifest = CommandManifest.create(
+            executable=resolved_exe,
+            argv=cmd_list,
             cwd=canon_cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-            creationflags=creationflags,
+            read_paths=(canon_cwd,),
+            write_paths=(canon_cwd,),
+            env=safe_env,
+            limits=CommandLimits(timeout_seconds=max(1, min(int(timeout_seconds), 3600))),
+            effect_class="non_reversible",
         )
-
-        _ACTIVE_PROCESSES[task_id] = proc
-
-        stdout_data, stderr_data = "", ""
         try:
-            stdout_data, stderr_data = proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc.pid)
-            try:
-                stdout_data, stderr_data = proc.communicate(timeout=2)
-            except Exception:
-                pass
-        finally:
-            _ACTIVE_PROCESSES.pop(task_id, None)
+            broker_result = command_broker.run(
+                manifest,
+                allow_reduced_isolation=bool(approval_token),
+            )
+        except SandboxUnavailableError as exc:
+            return ToolResult(
+                success=False,
+                tool_name="execute_command",
+                path=canon_cwd,
+                error=str(exc),
+                error_code="REDUCED_ISOLATION_APPROVAL_REQUIRED",
+                metadata={"isolation_mode": "unavailable", "manifest_hash": manifest.manifest_hash},
+            )
 
-        if task_id in _CANCELLED_TASKS:
-            cancelled = True
-            _CANCELLED_TASKS.discard(task_id)
-
-        duration_ms = int((time.time() - start_time) * 1000)
-        exit_code = proc.returncode if (not timed_out and not cancelled) else -1
+        timed_out = broker_result.timed_out
+        cancelled = task_id in _CANCELLED_TASKS
+        _CANCELLED_TASKS.discard(task_id)
+        duration_ms = broker_result.duration_ms
+        exit_code = -1 if cancelled else broker_result.exit_code
+        stdout_data, stderr_data = broker_result.stdout, broker_result.stderr
 
         # Redact secrets from output and command
         clean_stdout = redact_secrets(stdout_data or "")
@@ -1369,7 +1365,14 @@ def execute_command(
             },
             error=clean_stderr if not success else None,
             error_code=err_code,
-            metadata={"cwd": canon_cwd, "duration_ms": duration_ms},
+            metadata={
+                "cwd": canon_cwd,
+                "duration_ms": duration_ms,
+                "isolation_mode": broker_result.isolation_mode,
+                "manifest_hash": broker_result.manifest_hash,
+                "job_enforced": broker_result.job_enforced,
+                "isolation_warning": broker_result.warning,
+            },
         )
     except PermissionDeniedError as pde:
         return ToolResult(
