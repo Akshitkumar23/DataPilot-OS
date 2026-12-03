@@ -1,0 +1,3 @@
+# Windows-only UI Automation worker dependencies. Versions are pinned for reproducible packaging.
+pywinauto==0.6.9; sys_platform == "win32"
+psutil==7.2.2; sys_platform == "win32"

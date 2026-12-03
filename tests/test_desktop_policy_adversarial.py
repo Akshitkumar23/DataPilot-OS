@@ -32,7 +32,8 @@ def action(effect=EffectClass.REVERSIBLE, kind=ActionKind.INVOKE, **changes):
     ],
 )
 def test_model_cannot_downgrade_sensitive_effects(effect, expected):
-    result = DesktopPolicy().evaluate(action(effect), observation(), mode="act")
+    proposed = action(effect)
+    result = DesktopPolicy().evaluate(proposed, observation(proposed.target), mode="act")
     assert result.decision is expected
 
 
@@ -46,9 +47,10 @@ def test_changed_target_ambiguous_selector_and_secure_desktop_refuse():
 
 def test_plan_mutation_and_pointer_require_confirmation():
     policy = DesktopPolicy()
-    assert policy.evaluate(action(), observation(), mode="plan").decision is PolicyDecision.CONFIRM
+    proposed = action()
+    assert policy.evaluate(proposed, observation(proposed.target), mode="plan").decision is PolicyDecision.CONFIRM
     pointer = action(kind=ActionKind.POINTER, target_relative_point=(3, 4), selector=None)
-    result = policy.evaluate(pointer, observation(), mode="act")
+    result = policy.evaluate(pointer, observation(pointer.target), mode="act")
     assert result.decision is PolicyDecision.CONFIRM
     assert result.requires_strong_approval
 
