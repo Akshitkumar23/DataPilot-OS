@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from backend.agent.audit import agent_audit
 from backend.agent.command_broker import SandboxUnavailableError, command_broker
 from backend.agent.command_manifest import CommandLimits, CommandManifest
+from backend.agent.effect_journal import EffectJournal
 from backend.agent.permissions import (
     AgentAction,
     PermissionDeniedError,
@@ -32,6 +33,7 @@ from backend.agent.permissions import (
     enforce_operation_permission,
     workspace_registry,
 )
+from backend.agent.quarantine import QuarantineError, QuarantineManager
 from backend.agent.security import (
     DEFAULT_EXCLUDED_DIRS,
     SecurityContainmentError,
@@ -838,16 +840,44 @@ def delete_file(
         if not os.path.exists(resolved_path):
             return ToolResult(success=False, tool_name="delete_file", path=path, error=f"Target does not exist: {path}", error_code="PATH_NOT_FOUND")
 
-        if os.path.isdir(resolved_path):
-            shutil.rmtree(resolved_path)
-        else:
-            os.remove(resolved_path)
-
-        agent_audit.log(task_id="tool_exec", operation="delete_file", path=resolved_path, status="SUCCESS")
-
-        return ToolResult(success=True, tool_name="delete_file", path=resolved_path, output=f"Deleted: {resolved_path}")
+        authorized_roots = workspace_registry.get_authorized_workspaces()
+        containing_roots = [
+            root
+            for root in authorized_roots
+            if os.path.commonpath([os.path.normcase(os.path.abspath(resolved_path)), os.path.normcase(os.path.abspath(root))])
+            == os.path.normcase(os.path.abspath(root))
+        ]
+        if not containing_roots:
+            return ToolResult(success=False, tool_name="delete_file", path=resolved_path, error="No containing workspace is authorized.", error_code="PATH_NOT_AUTHORIZED")
+        effect_workspace = max(containing_roots, key=len)
+        if os.path.normcase(resolved_path) == os.path.normcase(effect_workspace):
+            return ToolResult(success=False, tool_name="delete_file", path=resolved_path, error="Workspace root cannot be deleted.", error_code="PROTECTED_ROOT")
+        state_root = Path(effect_workspace) / ".datapilot"
+        journal = EffectJournal(state_root / "effects.db")
+        quarantine = QuarantineManager(state_root / "trash", journal)
+        metadata = quarantine.quarantine(
+            resolved_path,
+            task_id="tool_exec",
+            approval_id=approval_token,
+        )
+        agent_audit.log(
+            task_id="tool_exec",
+            operation="quarantine_path",
+            path=resolved_path,
+            status="SUCCESS",
+            details={"effect_id": metadata["effect_id"], "bytes": metadata["bytes"]},
+        )
+        return ToolResult(
+            success=True,
+            tool_name="delete_file",
+            path=resolved_path,
+            output=f"Moved to recoverable quarantine: {resolved_path}",
+            metadata={"effect_id": metadata["effect_id"], "undo_available": True, "effect_class": "reversible"},
+        )
     except PermissionDeniedError as pde:
         return ToolResult(success=False, tool_name="delete_file", path=path, error=pde.message, error_code=pde.code, metadata={"requires_approval": pde.requires_approval})
+    except QuarantineError as exc:
+        return ToolResult(success=False, tool_name="delete_file", path=path, error=str(exc), error_code="QUARANTINE_ERROR")
     except Exception as exc:
         return ToolResult(success=False, tool_name="delete_file", path=path, error=str(exc), error_code="DELETE_ERROR")
 
