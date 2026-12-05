@@ -37,13 +37,18 @@ def test_p0_filter_dict_preservation():
         "raw_query": "Filter sales > 500"
     }
 
+    from backend.intelligence.ollama_service import ollama_service, OllamaReadinessStatus
+
     orig_extract = SemanticPlanner.extract_semantic_intent
+    orig_ready = ollama_service.verify_ready
     SemanticPlanner.extract_semantic_intent = classmethod(lambda cls, **kwargs: mock_plan)
+    ollama_service.verify_ready = lambda: OllamaReadinessStatus(ready=True, model="qwen2.5:7b-instruct")
 
     try:
         res = QueryOrchestrator.process_query(query_raw="Filter sales > 500", df=df)
     finally:
         SemanticPlanner.extract_semantic_intent = orig_extract
+        ollama_service.verify_ready = orig_ready
 
     assert res.status == "SUCCEEDED", f"Query failed: {res.error}"
     assert res.result is not None, "Result is None"
@@ -82,8 +87,12 @@ def test_multistep_aggregate_exact_values():
         "raw_query": "Filter sales > 500 and average balance by region"
     }
 
+    from backend.intelligence.ollama_service import ollama_service, OllamaReadinessStatus
+
     orig_extract = SemanticPlanner.extract_semantic_intent
+    orig_ready = ollama_service.verify_ready
     SemanticPlanner.extract_semantic_intent = classmethod(lambda cls, **kwargs: mock_plan)
+    ollama_service.verify_ready = lambda: OllamaReadinessStatus(ready=True, model="qwen2.5:7b-instruct")
 
     try:
         res = QueryOrchestrator.process_query(
@@ -92,6 +101,7 @@ def test_multistep_aggregate_exact_values():
         )
     finally:
         SemanticPlanner.extract_semantic_intent = orig_extract
+        ollama_service.verify_ready = orig_ready
 
     assert res.status == "SUCCEEDED", f"Query failed: {res.error}"
     assert res.result is not None, "Response result is None"
@@ -122,9 +132,11 @@ def test_multistep_aggregate_exact_values():
 def test_malformed_ollama_json_produces_invalid_plan():
     """Negative Test: Malformed or unknown LLM intent yields INTENT_PLAN_INVALID without EDA fallback."""
     df = get_test_dataset()
-    from backend.intelligence.ollama_service import ollama_service, OllamaResponse
+    from backend.intelligence.ollama_service import ollama_service, OllamaResponse, OllamaReadinessStatus
 
     orig_req = ollama_service.structured_request
+    orig_ready = ollama_service.verify_ready
+    ollama_service.verify_ready = lambda: OllamaReadinessStatus(ready=True, model="qwen2.5:7b-instruct")
     ollama_service.structured_request = lambda req: OllamaResponse(
         success=True,
         content='{"primary_intent": "UNKNOWN_GARBAGE_INTENT"}',
@@ -135,6 +147,7 @@ def test_malformed_ollama_json_produces_invalid_plan():
         res = QueryOrchestrator.process_query(query_raw="Some random query", df=df)
     finally:
         ollama_service.structured_request = orig_req
+        ollama_service.verify_ready = orig_ready
 
     assert res.status == "FAILED", "Expected query failure for invalid LLM intent"
     assert res.error.code in ("INTENT_PLAN_INVALID", "LOOP_NO_PROGRESS"), f"Expected INTENT_PLAN_INVALID or LOOP_NO_PROGRESS, got {res.error.code}"
