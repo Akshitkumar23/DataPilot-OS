@@ -36,7 +36,10 @@ def window(**changes):
 def test_window_identity_does_not_trust_title_or_hwnd_alone():
     first = window()
     reused = window(process_started_at=first.process_started_at + 1)
-    renamed = window(title_snapshot="Renamed")
+    renamed = window(
+        process_started_at=first.process_started_at,
+        title_snapshot="Renamed",
+    )
     assert first.identity != reused.identity
     assert first.identity == renamed.identity
 

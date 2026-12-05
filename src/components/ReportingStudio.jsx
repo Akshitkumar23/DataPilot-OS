@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   FileText, Download, Printer, RefreshCw, AlertTriangle, CheckCircle2,
   Database, Activity, BarChart2, Brain, TrendingUp, Layers, HelpCircle,
-  ChevronRight, ExternalLink, ShieldCheck, Clock, Award
+  ShieldCheck, Award
 } from 'lucide-react';
 import { API, getAuthHeaders } from '../apiConfig';
 
@@ -23,12 +23,18 @@ export default function ReportingStudio({ activeDataset }) {
       const res = await fetch(`${API}/api/reports/evidence?dataset_id=${encodeURIComponent(activeDataset.id)}`, {
         headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        const data = await res.json();
-        setEvidencePackage(data);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.detail?.message
+          || (typeof data?.detail === 'string' ? data.detail : null)
+          || data?.message
+          || `Failed to load report evidence (HTTP ${res.status}).`;
+        setErrorMessage(msg);
+        return;
       }
+      setEvidencePackage(data);
     } catch (err) {
-      console.error('Failed to load report evidence:', err);
+      setErrorMessage(`Failed to load report evidence: ${err.message}`);
     } finally {
       setIsLoadingEvidence(false);
     }
@@ -91,6 +97,7 @@ export default function ReportingStudio({ activeDataset }) {
   // 4. Export Standalone HTML
   const handleExportHtml = async () => {
     if (!activeDataset?.id) return;
+    setErrorMessage(null);
     try {
       const res = await fetch(`${API}/api/reports/export?dataset_id=${encodeURIComponent(activeDataset.id)}`, {
         headers: getAuthHeaders(),
@@ -104,35 +111,73 @@ export default function ReportingStudio({ activeDataset }) {
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
       } else {
-        alert('Please generate a report first before exporting.');
+        const errData = await res.json().catch(() => null);
+        setErrorMessage(
+          errData?.detail?.message ||
+          (typeof errData?.detail === 'string' ? errData.detail : null) ||
+          errData?.message ||
+          'Please generate a report first before exporting.'
+        );
       }
     } catch (err) {
-      alert(`Export failed: ${err.message}`);
+      setErrorMessage(`Export failed: ${err.message}`);
     }
   };
 
-  // 5. Print Preview / Window Print
+  // 5. In-App Printable Iframe (Electron-safe; window.open is blocked by setWindowOpenHandler)
   const handlePrint = async () => {
     if (!activeDataset?.id) return;
+    setErrorMessage(null);
     try {
       const res = await fetch(`${API}/api/reports/export?dataset_id=${encodeURIComponent(activeDataset.id)}`, {
         headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        const html = await res.text();
-        const printWindow = window.open('', '_blank');
-        if (printWindow) {
-          printWindow.document.write(html);
-          printWindow.document.close();
-          setTimeout(() => {
-            printWindow.focus();
-            printWindow.print();
-          }, 400);
-        }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setErrorMessage(
+          errData?.detail?.message ||
+          (typeof errData?.detail === 'string' ? errData.detail : null) ||
+          errData?.message ||
+          'Please generate a report first before printing.'
+        );
+        return;
       }
+      const html = await res.text();
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(iframe);
+
+      const cleanup = () => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      };
+
+      const doc = iframe.contentDocument || iframe.contentWindow?.document;
+      if (!doc || !iframe.contentWindow) {
+        cleanup();
+        window.print();
+        return;
+      }
+      doc.open();
+      doc.write(html);
+      doc.close();
+      setTimeout(() => {
+        try {
+          iframe.contentWindow.focus();
+          iframe.contentWindow.print();
+        } finally {
+          setTimeout(cleanup, 1000);
+        }
+      }, 250);
     } catch (err) {
-      window.print();
+      setErrorMessage(`Print preview failed: ${err.message}`);
     }
   };
 

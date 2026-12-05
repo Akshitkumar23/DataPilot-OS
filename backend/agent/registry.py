@@ -13,6 +13,11 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from backend.agent.permissions import AgentPolicy
+from backend.agent.execution_context import (
+    ApprovalOutcome,
+    ToolExecutionContext,
+    classify_tool_approval,
+)
 from backend.agent.tools import ToolResult
 
 logger = logging.getLogger(__name__)
@@ -39,11 +44,7 @@ class AgentTool:
     def requires_approval(self, policy: AgentPolicy) -> bool:
         """Evaluates whether this tool requires explicit human approval under the given policy."""
         if policy == AgentPolicy.REVIEW:
-            return self.category in (
-                ToolCategory.WORKSPACE_WRITE,
-                ToolCategory.DESTRUCTIVE,
-                ToolCategory.EXECUTE_COMMAND,
-            )
+            return True
         elif policy == AgentPolicy.AUTO_EDIT:
             return self.category in (
                 ToolCategory.DESTRUCTIVE,
@@ -99,7 +100,13 @@ class ToolRegistry:
             return True  # Fail-closed for unknown tools
         return tool.requires_approval(policy)
 
-    def dispatch(self, tool_name: str, args: Dict[str, Any], task_id: str) -> ToolResult:
+    def dispatch(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        task_id: str,
+        execution_context: Optional[ToolExecutionContext] = None,
+    ) -> ToolResult:
         """Dispatches execution to the registered tool handler."""
         tool = self._tools.get(tool_name)
         if not tool:
@@ -110,12 +117,67 @@ class ToolRegistry:
                 error_code="UNKNOWN_TOOL",
             )
 
+        if execution_context is None:
+            return ToolResult(
+                success=False,
+                tool_name=tool_name,
+                error="A server-issued tool execution context is required.",
+                error_code="EXECUTION_CONTEXT_REQUIRED",
+            )
+
         kwargs = dict(args)
+        if execution_context is not None:
+            from backend.agent.permissions import workspace_registry
+
+            if not isinstance(execution_context, ToolExecutionContext):
+                return ToolResult(success=False, tool_name=tool_name, error="Invalid tool execution context.", error_code="INVALID_EXECUTION_CONTEXT")
+            if not execution_context.is_internal_trusted:
+                if execution_context.task_id != task_id:
+                    return ToolResult(success=False, tool_name=tool_name, error="Execution context task binding mismatch.", error_code="EXECUTION_CONTEXT_MISMATCH")
+                if (
+                    execution_context.policy_version != workspace_registry.get_policy_version()
+                    or execution_context.scope_version != workspace_registry.get_scope_version()
+                    or execution_context.policy != workspace_registry.get_policy().value
+                    or execution_context.expanded_scope != workspace_registry.get_expanded_filesystem_scope()
+                ):
+                    return ToolResult(success=False, tool_name=tool_name, error="Access policy or scope changed; request a fresh approval.", error_code="STALE_EXECUTION_CONTEXT")
+
+                effect = "read_only" if tool.category in {ToolCategory.READ_ONLY, ToolCategory.VERIFICATION} else "mutating"
+                decision = classify_tool_approval(
+                    execution_context.policy,
+                    tool_name,
+                    kwargs,
+                    effect,
+                    destructive=tool.category == ToolCategory.DESTRUCTIVE,
+                    expanded_scope=execution_context.expanded_scope,
+                )
+                if decision.outcome is ApprovalOutcome.DENY:
+                    return ToolResult(success=False, tool_name=tool_name, error=decision.reason, error_code="TOOL_DENIED", metadata={"side_effect_level": decision.side_effect_level})
+                if decision.requires_approval and not execution_context.approval_token:
+                    return ToolResult(
+                        success=False,
+                        tool_name=tool_name,
+                        error=decision.reason,
+                        error_code="APPROVAL_REQUIRED",
+                        metadata={
+                            "status": "AWAITING_APPROVAL",
+                            "side_effect_level": decision.side_effect_level,
+                            "policy": execution_context.policy,
+                            "policy_version": execution_context.policy_version,
+                            "scope_version": execution_context.scope_version,
+                        },
+                    )
+                if execution_context.approval_token:
+                    kwargs.setdefault("approval_token", execution_context.approval_token)
         # Check if the tool handler expects task_id
         try:
             sig = inspect.signature(tool.handler)
+            if "approval_token" not in sig.parameters:
+                kwargs.pop("approval_token", None)
             if "task_id" in sig.parameters and "task_id" not in kwargs:
                 kwargs["task_id"] = task_id
+            if "run_id" in sig.parameters and "run_id" not in kwargs:
+                kwargs["run_id"] = task_id
         except Exception:
             pass
 

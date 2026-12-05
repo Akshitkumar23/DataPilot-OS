@@ -1,26 +1,24 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  FolderOpen, ChevronUp, ChevronDown, Terminal, Database, Brain, Lock,
-  Code as CodeIcon, BarChart2, Layers, GitBranch, History, Play, Sparkles, Activity,
+  FolderOpen, Terminal, Database, Brain, Lock,
+  Code as CodeIcon, BarChart2, Layers, GitBranch, History, Play, Activity,
   PlugZap, Eraser, Shuffle, LineChart, BrainCircuit, BarChart3, Code2, Table,
-  FileSpreadsheet, UploadCloud, CheckCircle2, ArrowRight, RefreshCw, Plus
+  FileSpreadsheet, UploadCloud, CheckCircle2, ArrowRight, RefreshCw, Plus,
+  AlertTriangle, Info, X, PanelRightOpen
 } from 'lucide-react';
 
 import './index.css';
 
 // Components
 import TitleBar from './components/TitleBar';
-import StatusBar from './components/StatusBar';
 import TerminalHUD from './components/TerminalHUD';
 import AICoPilot from './components/AICoPilot';
 import Ribbon from './components/Ribbon';
 import Sidebar from './components/Sidebar';
 import DatasetManager from './components/DatasetManager';
-import IntentPanel from './components/IntentPanel';
 import AnalysisGraph from './components/AnalysisGraph';
 import CodePanel from './components/CodePanel';
 import ResultPanel from './components/ResultPanel';
-import InsightPanel from './components/InsightPanel';
 import ProductionPanel from './components/ProductionPanel';
 import WorkflowHistory from './components/WorkflowHistory';
 import DBConnectionModal from './components/DBConnectionModal';
@@ -28,7 +26,6 @@ import PlotZoomModal from './components/PlotZoomModal';
 import DataPreview from './components/DataPreview';
 import OperationPanel from './components/OperationPanel';
 import DataScienceStudio from './components/DataScienceStudio';
-import ReportView from './components/ReportView';
 import SqlStudio from './components/SqlStudio';
 import ReportingStudio from './components/ReportingStudio';
 import ReceiptsModal from './components/ReceiptsModal';
@@ -37,6 +34,24 @@ import { API, getAuthHeaders, fetchApiToken, formatApiError } from './apiConfig'
 import { logUserAction } from './utils/telemetry';
 import { normalizeResponseContract, STATUS_TYPES, DECISION_TYPES } from './utils/responseContract';
 import { createQueryPresentation } from './utils/queryResultPresentation';
+import { streamCopilotRun, artifactDocToPresentation } from './utils/runStreamClient';
+import { extractDatasetFilePathFromQuery } from './utils/datasetPathExtractor';
+
+const DEFAULT_COPILOT_WIDTH = 440;
+const MIN_COPILOT_WIDTH = 320;
+const MAX_COPILOT_WIDTH = 900;
+
+const clampCopilotWidth = (rawWidth) => {
+  const viewportMax = typeof window !== 'undefined' && window.innerWidth
+    ? Math.floor(window.innerWidth * 0.65)
+    : MAX_COPILOT_WIDTH;
+  const upperBound = Math.max(MIN_COPILOT_WIDTH, Math.min(MAX_COPILOT_WIDTH, viewportMax));
+  const parsed = Number(rawWidth);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return Math.min(DEFAULT_COPILOT_WIDTH, upperBound);
+  }
+  return Math.round(Math.min(upperBound, Math.max(MIN_COPILOT_WIDTH, parsed)));
+};
 
 function AppContent() {
   const { state: workflowState, dispatch: workflowDispatch } = useWorkflow();
@@ -58,6 +73,10 @@ function AppContent() {
   const [backendLifecycle, setBackendLifecycle] = useState(() => (
     typeof window !== 'undefined' && window.electron?.getBackendStatus ? 'starting' : 'unknown'
   ));
+  const backendLifecycleRef = useRef(backendLifecycle);
+  useEffect(() => {
+    backendLifecycleRef.current = backendLifecycle;
+  }, [backendLifecycle]);
   const [isSaving, setIsSaving] = useState(false);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -71,9 +90,12 @@ function AppContent() {
   const [externalCodeToRun, setExternalCodeToRun] = useState(null);
   const [zoomedImage, setZoomedImage] = useState(null);
   const [isDbModalOpen, setIsDbModalOpen] = useState(false);
+  const [folderPathPromptOpen, setFolderPathPromptOpen] = useState(false);
+  const [manualFolderPath, setManualFolderPath] = useState('');
+  const [folderPathError, setFolderPathError] = useState(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState(null);
-  const [systemMemory, setSystemMemory] = useState(null);
+  const [appNotice, setAppNotice] = useState(null); // { type: 'error' | 'info', message: string }
 
   const handleOpenReceiptModal = (receiptData = null) => {
     setActiveReceipt(receiptData);
@@ -87,21 +109,10 @@ function AppContent() {
   const [productionCheck, setProductionCheck] = useState(null);
   const [isProductionChecking, setIsProductionChecking] = useState(false);
   const [isProductionExecuting, setIsProductionExecuting] = useState(false);
-  const [isRightPanelCollapsed, setIsRightPanelCollapsed] = useState(() => {
-    return localStorage.getItem('datapilot_right_panel_collapsed') === 'true';
-  });
 
   const [isLeftSidebarCollapsed, setIsLeftSidebarCollapsed] = useState(() => {
     return localStorage.getItem('datapilot_left_sidebar_collapsed') === 'true';
   });
-
-  const toggleRightPanel = () => {
-    setIsRightPanelCollapsed(prev => {
-      const next = !prev;
-      localStorage.setItem('datapilot_right_panel_collapsed', String(next));
-      return next;
-    });
-  };
 
   const toggleLeftSidebar = () => {
     setIsLeftSidebarCollapsed(prev => {
@@ -111,11 +122,87 @@ function AppContent() {
     });
   };
 
+  const [copilotWidth, setCopilotWidth] = useState(() => {
+    const saved = localStorage.getItem('datapilot_copilot_width');
+    return saved ? clampCopilotWidth(saved) : clampCopilotWidth(DEFAULT_COPILOT_WIDTH);
+  });
+  const [isCopilotCollapsed, setIsCopilotCollapsed] = useState(() => {
+    return localStorage.getItem('datapilot_copilot_collapsed') === 'true';
+  });
+  const [isResizingCopilot, setIsResizingCopilot] = useState(false);
+  const copilotResizeCleanupRef = useRef(null);
+  const activeStreamTokenRef = useRef(0);
+
+  const toggleCopilotCollapsed = useCallback(() => {
+    setIsCopilotCollapsed(prev => {
+      const next = !prev;
+      localStorage.setItem('datapilot_copilot_collapsed', String(next));
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('datapilot_copilot_width', String(copilotWidth));
+  }, [copilotWidth]);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      setCopilotWidth(prev => clampCopilotWidth(prev));
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => {
+      window.removeEventListener('resize', handleWindowResize);
+      copilotResizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const handleCopilotResizeStart = useCallback((e) => {
+    if (isCopilotCollapsed) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    copilotResizeCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startWidth = copilotWidth;
+    setIsResizingCopilot(true);
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onPointerMove = (moveEv) => {
+      const delta = startX - moveEv.clientX;
+      setCopilotWidth(clampCopilotWidth(startWidth + delta));
+    };
+
+    const stopResizing = () => {
+      setIsResizingCopilot(false);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopResizing);
+      window.removeEventListener('pointercancel', stopResizing);
+      copilotResizeCleanupRef.current = null;
+    };
+
+    copilotResizeCleanupRef.current = stopResizing;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopResizing);
+    window.addEventListener('pointercancel', stopResizing);
+  }, [isCopilotCollapsed, copilotWidth]);
+
   // Theme Sync
   useEffect(() => {
     localStorage.setItem('datapilot_theme', theme);
   }, [theme]);
   const toggleTheme = () => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+
+  // Auto-clear app notification toast
+  useEffect(() => {
+    if (!appNotice) return undefined;
+    const timerId = setTimeout(() => setAppNotice(null), 7000);
+    return () => clearTimeout(timerId);
+  }, [appNotice]);
 
   // Global Keyboard Shortcuts
   useEffect(() => {
@@ -124,6 +211,9 @@ function AppContent() {
       if (e.key === 'Escape') {
         setIsDbModalOpen(false);
         setZoomedImage(null);
+        setFolderPathPromptOpen(false);
+        setFolderPathError(null);
+        setAppNotice(null);
       }
 
       // Do not interfere with typing in input/textarea elements
@@ -168,11 +258,16 @@ function AppContent() {
     const bridge = window.electron;
     if (!bridge?.getBackendStatus || !bridge?.onBackendStatusChange) return undefined;
     let active = true;
+    const applyLifecycle = (status) => {
+      if (!active || !status) return;
+      backendLifecycleRef.current = status;
+      setBackendLifecycle(status);
+    };
     bridge.getBackendStatus()
-      .then((status) => { if (active && status) setBackendLifecycle(status); })
-      .catch(() => { if (active) setBackendLifecycle('failed'); });
+      .then((status) => applyLifecycle(status))
+      .catch(() => applyLifecycle('failed'));
     const unsubscribe = bridge.onBackendStatusChange((status) => {
-      if (active && status) setBackendLifecycle(status);
+      applyLifecycle(status);
     });
     return () => {
       active = false;
@@ -184,9 +279,18 @@ function AppContent() {
   useEffect(() => {
     let isMounted = true;
     let timerId = null;
+    let isChecking = false;
+    let nextDelayMs = 800;
+
+    const scheduleNext = (delayMs) => {
+      nextDelayMs = delayMs;
+      if (!isMounted) return;
+      if (timerId) clearTimeout(timerId);
+      timerId = setTimeout(checkHealth, delayMs);
+    };
 
     const reportUnavailable = (statusCode = 'offline') => {
-      const isStarting = backendLifecycle === 'starting';
+      const isStarting = backendLifecycleRef.current === 'starting';
       setEngineStatus(isStarting ? 'starting' : statusCode);
       workflowDispatch({
         type: 'SET_OLLAMA_STATUS',
@@ -202,13 +306,21 @@ function AppContent() {
     };
 
     const checkHealth = async () => {
+      if (!isMounted || isChecking) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(nextDelayMs);
+        return;
+      }
+      isChecking = true;
       try {
-        const headers = await getAuthHeaders();
+        const headers = getAuthHeaders();
         const r = await fetch(`${API}/health`, { headers });
+        if (!isMounted) return;
         if (r.ok) {
           const data = await r.json();
           if (!isMounted) return;
           setEngineStatus('connected');
+          backendLifecycleRef.current = 'ready';
           setBackendLifecycle('ready');
           const isPlannerReady = Boolean(data.status === 'online' || data.intent_planner_ready || data.model_ready || data.model_gateway_status?.is_available);
           workflowDispatch({
@@ -218,67 +330,47 @@ function AppContent() {
               status: {
                 online: isPlannerReady,
                 phase: isPlannerReady ? 'ready' : 'unavailable',
-                model: data.configured_model || data.ollama_status?.model || 'qwen2.5:3b-instruct'
+                model: data.configured_model || data.ollama_status?.model || 'qwen2.5:7b-instruct'
               }
             }
           });
-          timerId = setTimeout(checkHealth, 8000);
+          scheduleNext(15000);
         } else {
-          if (!isMounted) return;
           reportUnavailable('disconnected');
-          timerId = setTimeout(checkHealth, 800);
+          scheduleNext(800);
         }
       } catch {
         if (!isMounted) return;
         reportUnavailable('offline');
-        timerId = setTimeout(checkHealth, 800);
+        scheduleNext(800);
+      } finally {
+        isChecking = false;
       }
     };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && isMounted) {
+        if (timerId) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        checkHealth();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     checkHealth();
     return () => {
       isMounted = false;
       if (timerId) clearTimeout(timerId);
-    };
-  }, [workflowDispatch, backendLifecycle]);
-
-  // Out-of-core streaming physical RAM telemetry polling (every 7 seconds)
-  useEffect(() => {
-    let isMounted = true;
-    let timerId = null;
-
-    const pollMemoryStatus = async () => {
-      try {
-        const headers = await getAuthHeaders();
-        const res = await fetch(`${API}/api/streaming/memory`, { headers });
-        if (res.ok) {
-          const data = await res.json();
-          if (isMounted) {
-            setSystemMemory(data);
-          }
-        } else {
-          if (isMounted) {
-            setSystemMemory(null);
-          }
-        }
-      } catch {
-        if (isMounted) {
-          setSystemMemory(null);
-        }
-      } finally {
-        if (isMounted) {
-          timerId = setTimeout(pollMemoryStatus, 7000);
-        }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-
-    pollMemoryStatus();
-
-    return () => {
-      isMounted = false;
-      if (timerId) clearTimeout(timerId);
-    };
-  }, []);
+  }, [workflowDispatch]);
 
   // Fetch Table Preview Data
   const fetchTableData = useCallback(async (datasetId = null) => {
@@ -375,15 +467,54 @@ function AppContent() {
     }
   }, [engineStatus, fetchDatasets, fetchWorkflows]);
 
-  // 3. Dataset Connection Handler
+  // 3. Dataset Hydration & Connection Handler
+  const hydrateConnectedDataset = useCallback((data, { fallbackName = 'Dataset', fallbackFormat = 'csv' } = {}) => {
+    if (!data) return null;
+    const rowCnt = data.total_rows ?? data.row_count ?? data.rows ?? data.rowCount ?? 0;
+    const colList = data.schema || data.columns || [];
+    const colCount = data.column_count ?? data.col_count ?? data.colCount ?? (Array.isArray(colList) ? colList.length : Object.keys(colList || {}).length);
+    const dsId = data.dataset_id || data.id || `ds_${Date.now()}`;
+
+    const ds = {
+      id: dsId,
+      dataset_id: dsId,
+      name: data.name || fallbackName,
+      rowCount: rowCnt,
+      colCount,
+      columns: colList,
+      schema: colList,
+      domain: data.estimated_domain || data.domain || null,
+      format: data.format || fallbackFormat,
+      loadedAt: Date.now()
+    };
+
+    logUserAction('DATASET_LOADED', { name: ds.name, rows: rowCnt, columns: colCount, format: ds.format });
+
+    setAppNotice(null);
+    datasetDispatch({ type: 'ADD_DATASET', payload: ds });
+    datasetDispatch({ type: 'SET_ACTIVE', payload: ds.id });
+    setActiveDataset(ds);
+    setSchema(colList);
+    setRowCount(rowCnt);
+    if (data.profile_summary) {
+      setDatasetProfile(data.profile_summary);
+    } else {
+      fetchDatasetProfile(dsId);
+    }
+    fetchTableData(dsId);
+    return ds;
+  }, [datasetDispatch, fetchDatasetProfile, fetchTableData]);
+
   const handleConnect = async (rawInput) => {
     if (engineStatus !== 'connected') {
-      const stateMessage = engineStatus === 'starting'
+      const isStarting = engineStatus === 'starting';
+      const stateMessage = isStarting
         ? 'DataPilot local service is still starting. Please wait until the AI Brain shows Online, then connect the dataset.'
         : 'DataPilot local service is unavailable. Restart the desktop app and wait for the AI Brain to show Online before connecting a dataset.';
-      alert(stateMessage);
+      setAppNotice({ type: isStarting ? 'info' : 'error', message: stateMessage });
       return;
     }
+    setAppNotice(null);
     try {
       await fetchApiToken();
 
@@ -471,43 +602,13 @@ function AppContent() {
         throw new Error(lastErrMsg || 'Dataset file could not be read or found on backend. Please try selecting a valid CSV/Excel file.');
       }
 
-      const rowCnt = data.total_rows ?? data.row_count ?? data.rows ?? data.rowCount ?? 0;
-      const colList = data.schema || data.columns || [];
-      const colCount = data.column_count ?? data.col_count ?? data.colCount ?? (Array.isArray(colList) ? colList.length : Object.keys(colList || {}).length);
       const fileName = typeof fileInput === 'string'
         ? (resolvedFileName || fileInput.split(/[/\\]/).pop())
         : (fileInput?.name || data.name || 'Dataset');
-      const dsId = data.dataset_id || data.id || `ds_${Date.now()}`;
-
-      const ds = {
-        id: dsId,
-        dataset_id: dsId,
-        name: data.name || fileName,
-        rowCount: rowCnt,
-        colCount: colCount,
-        columns: colList,
-        schema: colList,
-        domain: data.estimated_domain || data.domain || null,
-        format: data.format || sourceType,
-        loadedAt: Date.now()
-      };
-
-      logUserAction('DATASET_LOADED', { name: ds.name, rows: rowCnt, columns: colCount, format: ds.format });
-
-      datasetDispatch({ type: 'ADD_DATASET', payload: ds });
-      datasetDispatch({ type: 'SET_ACTIVE', payload: ds.id });
-      setActiveDataset(ds);
-      setSchema(colList);
-      setRowCount(rowCnt);
-      if (data.profile_summary) {
-        setDatasetProfile(data.profile_summary);
-      } else {
-        fetchDatasetProfile(dsId);
-      }
-      fetchTableData(dsId);
+      hydrateConnectedDataset(data, { fallbackName: fileName, fallbackFormat: sourceType });
     } catch (err) {
       logUserAction('DATASET_LOAD_FAILED', { error: err.message });
-      alert(`Dataset Connection Failed: ${err.message}`);
+      setAppNotice({ type: 'error', message: `Dataset Connection Failed: ${err.message}` });
     }
   };
 
@@ -603,6 +704,7 @@ function AppContent() {
   const handleSaveFile = async () => {
     if (!activeDataset) return;
     logUserAction('EXPORT_CSV_CLICKED', { dataset: activeDataset.name });
+    setAppNotice(null);
     setIsSaving(true);
     try {
       const activeId = datasetState.activeDatasetId;
@@ -626,10 +728,19 @@ function AppContent() {
           a.click();
           document.body.removeChild(a);
           URL.revokeObjectURL(url);
+        } else {
+          setAppNotice({ type: 'info', message: 'No rows available to export.' });
         }
+      } else {
+        const errJson = await expRes.json().catch(() => null);
+        setAppNotice({
+          type: 'error',
+          message: formatApiError(errJson, expRes.status) || `Dataset export failed (HTTP ${expRes.status}).`
+        });
       }
     } catch (err) {
       console.error('Export failed:', err);
+      setAppNotice({ type: 'error', message: `Dataset export failed: ${err.message}` });
     } finally {
       setIsSaving(false);
     }
@@ -673,11 +784,164 @@ function AppContent() {
     workflowDispatch({ type: 'PATCH_MESSAGE', payload });
   }, [workflowDispatch]);
 
-  const handleClearMessages = useCallback(() => {
-    workflowDispatch({ type: 'CLEAR_MESSAGES' });
+  const handleReplaceMessages = useCallback((msgs) => {
+    workflowDispatch({ type: 'SET_MESSAGES', payload: Array.isArray(msgs) ? msgs : [] });
   }, [workflowDispatch]);
 
+  const hasRichPresentation = (pres) => Boolean(
+    pres && (
+      (Array.isArray(pres.output_tables) && pres.output_tables.length > 0) ||
+      pres.plot_image ||
+      pres.plotly_spec ||
+      pres.echarts_option ||
+      pres.html_sandbox ||
+      pres.diff ||
+      pres.document_preview ||
+      pres.web_search ||
+      pres.web_page ||
+      pres.command_output ||
+      pres.python_result ||
+      pres.system_info ||
+      pres.reconciliation_report ||
+      (Array.isArray(pres.display_bundle) && pres.display_bundle.length > 0) ||
+      pres.download_url ||
+      Object.keys(pres.metrics || {}).length > 0 ||
+      pres.unsupported
+    )
+  );
+
+  const handleOpenArtifact = async (
+    artifactId,
+    { autoSwitch = true, expectedStreamToken = null, canvasOrder = null } = {}
+  ) => {
+    if (!artifactId) return null;
+    const isStaleStream = () => (
+      expectedStreamToken !== null && activeStreamTokenRef.current !== expectedStreamToken
+    );
+    if (isStaleStream()) return null;
+    try {
+      const res = await fetch(`${API}/api/artifacts/${encodeURIComponent(artifactId)}`, {
+        headers: getAuthHeaders()
+      });
+      if (isStaleStream()) return null;
+      if (!res.ok) {
+        const existingLocal = (workflowState.artifacts || []).find(
+          (item) => item && (item.artifact_id === artifactId || item.request_id === artifactId)
+        ) || (workflowState.executionRecord?.request_id === artifactId ? workflowState.executionRecord : null);
+        if (existingLocal) {
+          workflowDispatch({ type: 'SET_EXECUTION', payload: existingLocal });
+          if (autoSwitch) setCenterBottomTab('results');
+          return existingLocal;
+        }
+        return null;
+      }
+      const doc = await res.json();
+      if (isStaleStream()) return null;
+      const rawPresentation = artifactDocToPresentation(doc);
+      const numericCanvasOrder = Number(canvasOrder);
+      const pres = rawPresentation && Number.isFinite(numericCanvasOrder)
+        ? { ...rawPresentation, canvas_order: numericCanvasOrder }
+        : rawPresentation;
+      if (!pres) return null;
+
+      // Governed reports live in the Reporting Studio module, not the Results panel.
+      if (pres.artifact_type === 'report' || pres.report || pres.report_url) {
+        if (autoSwitch) setActiveModule('reports');
+        return pres;
+      }
+
+      // Receipt artifacts open the cryptographic Receipts modal (fetch canonical receipt by id).
+      if (pres.artifact_type === 'receipt' && pres.receipt_id) {
+        const rres = await fetch(`${API}/api/receipts/${encodeURIComponent(pres.receipt_id)}`, {
+          headers: getAuthHeaders()
+        });
+        if (isStaleStream()) return null;
+        if (rres.ok) {
+          const receipt = await rres.json();
+          if (autoSwitch) handleOpenReceiptModal(receipt);
+          return pres;
+        }
+      }
+
+      if (pres.reproducible_code && (autoSwitch || centerBottomTab === 'code')) {
+        workflowDispatch({ type: 'SET_CODE', payload: { code: pres.reproducible_code } });
+      }
+      if (hasRichPresentation(pres)) {
+        workflowDispatch({ type: 'APPEND_ARTIFACT', payload: pres });
+        workflowDispatch({ type: 'SET_EXECUTION', payload: pres });
+        if (autoSwitch) setCenterBottomTab('results');
+      }
+      return pres;
+    } catch (err) {
+      console.warn('Failed to fetch artifact:', err);
+      return null;
+    }
+  };
+
+  const [datasetVersionState, setDatasetVersionState] = useState(null);
+
+  const fetchDatasetVersions = async (dsId) => {
+    if (!dsId) {
+      setDatasetVersionState(null);
+      return null;
+    }
+    try {
+      const res = await fetch(`${API}/api/datasets/${encodeURIComponent(dsId)}/versions`, { headers: getAuthHeaders() });
+      if (!res.ok) return null;
+      const data = await res.json();
+      setDatasetVersionState(data);
+      return data;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleUndoDataset = async () => {
+    const dsId = datasetState?.activeDatasetId || activeDataset?.dataset_id || activeDataset?.id;
+    if (!dsId) return null;
+    const res = await fetch(`${API}/api/datasets/${encodeURIComponent(dsId)}/undo`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setDatasetVersionState(data);
+      fetchTableData(dsId);
+      fetchDatasetProfile(dsId);
+      return data;
+    }
+    return null;
+  };
+
+  const handleRedoDataset = async () => {
+    const dsId = datasetState?.activeDatasetId || activeDataset?.dataset_id || activeDataset?.id;
+    if (!dsId) return null;
+    const res = await fetch(`${API}/api/datasets/${encodeURIComponent(dsId)}/redo`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setDatasetVersionState(data);
+      fetchTableData(dsId);
+      fetchDatasetProfile(dsId);
+      return data;
+    }
+    return null;
+  };
+
+  const handleCancelRun = async (runId) => {
+    if (!runId) return null;
+    const res = await fetch(`${API}/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+    });
+    return res.ok ? res.json() : null;
+  };
+
   const handleSubmitQuery = async (queryOrPayload, requestedMode = 'act') => {
+    const submissionStreamToken = activeStreamTokenRef.current + 1;
+    activeStreamTokenRef.current = submissionStreamToken;
     const structuredPayload = queryOrPayload && typeof queryOrPayload === 'object' ? queryOrPayload : null;
     const query = structuredPayload?.query ?? queryOrPayload;
     const mode = structuredPayload?.mode ?? requestedMode;
@@ -698,26 +962,81 @@ function AppContent() {
     };
 
     let sourceAuth = structuredPayload?.source_authorization || null;
-    if (!sourceAuth && typeof query === 'string') {
-      const pathMatch = query.match(/(?:[A-Za-z]:[\\/]|(?:\.\.?|\~)[\\/])(?:[^:*?"<>|\r\n]+)/);
-      if (pathMatch) {
-        try {
-          const authRes = await fetch(`${API}/api/datasets/authorize-source`, {
-            method: 'POST',
-            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ file_path: pathMatch[0].trim() })
-          });
-          if (authRes.ok) {
-            const authData = await authRes.json();
-            sourceAuth = authData.source_authorization;
-          }
-        } catch (err) {
-          console.warn('Auto source authorization failed:', err);
+    const candidateDatasetPath = !sourceAuth ? extractDatasetFilePathFromQuery(query) : null;
+    if (candidateDatasetPath) {
+      try {
+        const authRes = await fetch(`${API}/api/datasets/authorize-source`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ file_path: candidateDatasetPath })
+        });
+        if (authRes.ok) {
+          const authData = await authRes.json();
+          sourceAuth = authData.source_authorization;
         }
+      } catch (err) {
+        console.warn('Auto source authorization failed:', err);
       }
     }
 
     try {
+      if (!structuredPayload?.plan_id && typeof structuredPayload?.onStreamEvent === 'function') {
+        const streamBody = {
+          query,
+          mode,
+          ...(sourceAuth ? { source_authorization: sourceAuth } : {}),
+          ...(structuredPayload?.model ? { model: structuredPayload.model } : {}),
+          ...(structuredPayload?.approval_id ? { approval_id: structuredPayload.approval_id } : {}),
+          ...(Array.isArray(structuredPayload?.approved_tool_calls) && structuredPayload.approved_tool_calls.length > 0
+            ? { approved_tool_calls: structuredPayload.approved_tool_calls }
+            : {}),
+          ...(Array.isArray(structuredPayload?.context_references) && structuredPayload.context_references.length > 0
+            ? { context_references: structuredPayload.context_references }
+            : {}),
+          dataset_id: activeDsId,
+          conversation_history: structuredPayload?.conversation_history || recentHistory,
+          context: contextPayload
+        };
+        const finalStreamPayload = await streamCopilotRun({
+          apiBase: API,
+          headers: getAuthHeaders(),
+          body: streamBody,
+          signal: structuredPayload.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'run_started') {
+              workflowDispatch({ type: 'CLEAR_ARTIFACTS' });
+              workflowDispatch({ type: 'SET_PHASE', payload: 'PLANNING' });
+            } else if (ev.type === 'tool_call_started') workflowDispatch({ type: 'SET_PHASE', payload: 'EXECUTING' });
+            else if (ev.type === 'artifact_created' && ev.artifact_id) {
+              handleOpenArtifact(ev.artifact_id, {
+                autoSwitch: activeModule === 'home' && centerBottomTab === 'results',
+                expectedStreamToken: submissionStreamToken,
+                canvasOrder: ev.seq ?? ev.payload?.seq ?? null,
+              });
+            } else if (ev.type === 'run_completed') {
+              workflowDispatch({ type: 'SET_ERROR', payload: null });
+              workflowDispatch({ type: 'SET_PHASE', payload: 'SUCCEEDED' });
+              if (ev.payload?.version_history) {
+                setDatasetVersionState(ev.payload.version_history);
+                if (ev.payload?.mutated_dataset_id) {
+                  fetchTableData(ev.payload.mutated_dataset_id);
+                  fetchDatasetProfile(ev.payload.mutated_dataset_id);
+                }
+              } else if (activeDsId) {
+                fetchDatasetVersions(activeDsId);
+              }
+            } else if (ev.type === 'run_cancelled') {
+              workflowDispatch({ type: 'SET_PHASE', payload: 'CANCELLED' });
+            } else if (ev.type === 'step_failed') {
+              workflowDispatch({ type: 'SET_ERROR', payload: ev.payload?.error_message || ev.payload?.error || 'Execution failed' });
+              workflowDispatch({ type: 'SET_PHASE', payload: 'FAILED' });
+            }
+            structuredPayload.onStreamEvent(ev);
+          }
+        });
+        return finalStreamPayload;
+      }
+
       const res = await fetch(`${API}/api/chat`, {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -728,8 +1047,16 @@ function AppContent() {
           ...(structuredPayload?.plan_id ? { plan_id: structuredPayload.plan_id } : {}),
           ...(structuredPayload?.plan_version ? { plan_version: structuredPayload.plan_version } : {}),
           ...(structuredPayload?.approval ? { approval: true } : {}),
+          ...(structuredPayload?.model ? { model: structuredPayload.model } : {}),
+          ...(structuredPayload?.approval_id ? { approval_id: structuredPayload.approval_id } : {}),
+          ...(Array.isArray(structuredPayload?.approved_tool_calls) && structuredPayload.approved_tool_calls.length > 0
+            ? { approved_tool_calls: structuredPayload.approved_tool_calls }
+            : {}),
+          ...(Array.isArray(structuredPayload?.context_references) && structuredPayload.context_references.length > 0
+            ? { context_references: structuredPayload.context_references }
+            : {}),
           dataset_id: activeDsId,
-          conversation_history: recentHistory,
+          conversation_history: structuredPayload?.conversation_history || recentHistory,
           context: contextPayload
         })
       });
@@ -788,6 +1115,12 @@ function AppContent() {
           candidate_columns: candidateCols,
           slot_filling: payload.slot_filling || normalized.slotFilling || null
         };
+      }
+
+      if (decisionVal === DECISION_TYPES.CONVERSE || decisionVal === 'converse') {
+        workflowDispatch({ type: 'SET_ERROR', payload: null });
+        workflowDispatch({ type: 'SET_PHASE', payload: 'SUCCEEDED' });
+        return payload;
       }
 
       if (
@@ -872,7 +1205,40 @@ function AppContent() {
 
       // Normalize the authoritative typed DS-OS result once. Every result tab
       // now reads the same tables, metrics, manifest and rendered artifacts.
-      const presentation = createQueryPresentation(payload);
+      const basePresentation = createQueryPresentation(payload);
+      const rawRes = payload?.result && typeof payload.result === 'object' ? payload.result : null;
+      const presentation = rawRes
+        ? {
+            ...basePresentation,
+            ...(Array.isArray(rawRes.display_bundle) ? { display_bundle: rawRes.display_bundle } : {}),
+            ...(rawRes.echarts_option || rawRes.chart?.echarts_option
+              ? { echarts_option: rawRes.echarts_option || rawRes.chart?.echarts_option }
+              : {}),
+            ...(rawRes.html_sandbox || rawRes.mcp_app
+              ? { html_sandbox: rawRes.html_sandbox || rawRes.mcp_app }
+              : {}),
+            ...(rawRes.diff ? { diff: rawRes.diff } : {}),
+            ...(rawRes.document_preview ? { document_preview: rawRes.document_preview } : {}),
+            ...(rawRes.web_search ? { web_search: rawRes.web_search } : {}),
+            ...(rawRes.web_page ? { web_page: rawRes.web_page } : {}),
+            ...(rawRes.command_output ? { command_output: rawRes.command_output } : {}),
+            ...(rawRes.python_result ? { python_result: rawRes.python_result } : {}),
+            ...(rawRes.system_info ? { system_info: rawRes.system_info } : {}),
+            ...(rawRes.reconciliation_report ? { reconciliation_report: rawRes.reconciliation_report } : {}),
+            ...(rawRes.download_url ? { download_url: rawRes.download_url } : {}),
+            ...(rawRes.artifact_id ? { artifact_id: rawRes.artifact_id } : {}),
+          }
+        : basePresentation;
+
+      const rawArtifactList = Array.isArray(payload?.artifacts)
+        ? payload.artifacts
+        : (Array.isArray(rawRes?.artifacts) ? rawRes.artifacts : null);
+      const normalizedArtifacts = rawArtifactList
+        ? rawArtifactList
+            .map((item) => (item && typeof item === 'object' && item.content && item.artifact_id ? artifactDocToPresentation(item) : item))
+            .filter(Boolean)
+        : (hasRichPresentation(presentation) ? [presentation] : []);
+
       if (presentation.reproducible_code) {
         workflowDispatch({
           type: 'SET_CODE',
@@ -885,7 +1251,7 @@ function AppContent() {
         payload: presentation
       });
       workflowDispatch({ type: 'SET_VALIDATION', payload: presentation.validationReport });
-      workflowDispatch({ type: 'SET_ARTIFACTS', payload: [] });
+      workflowDispatch({ type: 'SET_ARTIFACTS', payload: normalizedArtifacts });
 
       // ALWAYS switch to results tab so the user sees results immediately
       setCenterBottomTab('results');
@@ -1026,20 +1392,50 @@ function AppContent() {
     if (window.electron?.openDirectoryDialog) {
       window.electron.openDirectoryDialog().then(dirPath => {
         if (dirPath) {
-          handleConnect(dirPath);
+          setManualFolderPath(dirPath);
+          setFolderPathError(null);
+          setFolderPathPromptOpen(true);
         }
       }).catch(err => {
         console.warn('Native openDirectory failed:', err);
       });
     } else {
-      const manualPath = window.prompt('Enter local folder path to open or reconcile (e.g. C:/data/monthly_reports):');
-      if (manualPath && manualPath.trim()) {
-        handleConnect(manualPath.trim());
-      }
+      setManualFolderPath('');
+      setFolderPathError(null);
+      setFolderPathPromptOpen(true);
+    }
+  };
+
+  const handleConfirmManualFolder = async (e, intent = 'workspace') => {
+    if (e && e.preventDefault) e.preventDefault();
+    const trimmed = manualFolderPath.trim();
+    if (!trimmed) {
+      setFolderPathError('Please enter a local folder path.');
+      return;
+    }
+    setFolderPathError(null);
+    if (intent === 'reconcile') {
+      setFolderPathPromptOpen(false);
+      handleConnect(trimmed);
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/agent/workspaces/authorize`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ path: trimmed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.detail?.message || data?.detail?.error || `Authorization failed (${res.status})`);
+      setFolderPathPromptOpen(false);
+      setAppNotice({ type: 'info', message: `Workspace authorized: ${trimmed}` });
+    } catch (err) {
+      setFolderPathError(err?.message || 'Workspace authorization failed.');
     }
   };
 
   const handleLoadWorkflow = async (workflowId) => {
+    setAppNotice(null);
     try {
       const res = await fetch(`${API}/api/workflows/${workflowId}`, { headers: getAuthHeaders() });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1052,11 +1448,12 @@ function AppContent() {
       setProductionCheck(null);
       setLeftTab('graph');
     } catch (err) {
-      alert(`Workflow could not be loaded: ${err.message}`);
+      setAppNotice({ type: 'error', message: `Workflow could not be loaded: ${err.message}` });
     }
   };
 
   const handleDeleteWorkflow = async (workflowId) => {
+    setAppNotice(null);
     try {
       const res = await fetch(`${API}/api/workflows/${workflowId}`, {
         method: 'DELETE', headers: getAuthHeaders()
@@ -1067,7 +1464,7 @@ function AppContent() {
         workflowDispatch({ type: 'SET_WORKFLOW_ID', payload: null });
       }
     } catch (err) {
-      alert(`Workflow could not be deleted: ${err.message}`);
+      setAppNotice({ type: 'error', message: `Workflow could not be deleted: ${err.message}` });
     }
   };
 
@@ -1164,6 +1561,57 @@ function AppContent() {
         isCollapsed={isRibbonCollapsed}
         onToggleCollapse={() => setIsRibbonCollapsed(!isRibbonCollapsed)}
       />
+
+      {/* Floating Workstation Notification Toast */}
+      {appNotice && (
+        <div
+          role={appNotice.type === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          style={{
+            position: 'fixed',
+            top: 58,
+            right: 20,
+            zIndex: 9998,
+            maxWidth: 460,
+            minWidth: 280,
+            background: appNotice.type === 'error' ? '#450a0a' : '#0f172a',
+            border: `1px solid ${appNotice.type === 'error' ? '#991b1b' : '#0284c7'}`,
+            color: appNotice.type === 'error' ? '#fecaca' : '#bae6fd',
+            borderRadius: 8,
+            padding: '10px 14px',
+            boxShadow: '0 12px 32px rgba(0, 0, 0, 0.55)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 10,
+            fontSize: 12,
+            lineHeight: 1.45,
+          }}
+        >
+          {appNotice.type === 'error' ? (
+            <AlertTriangle size={16} color="#f87171" style={{ flexShrink: 0, marginTop: 1 }} />
+          ) : (
+            <Info size={16} color="#38bdf8" style={{ flexShrink: 0, marginTop: 1 }} />
+          )}
+          <span style={{ flex: 1, wordBreak: 'break-word' }}>{appNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setAppNotice(null)}
+            aria-label="Dismiss notification"
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: 'inherit',
+              cursor: 'pointer',
+              padding: 2,
+              display: 'flex',
+              alignItems: 'center',
+              opacity: 0.85,
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* 2. Main Dynamic Workspace Body */}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden', background: '#050811' }}>
@@ -1303,30 +1751,84 @@ function AppContent() {
               </div>
             </div>
 
-            {/* RIGHT SIDEBAR (Fluid responsive width: clamp(310px, 28vw, 420px)) */}
+            {/* RIGHT COPILOT SPLITTER & RESIZABLE COLLAPSIBLE PANEL */}
+            {!isCopilotCollapsed && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize Copilot panel"
+                title="Drag to resize Copilot panel (double-click to reset to 440px)"
+                className={`copilot-resize-splitter${isResizingCopilot ? ' is-resizing' : ''}`}
+                onPointerDown={handleCopilotResizeStart}
+                onDoubleClick={() => setCopilotWidth(clampCopilotWidth(DEFAULT_COPILOT_WIDTH))}
+              />
+            )}
             <div style={{
-              width: 'clamp(310px, 28vw, 420px)',
-              minWidth: 280,
-              maxWidth: 440,
-              borderLeft: '1px solid #1e293b',
-              background: '#0e1424',
+              width: isCopilotCollapsed ? 44 : copilotWidth,
+              minWidth: isCopilotCollapsed ? 44 : 320,
+              maxWidth: isCopilotCollapsed ? 44 : 'min(900px, 65vw)',
+              borderLeft: isCopilotCollapsed ? '1px solid #1a2921' : 'none',
+              background: '#060907',
               display: 'flex',
               flexDirection: 'column',
               flexShrink: 0,
               overflow: 'hidden',
               height: '100%',
-              transition: 'width 0.2s ease'
+              transition: isResizingCopilot ? 'none' : 'width 0.18s ease'
             }}>
+              {isCopilotCollapsed && (
+                <div style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  paddingTop: 10,
+                  gap: 14,
+                  height: '100%',
+                  background: '#0a0e0c'
+                }}>
+                  <button
+                    type="button"
+                    onClick={toggleCopilotCollapsed}
+                    title="Expand Copilot panel"
+                    aria-label="Expand Copilot panel"
+                    style={{
+                      background: '#0d1511',
+                      border: '1px solid #1f3529',
+                      color: '#6ee7b7',
+                      borderRadius: 6,
+                      width: 28,
+                      height: 28,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <PanelRightOpen size={15} />
+                  </button>
+                  <span style={{
+                    writingMode: 'vertical-rl',
+                    transform: 'rotate(180deg)',
+                    fontSize: 10,
+                    fontWeight: 700,
+                    letterSpacing: '0.08em',
+                    textTransform: 'uppercase',
+                    color: '#64748b',
+                    userSelect: 'none'
+                  }}>
+                    Copilot
+                  </span>
+                </div>
+              )}
               <div style={{
-                flex: isRightPanelCollapsed ? 1 : '1 1 54%',
+                flex: 1,
                 minHeight: 0,
-                borderBottom: isRightPanelCollapsed ? 'none' : '1px solid #1e293b',
                 overflow: 'hidden',
-                transition: 'flex 0.2s ease-in-out'
+                display: isCopilotCollapsed ? 'none' : 'flex',
+                flexDirection: 'column'
               }}>
                 <AICoPilot
                   activeDataset={activeDataset}
-                  schema={schema}
                   datasetLoaded={!!activeDataset}
                   onSaveFile={handleSaveFile}
                   isSaving={isSaving}
@@ -1338,12 +1840,19 @@ function AppContent() {
                   onZoomImage={setZoomedImage}
                   ollamaStatus={workflowState.ollamaStatus}
                   onSubmitQuery={handleSubmitQuery}
+                  onCancelRun={handleCancelRun}
+                  onOpenArtifact={(artId) => handleOpenArtifact(artId, { autoSwitch: true })}
+                  datasetVersionState={datasetVersionState}
+                  onUndoDataset={handleUndoDataset}
+                  onRedoDataset={handleRedoDataset}
                   onAddMessage={handleAddMessage}
                   appendMessage={handleAddMessage}
                   patchMessage={handlePatchMessage}
-                  clearMessages={handleClearMessages}
+                  onReplaceMessages={handleReplaceMessages}
                   messages={workflowState.messages || []}
                   workflowPhase={workflowState.phase}
+                  isCopilotCollapsed={isCopilotCollapsed}
+                  onToggleCopilotCollapse={toggleCopilotCollapsed}
                   onSelectTab={(tab) => {
                     setCenterBottomTab(tab);
                     if (tab === 'code') {
@@ -1357,62 +1866,6 @@ function AppContent() {
                   }}
                 />
               </div>
-
-              <div
-                onClick={toggleRightPanel}
-                title={isRightPanelCollapsed ? "Expand Intent & Insights Panel" : "Minimize Intent & Insights Panel"}
-                style={{
-                  height: 34,
-                  background: '#0d131f',
-                  borderTop: '1px solid #1e293b',
-                  borderBottom: isRightPanelCollapsed ? 'none' : '1px solid #1e293b',
-                  padding: '0 12px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  fontSize: 11,
-                  fontWeight: 700,
-                  color: '#94a3b8',
-                  flexShrink: 0
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={13} color="#38bdf8" />
-                  <span>Intent & Evidence Insights</span>
-                  {isRightPanelCollapsed && (
-                    <span style={{ fontSize: 10, color: '#38bdf8', background: '#0369a122', padding: '2px 6px', borderRadius: 4 }}>
-                      Collapsed
-                    </span>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#38bdf8' }}>
-                  <span style={{ fontSize: 10 }}>{isRightPanelCollapsed ? 'Expand' : 'Minimize'}</span>
-                  {isRightPanelCollapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </div>
-              </div>
-
-              {!isRightPanelCollapsed && (
-                <div style={{ flex: '1 1 44%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#090d16' }}>
-                  <div style={{ flex: 1, minHeight: 0, borderBottom: '1px solid #1e293b', overflow: 'auto' }}>
-                    <IntentPanel
-                      intent={workflowState.intent}
-                      clarification={workflowState.clarification}
-                      isAnalyzing={workflowState.phase === 'analyzing'}
-                      ollamaStatus={workflowState.ollamaStatus}
-                    />
-                  </div>
-
-                  <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-                    <InsightPanel
-                      insight={workflowState.insight}
-                      isGenerating={false}
-                      onRegenerate={() => handleRequestInsights()}
-                    />
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         )}
@@ -1763,27 +2216,13 @@ function AppContent() {
 
       </div>
 
-      {/* 3. Footer Status Bar */}
-      <StatusBar
-        connectionStatus={engineStatus}
-        datasetName={activeDataset?.name}
-        rowCount={rowCount}
-        colCount={schema ? (Array.isArray(schema) ? schema.length : Object.keys(schema).length) : 0}
-        dirtyCount={0}
-        activeModule={activeModule}
-        memoryUsedBytes={systemMemory?.used_bytes ?? null}
-        memoryTotalBytes={systemMemory?.total_bytes ?? null}
-        streamingActive={systemMemory?.recommended_mode === 'streaming' || Boolean(systemMemory?.pressure_detected)}
-        spillingActive={false}
-      />
-
       {/* Modals */}
       <PlotZoomModal imageSrc={zoomedImage} onClose={() => setZoomedImage(null)} />
       <DBConnectionModal
         isOpen={isDbModalOpen}
         onClose={() => setIsDbModalOpen(false)}
         onImportSuccess={(d) => {
-          handleConnect({ path: d.name });
+          if (d) hydrateConnectedDataset(d, { fallbackName: d?.name || 'Database Table', fallbackFormat: 'sqlite' });
           setIsDbModalOpen(false);
         }}
       />
@@ -1792,6 +2231,151 @@ function AppContent() {
         receipt={activeReceipt}
         onClose={handleCloseReceiptModal}
       />
+      {folderPathPromptOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(9, 13, 22, 0.82)',
+            backdropFilter: 'blur(6px)',
+            padding: 16
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setFolderPathPromptOpen(false);
+              setFolderPathError(null);
+            }
+          }}
+        >
+          <form
+            onSubmit={(e) => handleConfirmManualFolder(e, 'workspace')}
+            style={{
+              width: '100%',
+              maxWidth: 480,
+              backgroundColor: '#0f172a',
+              border: '1px solid #1e293b',
+              borderRadius: 10,
+              boxShadow: '0 20px 45px rgba(0, 0, 0, 0.7)',
+              overflow: 'hidden',
+              color: '#f8fafc'
+            }}
+          >
+            <div style={{
+              padding: '14px 18px',
+              borderBottom: '1px solid #1e293b',
+              background: '#13192b',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10
+            }}>
+              <FolderOpen size={18} color="#38bdf8" />
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Open Local Folder</div>
+            </div>
+            <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label htmlFor="manual-folder-path-input" style={{ fontSize: 12, color: '#94a3b8' }}>
+                Choose the folder, then explicitly authorize it as a workspace or reconcile its supported data files:
+              </label>
+              <input
+                id="manual-folder-path-input"
+                type="text"
+                autoFocus
+                value={manualFolderPath}
+                onChange={(e) => {
+                  setManualFolderPath(e.target.value);
+                  if (folderPathError) setFolderPathError(null);
+                }}
+                placeholder="C:/data/monthly_reports"
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  background: '#090d16',
+                  border: '1px solid #334155',
+                  borderRadius: 6,
+                  padding: '8px 10px',
+                  fontSize: 13,
+                  color: '#f8fafc',
+                  outline: 'none'
+                }}
+              />
+              {folderPathError && (
+                <div style={{
+                  fontSize: 12,
+                  color: '#fca5a5',
+                  background: 'rgba(127, 29, 29, 0.35)',
+                  border: '1px solid #991b1b',
+                  borderRadius: 6,
+                  padding: '6px 10px'
+                }}>
+                  {folderPathError}
+                </div>
+              )}
+            </div>
+            <div style={{
+              padding: '12px 18px',
+              borderTop: '1px solid #1e293b',
+              background: '#0b1120',
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 8
+            }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setFolderPathPromptOpen(false);
+                  setFolderPathError(null);
+                }}
+                style={{
+                  background: '#1e293b',
+                  color: '#cbd5e1',
+                  border: '1px solid #334155',
+                  borderRadius: 6,
+                  padding: '6px 12px',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={(e) => handleConfirmManualFolder(e, 'reconcile')}
+                style={{
+                  background: '#1e293b',
+                  color: '#cbd5e1',
+                  border: '1px solid #475569',
+                  borderRadius: 6,
+                  padding: '6px 12px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                Reconcile data files
+              </button>
+              <button
+                type="submit"
+                style={{
+                  background: '#059669',
+                  color: '#ecfdf5',
+                  border: '1px solid #10b981',
+                  borderRadius: 6,
+                  padding: '6px 14px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                Use as workspace
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

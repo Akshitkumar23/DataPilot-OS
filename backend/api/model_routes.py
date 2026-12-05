@@ -17,8 +17,17 @@ from backend.intelligence.model_gateway import (
     ProviderType,
     ModelRequest,
 )
+from backend.intelligence.ollama_service import ollama_service
 
 logger = logging.getLogger(__name__)
+
+
+def _scrub_secret(text: str, secret: Optional[str]) -> str:
+    """Ensure API key secrets never leak into logs or HTTP error responses."""
+    cleaned = str(text or "")
+    if secret and secret.strip():
+        cleaned = cleaned.replace(secret.strip(), "[REDACTED]")
+    return cleaned
 
 router = APIRouter(prefix="/api/models", tags=["models"])
 
@@ -123,6 +132,25 @@ def switch_active_provider(req: SwitchProviderRequest):
             detail=f"Unknown provider '{req.provider}'. Supported providers: {valid_types}"
         )
 
+    adapter = model_gateway.get_adapter(p_type)
+    target_url = (req.endpoint_url or getattr(adapter, "endpoint_url", "") or "").strip()
+    target_key = req.api_key if req.api_key is not None else getattr(adapter, "api_key", "")
+    is_local_target = ollama_service._is_local_endpoint(target_url)
+
+    if not is_local_target:
+        blocked = ollama_service._ensure_external_llm_allowed(
+            adapter,
+            endpoint_url=target_url,
+            provider_type=p_type,
+            api_key=target_key,
+        )
+        if blocked is not None:
+            err_code, err_msg = blocked
+            raise HTTPException(
+                status_code=403 if err_code == "EXTERNAL_LLM_DISABLED" else 400,
+                detail={"code": err_code, "message": _scrub_secret(err_msg, req.api_key)},
+            )
+
     try:
         health = model_gateway.set_active_provider(
             provider_type=p_type,
@@ -132,10 +160,11 @@ def switch_active_provider(req: SwitchProviderRequest):
             verify_health=req.verify_health,
         )
     except ValueError as e:
-        logger.warning("Rejected provider switch to '%s': %s", req.provider, e)
+        safe_err = _scrub_secret(str(e), req.api_key)
+        logger.warning("Rejected provider switch to '%s': %s", req.provider, safe_err)
         raise HTTPException(
             status_code=400,
-            detail=str(e),
+            detail=safe_err,
         )
 
     return ActiveModelStatusResponse(
@@ -158,8 +187,26 @@ def ping_provider(req: PingProviderRequest):
             detail=f"Unknown provider '{req.provider}'. Supported providers: {valid_types}"
         )
 
+    adapter = model_gateway.get_adapter(p_type)
+    target_url = (req.endpoint_url or getattr(adapter, "endpoint_url", "") or "").strip()
+    target_key = getattr(adapter, "api_key", "")
+    is_local_target = ollama_service._is_local_endpoint(target_url)
+
+    blocked = ollama_service._ensure_external_llm_allowed(
+        adapter,
+        endpoint_url=target_url,
+        provider_type=p_type,
+        api_key=target_key,
+        require_key=False if is_local_target else None,
+    )
+    if blocked is not None:
+        err_code, err_msg = blocked
+        raise HTTPException(
+            status_code=403 if err_code == "EXTERNAL_LLM_DISABLED" else 400,
+            detail={"code": err_code, "message": _scrub_secret(err_msg, target_key)},
+        )
+
     if req.endpoint_url:
-        adapter = model_gateway.get_adapter(p_type)
         temp_adapter = adapter.__class__(
             endpoint_url=req.endpoint_url,
             api_key=adapter.api_key,
@@ -176,7 +223,7 @@ def ping_provider(req: PingProviderRequest):
         endpoint_url=health.endpoint_url,
         available_models=health.available_models,
         latency_ms=health.latency_ms,
-        error_message=health.error_message,
+        error_message=_scrub_secret(health.error_message, target_key) if health.error_message else None,
     )
 
 

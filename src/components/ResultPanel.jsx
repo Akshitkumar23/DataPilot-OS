@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   CheckCircle, 
   AlertTriangle, 
@@ -8,10 +8,7 @@ import {
   FileText, 
   CheckSquare, 
   RefreshCw, 
-  Maximize2, 
-  Download, 
   Terminal, 
-  ZoomIn, 
   Sparkles,
   Layers,
   Activity,
@@ -20,6 +17,7 @@ import {
   Search,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   ChevronsLeft,
   ChevronsRight,
   HelpCircle,
@@ -35,15 +33,33 @@ import {
   Split,
   Code,
   Database,
-  Plus,
   TrendingUp,
   Eye,
   Sliders,
   X
 } from 'lucide-react';
-import { copyImageToClipboard } from '../utils/imageClipboard';
 import InteractiveChart from './InteractiveChart';
+import { DisplayBundleRenderer, MetricsMatrixRenderer, JsonTreeRenderer } from './output/UniversalBlockRenderers';
 import { API, getAuthHeaders } from '../apiConfig';
+
+const hasUniversalPayload = (rec) => {
+  if (!rec || typeof rec !== 'object') return false;
+  return Boolean(
+    (Array.isArray(rec.display_bundle) && rec.display_bundle.length > 0) ||
+    rec.echarts_option ||
+    rec.html_sandbox ||
+    rec.diff ||
+    rec.download_url ||
+    rec.document_preview ||
+    rec.web_search ||
+    rec.web_page ||
+    rec.command_output ||
+    rec.python_result ||
+    rec.system_info ||
+    rec.reconciliation_report ||
+    rec.unsupported
+  );
+};
 
 // Helper to normalize image sources (handling raw base64 without data URI scheme)
 const normalizeImageSrc = (src) => {
@@ -136,7 +152,7 @@ const ERROR_DIAGNOSTICS = {
     title: "Local Ollama LLM Service Offline",
     stage: "Neural Planner / LLM Service",
     hint: "DataPilot could not establish a connection with the local Ollama daemon at http://localhost:11434.",
-    action: "Start Ollama by running 'ollama serve' in your terminal and verify 'ollama pull qwen2.5:3b-instruct'.",
+    action: "Start Ollama by running 'ollama serve' in your terminal and verify 'ollama pull qwen2.5:7b-instruct'.",
     icon: AlertTriangle
   },
   INTENT_PLANNER_UNAVAILABLE: {
@@ -188,7 +204,8 @@ export default function ResultPanel({
   artifacts, 
   validationReport, 
   onRequestInsights, 
-  onZoomImage 
+  onZoomImage,
+  onDatasetPromoted
 }) {
   // 1. Extract all plots from artifacts and executionRecord safely with normalization
   const plotsList = useMemo(() => {
@@ -197,16 +214,42 @@ export default function ResultPanel({
     // Plots from artifacts
     if (Array.isArray(artifacts)) {
       artifacts.forEach((a, idx) => {
-        const rawImg = a.data || a.plot_image || a.image || a.url;
-        if (a.type === 'plot' || a.plot_image || a.image || (typeof a.data === 'string' && (a.data.startsWith('data:image') || a.data.length > 200))) {
-          const normalized = normalizeImageSrc(rawImg);
-          if (normalized && !plots.some(p => p.data === normalized)) {
-            plots.push({
-              id: a.id || `artifact_plot_${idx}`,
-              data: normalized,
-              title: a.title || a.name || `Visualization Plot ${plots.length + 1}`
-            });
-          }
+        if (!a || typeof a !== 'object') return;
+        const rawImg = a.plot_image || a.image || (typeof a.data === 'string' ? a.data : null) || a.url;
+        const looksLikePlot = Boolean(
+          a.type === 'plot' ||
+          a.artifact_type === 'plot' ||
+          a.artifact_type === 'chart' ||
+          a.plot_image ||
+          a.image ||
+          (typeof a.data === 'string' && (a.data.startsWith('data:image') || a.data.length > 200))
+        );
+        const normalized = looksLikePlot ? normalizeImageSrc(rawImg) : null;
+        const artSpec = a.plotly_spec || a.spec || null;
+        const artEcharts = a.echarts_option || null;
+
+        if (normalized && !plots.some(p => p.data === normalized)) {
+          plots.push({
+            id: a.artifact_id || a.id || `artifact_plot_${idx}`,
+            data: normalized,
+            spec: artSpec,
+            echarts_option: artEcharts,
+            title: a.title || a.name || `Visualization Plot ${plots.length + 1}`
+          });
+        } else if ((artSpec || artEcharts) && !plots.some(p => (artSpec && p.spec === artSpec) || (artEcharts && p.echarts_option === artEcharts))) {
+          plots.push({
+            id: a.artifact_id || a.id || `artifact_vector_${idx}`,
+            data: null,
+            spec: artSpec,
+            echarts_option: artEcharts,
+            title:
+              a.title ||
+              a.name ||
+              artSpec?.layout?.title?.text ||
+              artSpec?.layout?.title ||
+              artEcharts?.title?.text ||
+              `Interactive Visual Analysis ${plots.length + 1}`
+          });
         }
       });
     }
@@ -218,6 +261,7 @@ export default function ResultPanel({
         plots.push({
           id: 'exec_plot_primary',
           data: normalized,
+          echarts_option: executionRecord.echarts_option || null,
           title: executionRecord.plot_title || 'Generated Data Plot'
         });
       }
@@ -237,15 +281,22 @@ export default function ResultPanel({
       });
     }
 
-    if (executionRecord?.plotly_spec) {
+    if (executionRecord?.plotly_spec || executionRecord?.echarts_option) {
       if (plots.length > 0) {
-        plots[0].spec = executionRecord.plotly_spec;
+        if (executionRecord.plotly_spec && !plots[0].spec) plots[0].spec = executionRecord.plotly_spec;
+        if (executionRecord.echarts_option && !plots[0].echarts_option) plots[0].echarts_option = executionRecord.echarts_option;
       } else {
         plots.push({
           id: 'exec_plot_vector',
           data: null,
-          spec: executionRecord.plotly_spec,
-          title: executionRecord.plot_title || executionRecord.plotly_spec?.layout?.title?.text || executionRecord.plotly_spec?.layout?.title || 'Interactive Visual Analysis'
+          spec: executionRecord.plotly_spec || null,
+          echarts_option: executionRecord.echarts_option || null,
+          title:
+            executionRecord.plot_title ||
+            executionRecord.plotly_spec?.layout?.title?.text ||
+            executionRecord.plotly_spec?.layout?.title ||
+            executionRecord.echarts_option?.title?.text ||
+            'Interactive Visual Analysis'
         });
       }
     }
@@ -306,9 +357,10 @@ export default function ResultPanel({
       });
     }
 
-    // Also check artifacts for tables
+    // Also check artifacts for tables (including earlier run-canvas step output_tables)
     if (Array.isArray(artifacts)) {
       artifacts.forEach((a, idx) => {
+        if (!a || typeof a !== 'object') return;
         if (a.type === 'table' && a.data) {
           const rows = Array.isArray(a.data) ? a.data : (a.data.rows || []);
           const columns = a.data.columns || (rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null ? Object.keys(rows[0]) : []);
@@ -318,12 +370,54 @@ export default function ResultPanel({
             rows,
             isCorrelation: false
           });
+        } else if (
+          Array.isArray(a.output_tables) &&
+          a.output_tables.length > 0 &&
+          a !== executionRecord &&
+          !(executionRecord?.artifact_id && a.artifact_id === executionRecord.artifact_id)
+        ) {
+          a.output_tables.forEach((t) => {
+            if (!t || typeof t !== 'object') return;
+            const rows = t.rows || t.data || t.records || [];
+            const columns = t.columns || t.headers || (rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null ? Object.keys(rows[0]) : []);
+            tables.push({
+              name: t.name || a.title || `Step ${idx + 1} Table`,
+              columns,
+              rows,
+              isCorrelation: Boolean(t.isCorrelation)
+            });
+          });
         }
       });
     }
 
     return tables;
   }, [executionRecord, artifacts]);
+
+  const canvasArtifacts = useMemo(() => {
+    const list = Array.isArray(artifacts)
+      ? artifacts.filter((a) => a && typeof a === 'object')
+      : [];
+    if (list.length > 0) {
+      if (
+        executionRecord &&
+        typeof executionRecord === 'object' &&
+        hasUniversalPayload(executionRecord) &&
+        !list.some((a) =>
+          a === executionRecord ||
+          (executionRecord.artifact_id && a.artifact_id === executionRecord.artifact_id) ||
+          (executionRecord.request_id && a.request_id === executionRecord.request_id)
+        )
+      ) {
+        return [...list, executionRecord];
+      }
+      return list;
+    }
+    if (executionRecord && typeof executionRecord === 'object' && hasUniversalPayload(executionRecord)) {
+      return [executionRecord];
+    }
+    return [];
+  }, [artifacts, executionRecord]);
 
   // 3. Extract Executive Summary / Narrative Markdown
   const executiveSummary = useMemo(() => {
@@ -340,11 +434,9 @@ export default function ResultPanel({
     return null;
   }, [executionRecord, artifacts]);
 
-  const [copiedImage, setCopiedImage] = useState(null);
   const [copiedText, setCopiedText] = useState(false);
   const [tableSearchTerms, setTableSearchTerms] = useState({});
   const [tablePages, setTablePages] = useState({});
-  const [tablePageSizes, setTablePageSizes] = useState({});
   const [errorSubTab, setErrorSubTab] = useState('diagnostic'); // 'diagnostic' | 'stderr' | 'stdout'
   const [tableSortConfigs, setTableSortConfigs] = useState({}); // { [searchKey]: { column: string, direction: 'asc'|'desc' } }
   const [columnVisibility, setColumnVisibility] = useState({}); // { [searchKey]: Set of hidden column names }
@@ -354,6 +446,9 @@ export default function ResultPanel({
   const [splitView, setSplitView] = useState(false);
   const [savingDatasetIdx, setSavingDatasetIdx] = useState(null);
   const [savedDatasetFeedback, setSavedDatasetFeedback] = useState({}); // { [idx]: { name: string, id: string } }
+  const [promotingDataset, setPromotingDataset] = useState(null); // { idx, table, name } | null
+  const [saveError, setSaveError] = useState(null);
+  const [copiedRowJson, setCopiedRowJson] = useState(false);
   const [thresholdTau, setThresholdTau] = useState(0.50);
   const [costFP, setCostFP] = useState(1);
   const [costFN, setCostFN] = useState(5);
@@ -367,16 +462,6 @@ export default function ResultPanel({
       setTimeout(() => setCopiedSQL(false), 2000);
     } catch (err) {
       console.error('Failed to copy SQL', err);
-    }
-  };
-
-  const handleCopyImage = async (imageSrc) => {
-    try {
-      await copyImageToClipboard(imageSrc);
-      setCopiedImage(imageSrc);
-      setTimeout(() => setCopiedImage(null), 2000);
-    } catch (err) {
-      console.error('Failed to copy image', err);
     }
   };
 
@@ -439,19 +524,34 @@ export default function ResultPanel({
     }
   };
 
-  // Helper: Save Result Table as New Dataset
-  const handleSaveResultAsDataset = async (table, idx) => {
-    try {
-      const defaultName = (table.name || `result_dataset_${idx + 1}`).replace(/[^a-zA-Z0-9_]/g, '_');
-      const datasetName = window.prompt('Enter name for the promoted dataset:', defaultName);
-      if (!datasetName || !datasetName.trim()) return;
+  // Helper: Open inline prompt to name promoted dataset
+  const handleOpenPromoteDataset = (table, idx) => {
+    const defaultName = (table.name || `result_dataset_${idx + 1}`).replace(/[^a-zA-Z0-9_]/g, '_');
+    setSaveError(null);
+    setPromotingDataset({ idx, table, name: defaultName });
+  };
 
+  // Helper: Save Result Table as New Dataset
+  const handleSaveResultAsDataset = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!promotingDataset) return;
+    const { table, idx, name } = promotingDataset;
+    const datasetName = (name || '').trim();
+    if (!datasetName) {
+      setSaveError('Please enter a dataset name.');
+      return;
+    }
+
+    try {
+      setSaveError(null);
       setSavingDatasetIdx(idx);
+      const rawRows = Array.isArray(table.rows) ? table.rows : [];
+      const columns = Array.isArray(table.columns) ? table.columns : [];
       // Format rows as array of records
-      const formattedRows = table.rows.map(row => {
+      const formattedRows = rawRows.map(row => {
         if (Array.isArray(row)) {
           const obj = {};
-          table.columns.forEach((col, cIdx) => {
+          columns.forEach((col, cIdx) => {
             obj[col] = row[cIdx];
           });
           return obj;
@@ -463,8 +563,8 @@ export default function ResultPanel({
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          name: datasetName.trim(),
-          columns: table.columns,
+          name: datasetName,
+          columns,
           rows: formattedRows,
           parent_dataset_id: executionRecord?.manifest?.dataset_id || executionRecord?.dataset_id || null,
           metadata: {
@@ -475,20 +575,27 @@ export default function ResultPanel({
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned ${response.status}`);
+        const errData = await response.json().catch(() => null);
+        throw new Error(errData?.detail || errData?.message || `Server returned ${response.status}`);
       }
 
       const resData = await response.json();
+      const promotedName = resData.name || resData.dataset?.name || datasetName;
       setSavedDatasetFeedback(prev => ({
         ...prev,
         [idx]: {
-          name: resData.dataset?.name || datasetName.trim(),
+          name: promotedName,
           id: resData.dataset_id
         }
       }));
+      setPromotingDataset(null);
+      onDatasetPromoted?.(resData);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('datapilot:dataset-created', { detail: resData }));
+      }
     } catch (err) {
       console.error('Failed to promote result as dataset:', err);
-      alert(`Could not save dataset: ${err.message}`);
+      setSaveError(`Could not save dataset: ${err.message}`);
     } finally {
       setSavingDatasetIdx(null);
     }
@@ -548,7 +655,6 @@ export default function ResultPanel({
   // Extract Error State
   const isRunning = executionRecord?.status === 'running' || executionRecord?.status === 'RUNNING';
   const hasError = executionRecord?.status === 'FAILED' || executionRecord?.status === 'failed' || executionRecord?.status === 'EXECUTION_ERROR' || !!executionRecord?.error || !!executionRecord?.stderr;
-  const isSucceeded = (executionRecord?.status === 'SUCCEEDED' || executionRecord?.status === 'success') && !hasError;
   const stdoutContent = executionRecord?.stdout || (typeof executionRecord?.output === 'string' && !executionRecord.output.startsWith('Traceback') ? executionRecord.output : '');
   
   let stderrContent = executionRecord?.stderr || '';
@@ -572,18 +678,35 @@ export default function ResultPanel({
     icon: XCircle
   } : null;
 
+  const hasCanvas = canvasArtifacts.length > 0 || hasUniversalPayload(executionRecord);
+  const [collapsedCanvasCards, setCollapsedCanvasCards] = useState({});
+  const userSelectedTabRef = useRef(false);
+
   // The result panel is keyed by execution in App. Pick the initial useful view,
   // then preserve a user's tab choice instead of forcing them back to Charts.
   const [activeTab, setActiveTab] = useState(() => {
     if (hasError) return 'error';
+    if (
+      canvasArtifacts.length > 1 ||
+      (!tablesList.length && !plotsList.length && hasUniversalPayload(executionRecord))
+    ) {
+      return 'canvas';
+    }
     if (executiveSummary) return 'summary';
     if (tablesList.length > 0) return 'tables';
     if (plotsList.length > 0) return 'charts';
     if (hasExecutionEvidence) return 'evidence';
+    if (hasCanvas) return 'canvas';
     return 'tables';
   });
 
-  if (!executionRecord && !validationReport) {
+  useEffect(() => {
+    if (!userSelectedTabRef.current && !hasError && canvasArtifacts.length > 1) {
+      setActiveTab('canvas');
+    }
+  }, [canvasArtifacts.length, hasError]);
+
+  if (!executionRecord && !validationReport && canvasArtifacts.length === 0) {
     return (
       <div style={{
         height: '100%',
@@ -606,6 +729,7 @@ export default function ResultPanel({
 
   const tabs = [
     ...(hasError ? [{ id: 'error', label: 'Error Diagnostics', icon: AlertTriangle, isError: true }] : []),
+    ...(hasCanvas ? [{ id: 'canvas', label: 'Run Canvas', icon: Layers, count: canvasArtifacts.length }] : []),
     ...(executiveSummary ? [{ id: 'summary', label: 'Executive Summary', icon: BookOpen }] : []),
     { id: 'tables', label: 'Tables', icon: TableIcon, count: tablesList.length },
     { id: 'charts', label: 'Charts', icon: BarChart2, count: plotsList.length },
@@ -769,7 +893,10 @@ export default function ResultPanel({
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  userSelectedTabRef.current = true;
+                  setActiveTab(tab.id);
+                }}
                 style={{
                   padding: '8px 14px',
                   background: isActive ? (isErrorTab ? 'rgba(239, 68, 68, 0.15)' : '#1e293b') : 'transparent',
@@ -826,6 +953,7 @@ export default function ResultPanel({
                 <InteractiveChart
                   key={idx}
                   spec={plot.spec}
+                  echartsOption={plot.echarts_option || executionRecord?.echarts_option}
                   fallbackImage={plot.data}
                   title={plot.title}
                   height={240}
@@ -910,6 +1038,118 @@ export default function ResultPanel({
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px 0', gap: 12 }}>
             <RefreshCw size={28} className="spinner" color="#38bdf8" />
             <span style={{ fontSize: 13, color: '#94a3b8' }}>Executing script in isolated runtime environment...</span>
+          </div>
+        )}
+
+        {/* TAB: RUN CANVAS (Multi-Artifact Unified Output Engine) */}
+        {!isRunning && activeTab === 'canvas' && (
+          <div data-testid="run-canvas-tab" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {(canvasArtifacts.length > 0 ? canvasArtifacts : (executionRecord ? [executionRecord] : [])).map((art, idx) => {
+              const cardKey = art.artifact_id || art.request_id || `canvas-${idx}`;
+              const isCollapsed = Boolean(collapsedCanvasCards[cardKey]);
+              const isActiveCard = Boolean(
+                (art.artifact_id && executionRecord?.artifact_id === art.artifact_id) ||
+                art === executionRecord
+              );
+              const artTypeLabel = String(art.artifact_type || art.execution_mode || 'artifact').replace(/_/g, ' ');
+              const cardTitle = art.title || art.summary || `Step Artifact #${idx + 1}`;
+              const hasBlocks = Array.isArray(art.display_bundle) && art.display_bundle.length > 0;
+
+              return (
+                <div
+                  key={cardKey}
+                  data-testid={`run-canvas-card-${idx}`}
+                  style={{
+                    background: '#0c101d',
+                    border: isActiveCard ? '1px solid rgba(56, 189, 248, 0.55)' : '1px solid #1e293b',
+                    borderRadius: 8,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setCollapsedCanvasCards((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))}
+                    aria-expanded={!isCollapsed}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      background: isActiveCard ? 'rgba(56, 189, 248, 0.08)' : '#0f172a',
+                      border: 'none',
+                      borderBottom: isCollapsed ? 'none' : '1px solid #1e293b',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                      {isCollapsed ? <ChevronRight size={14} color="#94a3b8" /> : <ChevronDown size={14} color="#38bdf8" />}
+                      <span style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8', background: '#1e293b', borderRadius: 4, padding: '1px 6px' }}>
+                        #{idx + 1}
+                      </span>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: '#f8fafc', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {cardTitle}
+                      </span>
+                      <span style={{ fontSize: 10, fontWeight: 700, color: '#7dd3fc', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px', textTransform: 'uppercase' }}>
+                        {artTypeLabel}
+                      </span>
+                      {isActiveCard && (
+                        <span style={{ fontSize: 10, fontWeight: 700, color: '#4ade80', background: 'rgba(16, 185, 129, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
+                          Active
+                        </span>
+                      )}
+                      {art.unsupported && (
+                        <span style={{ fontSize: 10, fontWeight: 700, color: '#fbbf24', background: 'rgba(245, 158, 11, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
+                          Unsupported Format
+                        </span>
+                      )}
+                    </div>
+                    <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>
+                      {isCollapsed ? 'Expand' : 'Collapse'}
+                    </span>
+                  </button>
+
+                  {!isCollapsed && (
+                    <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      {art.unsupported && (
+                        <div
+                          role="alert"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '8px 10px',
+                            background: 'rgba(245, 158, 11, 0.1)',
+                            border: '1px solid rgba(245, 158, 11, 0.35)',
+                            borderRadius: 6,
+                            color: '#fde68a',
+                            fontSize: 11,
+                          }}
+                        >
+                          <AlertTriangle size={13} color="#fbbf24" style={{ flexShrink: 0 }} />
+                          <span>
+                            Unsupported artifact type ({art.artifact_type || 'unknown'}) — displaying structured raw payload safely.
+                          </span>
+                        </div>
+                      )}
+                      {art.unsupported && !hasBlocks && (!art.raw_content || Object.keys(art.raw_content).length === 0) ? (
+                        <JsonTreeRenderer data={art} title="Unsupported Artifact Payload" />
+                      ) : (
+                        <DisplayBundleRenderer
+                          bundle={art.display_bundle}
+                          presentation={art}
+                          apiBase={API}
+                          authHeaders={getAuthHeaders()}
+                          onZoomImage={onZoomImage}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -1103,7 +1343,7 @@ export default function ResultPanel({
               tablesList.map((table, idx) => {
                 const searchKey = `tbl_${idx}`;
                 const searchTerm = tableSearchTerms[searchKey] || '';
-                const pageSize = tablePageSizes[searchKey] || 25;
+                const pageSize = 25;
                 const currentPage = tablePages[searchKey] || 1;
                 const sortConfig = tableSortConfigs[searchKey];
                 const savedDatasetInfo = savedDatasetFeedback[idx];
@@ -1347,11 +1587,18 @@ export default function ResultPanel({
                           </span>
                         ) : (
                           <button
-                            onClick={() => handleSaveResultAsDataset(table, idx)}
+                            onClick={() => {
+                              if (promotingDataset?.idx === idx) {
+                                setPromotingDataset(null);
+                                setSaveError(null);
+                              } else {
+                                handleOpenPromoteDataset(table, idx);
+                              }
+                            }}
                             disabled={savingDatasetIdx === idx}
                             title="Promote and save this result table as a new dataset in DataPilot OS"
                             style={{
-                              background: '#1e293b',
+                              background: promotingDataset?.idx === idx ? 'rgba(5, 150, 105, 0.25)' : '#1e293b',
                               color: '#a7f3d0',
                               border: '1px solid #059669',
                               borderRadius: 4,
@@ -1372,6 +1619,113 @@ export default function ResultPanel({
                         )}
                       </div>
                     </div>
+
+                    {/* Inline Save as Dataset Prompt */}
+                    {promotingDataset?.idx === idx && !savedDatasetInfo && (
+                      <form
+                        onSubmit={handleSaveResultAsDataset}
+                        style={{
+                          padding: '10px 14px',
+                          background: '#0f172a',
+                          borderBottom: '1px solid #1e293b',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <label
+                            htmlFor={`promote-dataset-name-${idx}`}
+                            style={{ fontSize: 11, fontWeight: 700, color: '#94a3b8' }}
+                          >
+                            Promoted Dataset Name:
+                          </label>
+                          <input
+                            id={`promote-dataset-name-${idx}`}
+                            type="text"
+                            autoFocus
+                            value={promotingDataset.name}
+                            disabled={savingDatasetIdx === idx}
+                            onChange={(e) => {
+                              const nextName = e.target.value;
+                              setPromotingDataset(prev => (prev ? { ...prev, name: nextName } : prev));
+                              if (saveError) setSaveError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setPromotingDataset(null);
+                                setSaveError(null);
+                              }
+                            }}
+                            placeholder="result_dataset"
+                            style={{
+                              flex: '1 1 200px',
+                              maxWidth: 320,
+                              background: '#090d16',
+                              border: '1px solid #334155',
+                              borderRadius: 4,
+                              padding: '4px 8px',
+                              fontSize: 12,
+                              color: '#f8fafc',
+                              outline: 'none'
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            disabled={savingDatasetIdx === idx}
+                            style={{
+                              background: '#059669',
+                              color: '#ecfdf5',
+                              border: '1px solid #10b981',
+                              borderRadius: 4,
+                              padding: '4px 10px',
+                              fontSize: 11,
+                              fontWeight: 700,
+                              cursor: savingDatasetIdx === idx ? 'not-allowed' : 'pointer',
+                              opacity: savingDatasetIdx === idx ? 0.6 : 1
+                            }}
+                          >
+                            {savingDatasetIdx === idx ? 'Saving...' : 'Confirm Save'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingDatasetIdx === idx}
+                            onClick={() => {
+                              setPromotingDataset(null);
+                              setSaveError(null);
+                            }}
+                            style={{
+                              background: '#1e293b',
+                              color: '#cbd5e1',
+                              border: '1px solid #334155',
+                              borderRadius: 4,
+                              padding: '4px 10px',
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: savingDatasetIdx === idx ? 'not-allowed' : 'pointer'
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        {saveError && (
+                          <div style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            fontSize: 11,
+                            color: '#fca5a5',
+                            background: 'rgba(127, 29, 29, 0.35)',
+                            border: '1px solid #991b1b',
+                            borderRadius: 4,
+                            padding: '5px 8px'
+                          }}>
+                            <AlertTriangle size={13} color="#f87171" />
+                            <span>{saveError}</span>
+                          </div>
+                        )}
+                      </form>
+                    )}
 
                     {/* Horizontally and Vertically Scrollable Table Container */}
                     <div style={{ overflowX: 'auto', width: '100%', maxHeight: 360, overflowY: 'auto' }}>
@@ -1579,6 +1933,41 @@ export default function ResultPanel({
                   </div>
                 );
               })
+            ) : (executionRecord?.unsupported || hasUniversalPayload(executionRecord)) ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {executionRecord?.unsupported && (
+                  <div
+                    role="alert"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 10px',
+                      background: 'rgba(245, 158, 11, 0.1)',
+                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                      borderRadius: 6,
+                      color: '#fde68a',
+                      fontSize: 11,
+                    }}
+                  >
+                    <AlertTriangle size={13} color="#fbbf24" style={{ flexShrink: 0 }} />
+                    <span>Unsupported artifact format ({executionRecord.artifact_type || 'unknown'}) — rendered via universal inspector.</span>
+                  </div>
+                )}
+                {executionRecord?.unsupported && (!executionRecord?.display_bundle || executionRecord.display_bundle.length === 0) && (!executionRecord?.raw_content || Object.keys(executionRecord.raw_content).length === 0) ? (
+                  <JsonTreeRenderer data={executionRecord} title="Unsupported Artifact Payload" />
+                ) : (
+                  <DisplayBundleRenderer
+                    bundle={executionRecord?.display_bundle}
+                    presentation={executionRecord}
+                    apiBase={API}
+                    authHeaders={getAuthHeaders()}
+                    onZoomImage={onZoomImage}
+                  />
+                )}
+              </div>
+            ) : (executionRecord?.raw_content && Object.keys(executionRecord.raw_content).length > 0) ? (
+              <JsonTreeRenderer data={executionRecord.raw_content} title={executionRecord.title || 'Structured Output'} />
             ) : (
               <div style={{ textAlign: 'center', padding: '36px 0', color: '#64748b' }}>
                 <TableIcon size={28} color="#334155" style={{ marginBottom: 8 }} />
@@ -1597,6 +1986,7 @@ export default function ResultPanel({
                 <InteractiveChart
                   key={idx}
                   spec={plot.spec}
+                  echartsOption={plot.echarts_option || executionRecord?.echarts_option}
                   fallbackImage={plot.data}
                   title={plot.title || `Plot Visualization ${idx + 1}`}
                   height={340}
@@ -1778,17 +2168,41 @@ export default function ResultPanel({
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
-                  {Object.entries(executionRecord.extended_metrics).map(([mKey, mVal]) => (
-                    <div key={mKey} style={{ background: '#13192b', border: '1px solid #1e293b', borderRadius: 6, padding: '8px 10px' }}>
-                      <div style={{ color: '#64748b', fontSize: 10, fontWeight: 700, textTransform: 'uppercase', marginBottom: 4 }}>
-                        {mKey.replace(/_/g, ' ')}
+                  {Object.entries(executionRecord.extended_metrics)
+                    .filter(([, mVal]) => mVal === null || mVal === undefined || typeof mVal !== 'object')
+                    .map(([mKey, mVal]) => (
+                      <div key={mKey} style={{ background: '#13192b', border: '1px solid #1e293b', borderRadius: 6, padding: '8px 10px' }}>
+                        <div style={{ color: '#64748b', fontSize: 10, fontWeight: 700, textTransform: 'uppercase', marginBottom: 4 }}>
+                          {mKey.replace(/_/g, ' ')}
+                        </div>
+                        <div style={{ color: '#e2e8f0', fontSize: 13, fontWeight: 700, fontFamily: 'monospace' }}>
+                          {typeof mVal === 'number' ? mVal.toFixed(4) : String(mVal)}
+                        </div>
                       </div>
-                      <div style={{ color: '#e2e8f0', fontSize: 13, fontWeight: 700, fontFamily: 'monospace' }}>
-                        {typeof mVal === 'number' ? mVal.toFixed(4) : String(mVal)}
-                      </div>
-                    </div>
-                  ))}
+                    ))}
                 </div>
+                {Object.entries(executionRecord.extended_metrics).some(([, mVal]) => mVal && typeof mVal === 'object') && (
+                  <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <MetricsMatrixRenderer
+                      metrics={executionRecord.metrics}
+                      extendedMetrics={executionRecord.extended_metrics}
+                      cvFolds={executionRecord.cv_folds}
+                      residualDiagnostics={executionRecord.residual_diagnostics}
+                      thresholdTuning={executionRecord.threshold_tuning_payload}
+                      title="Model Matrix & Leaderboard"
+                      compact
+                    />
+                    {Object.entries(executionRecord.extended_metrics)
+                      .filter(([mKey, mVal]) =>
+                        mVal &&
+                        typeof mVal === 'object' &&
+                        !['leaderboard', 'models', 'model_comparison', 'confusion_matrix', 'correlation_matrix', 'matrix', 'cv_folds', 'residual_diagnostics', 'threshold_tuning_payload', 'classes', 'labels'].includes(mKey)
+                      )
+                      .map(([mKey, mVal]) => (
+                        <JsonTreeRenderer key={mKey} data={mVal} title={mKey.replace(/_/g, ' ')} compact />
+                      ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2345,28 +2759,45 @@ export default function ResultPanel({
               </div>
             )}
 
-            {/* Standard Key-Value Metrics */}
+            {/* Standard Key-Value Metrics & Structured Nested Trees */}
             {executionRecord?.metrics && Object.keys(executionRecord.metrics).length > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                   Pipeline Evidence Metrics
                 </div>
-                {Object.entries(executionRecord.metrics).map(([key, value]) => (
-                  <div key={key} style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    padding: '8px 12px',
-                    background: '#0c101d',
-                    border: '1px solid #1e293b',
-                    borderRadius: 6
-                  }}>
-                    <span style={{ fontSize: 13, color: '#94a3b8' }}>{key}</span>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: '#38bdf8', fontFamily: 'monospace' }}>
-                      {typeof value === 'object' ? JSON.stringify(value) : String(value)}
-                    </span>
-                  </div>
-                ))}
+                {Object.values(executionRecord.metrics).some((v) => v && typeof v === 'object') && (
+                  <MetricsMatrixRenderer
+                    metrics={executionRecord.metrics}
+                    extendedMetrics={executionRecord.extended_metrics}
+                    cvFolds={executionRecord.cv_folds}
+                    residualDiagnostics={executionRecord.residual_diagnostics}
+                    thresholdTuning={executionRecord.threshold_tuning_payload}
+                    title="Pipeline Metrics & Matrices"
+                    compact
+                  />
+                )}
+                {Object.entries(executionRecord.metrics).map(([key, value]) =>
+                  value && typeof value === 'object' ? (
+                    <JsonTreeRenderer key={key} data={value} title={key} compact />
+                  ) : (
+                    <div key={key} style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      background: '#0c101d',
+                      border: '1px solid #1e293b',
+                      borderRadius: 6
+                    }}>
+                      <span style={{ fontSize: 13, color: '#94a3b8' }}>{key}</span>
+                      <span style={{ fontSize: 13, fontWeight: 700, color: '#38bdf8', fontFamily: 'monospace' }}>
+                        {String(value)}
+                      </span>
+                    </div>
+                  )
+                )}
               </div>
+            ) : (executionRecord?.raw_content && Object.keys(executionRecord.raw_content).length > 0) ? (
+              <JsonTreeRenderer data={executionRecord.raw_content} title={executionRecord.title || 'Structured Payload'} compact />
             ) : (!executionRecord?.extended_metrics && !executionRecord?.cv_folds?.length && !executionRecord?.residual_diagnostics) ? (
               <div style={{ textAlign: 'center', padding: '36px 0', color: '#64748b' }}>
                 <FileText size={28} color="#334155" style={{ marginBottom: 8 }} />
@@ -2537,18 +2968,23 @@ export default function ResultPanel({
                 {selectedRowInspection.columns.length} columns inspected
               </span>
               <button
-                onClick={() => {
+                onClick={async () => {
                   const dataObj = {};
                   selectedRowInspection.columns.forEach((c, i) => {
                     dataObj[c] = Array.isArray(selectedRowInspection.row) ? selectedRowInspection.row[i] : selectedRowInspection.row[c];
                   });
-                  navigator.clipboard.writeText(JSON.stringify(dataObj, null, 2));
-                  alert('Copied row data as JSON to clipboard');
+                  try {
+                    await navigator.clipboard.writeText(JSON.stringify(dataObj, null, 2));
+                    setCopiedRowJson(true);
+                    setTimeout(() => setCopiedRowJson(false), 2000);
+                  } catch (err) {
+                    console.error('Failed to copy row JSON', err);
+                  }
                 }}
                 style={{
                   background: '#1e293b',
-                  color: '#38bdf8',
-                  border: '1px solid #334155',
+                  color: copiedRowJson ? '#4ade80' : '#38bdf8',
+                  border: `1px solid ${copiedRowJson ? '#16a34a' : '#334155'}`,
                   borderRadius: 4,
                   padding: '4px 10px',
                   fontSize: 11,
@@ -2559,8 +2995,8 @@ export default function ResultPanel({
                   gap: 4
                 }}
               >
-                <Copy size={12} />
-                Copy JSON
+                {copiedRowJson ? <Check size={12} /> : <Copy size={12} />}
+                {copiedRowJson ? 'Copied JSON' : 'Copy JSON'}
               </button>
             </div>
           </div>

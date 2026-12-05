@@ -230,8 +230,10 @@ def test_chat_connect_file_path_connect_only(sample_csv):
     token = os.getenv("DATAPILOT_API_TOKEN", "")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
+    from backend.api.datasets import issue_source_authorization
     payload = {
-        "query": sample_csv
+        "query": sample_csv,
+        "source_authorization": issue_source_authorization(sample_csv)["source_authorization"],
     }
 
     res = client.post("/api/chat", json=payload, headers=headers)
@@ -263,9 +265,11 @@ def test_chat_file_path_with_accompanying_query(sample_csv):
     )
 
     try:
+        from backend.api.datasets import issue_source_authorization
         norm_p = os.path.normpath(sample_csv).replace("\\", "/")
         payload = {
-            "query": f"Filter sales > 500 in {norm_p}"
+            "query": f"Filter sales > 500 in {norm_p}",
+            "source_authorization": issue_source_authorization(sample_csv)["source_authorization"],
         }
         res = client.post("/api/chat/query", json=payload, headers=headers)
     finally:

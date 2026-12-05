@@ -144,7 +144,7 @@ class TestModelManagementRESTAPI:
     def test_get_active_model_status(self, api_client: TestClient):
         mock_adapter = ControllableMockAdapter(
             provider_type=ProviderType.OLLAMA.value,
-            default_model="qwen2.5:3b-instruct",
+            default_model="qwen2.5:7b-instruct",
             is_available=True,
         )
         model_gateway.register_adapter(ProviderType.OLLAMA, mock_adapter)
@@ -153,10 +153,15 @@ class TestModelManagementRESTAPI:
         assert response.status_code == 200
         data = response.json()
         assert data["active_provider"] == "ollama"
-        assert data["active_model"] == "qwen2.5:3b-instruct"
+        assert data["active_model"] == "qwen2.5:7b-instruct"
         assert data["is_available"] is True
 
-    def test_switch_active_provider_healthy_success(self, api_client: TestClient):
+    def test_switch_active_provider_healthy_success(self, api_client: TestClient, tmp_path, monkeypatch):
+        from backend.agent.network_policy import network_policy_manager
+
+        monkeypatch.setattr(network_policy_manager, "_policy_file_override", tmp_path / "net_policy.json")
+        network_policy_manager.update_policy({"air_gap_mode": True})
+
         # Setup healthy target provider
         openai_mock = ControllableMockAdapter(
             provider_type=ProviderType.OPENAI_COMPATIBLE.value,
@@ -172,6 +177,12 @@ class TestModelManagementRESTAPI:
             "api_key": "sk-test-key",
             "verify_health": True,
         }
+        # Fail closed when Air-Gap Mode is enabled
+        blocked_resp = api_client.post("/api/models/active", json=payload)
+        assert blocked_resp.status_code == 403
+
+        # Explicitly authorize external Cloud LLM egress -> switch succeeds
+        network_policy_manager.update_policy({"allow_cloud_llm": True})
         response = api_client.post("/api/models/active", json=payload)
         assert response.status_code == 200
         data = response.json()

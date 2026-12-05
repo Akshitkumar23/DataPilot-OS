@@ -13,10 +13,13 @@ import ctypes
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import uuid
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
@@ -34,6 +37,54 @@ try:
 except ImportError:
     psutil = None
     _HAS_PSUTIL = False
+
+
+_MIB = 1024 * 1024
+
+
+class StreamingResourceError(RuntimeError):
+    """A source-native query could not run inside its declared resource budget."""
+
+
+def _parse_byte_limit(value: Optional[str], *, default: int) -> int:
+    """Parse DuckDB-style byte limits without accepting ambiguous or negative values."""
+    if value is None or not str(value).strip():
+        return int(default)
+    clean = str(value).strip().upper().replace(" ", "")
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(B|KB|KIB|MB|MIB|GB|GIB)?", clean)
+    if not match:
+        raise ValueError(f"Invalid byte limit: {value!r}")
+    amount = float(match.group(1))
+    unit = match.group(2) or "B"
+    factors = {
+        "B": 1,
+        "KB": 1000,
+        "KIB": 1024,
+        "MB": 1000 ** 2,
+        "MIB": 1024 ** 2,
+        "GB": 1000 ** 3,
+        "GIB": 1024 ** 3,
+    }
+    result = int(amount * factors[unit])
+    if result <= 0:
+        raise ValueError("Resource limits must be greater than zero")
+    return result
+
+
+@dataclass(frozen=True)
+class DuckDBResourceBudget:
+    """Resolved, enforceable resource settings for one streaming engine."""
+
+    memory_limit_bytes: int
+    available_memory_bytes: int
+    memory_reserve_bytes: int
+    spill_quota_bytes: int
+    spill_free_bytes_at_start: int
+    thread_count: int
+    timeout_seconds: float
+
+    def public_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 # ==============================================================================
@@ -369,35 +420,245 @@ class StreamingEngine:
     def __init__(
         self,
         temp_directory: Optional[str] = None,
-        memory_limit: Optional[str] = None
+        memory_limit: Optional[str] = None,
+        spill_quota: Optional[str] = None,
+        memory_reserve_bytes: Optional[int] = None,
+        thread_count: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        run_id: Optional[str] = None,
     ):
         """
         Initializes in-process DuckDB engine configured for out-of-core streaming.
         """
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._closed = False
+        self._cancel_requested = threading.Event()
+        self._active_queries = 0
+        self._completed_queries = 0
+        self._failed_queries = 0
+        self._last_error: Optional[str] = None
+        self._last_query_elapsed_ms = 0.0
         self.con = duckdb.connect(database=":memory:")
 
-        # 1. Configure out-of-core spill directory
+        # Each engine owns an isolated spill directory. Callers may supply a parent,
+        # but never a shared query directory, so cleanup cannot affect another run.
         if temp_directory is None:
-            self.temp_directory = os.path.join(tempfile.gettempdir(), "datapilot_duckdb_spill").replace("\\", "/")
+            spill_root = os.path.join(tempfile.gettempdir(), "datapilot_duckdb_spill")
         else:
-            self.temp_directory = os.path.abspath(temp_directory).replace("\\", "/")
+            spill_root = os.path.abspath(temp_directory)
+        os.makedirs(spill_root, exist_ok=True)
+        safe_run_id = re.sub(r"[^A-Za-z0-9_.-]", "_", run_id or uuid.uuid4().hex)
+        self.temp_directory = tempfile.mkdtemp(prefix=f"run-{safe_run_id}-", dir=spill_root).replace("\\", "/")
+        self._owns_temp_directory = True
 
-        os.makedirs(self.temp_directory, exist_ok=True)
+        disk = shutil.disk_usage(self.temp_directory)
+        default_spill_quota = max(64 * _MIB, min(10 * 1024 * _MIB, int(disk.free * 0.25)))
+        configured_spill_limit = _parse_byte_limit(
+            spill_quota or os.getenv("DATAPILOT_DUCKDB_SPILL_QUOTA"),
+            default=default_spill_quota,
+        )
+        disk_reserve = int(os.getenv("DATAPILOT_DUCKDB_DISK_RESERVE_BYTES", str(512 * _MIB)))
+        spill_limit = min(configured_spill_limit, max(0, int(disk.free) - max(0, disk_reserve)))
+        if spill_limit < 64 * _MIB:
+            self.close()
+            raise StreamingResourceError(
+                f"Insufficient spill disk: {disk.free} bytes free with a {disk_reserve}-byte reserve; "
+                "at least 64 MiB of safe spill capacity is required. Free disk space or lower the query scope."
+            )
+
         escaped_temp = self.temp_directory.replace("'", "''")
         self.con.execute(f"SET temp_directory = '{escaped_temp}';")
 
-        # 2. Configure max memory ceiling
-        if memory_limit is None:
-            # Query host memory and set ceiling to 60% of available RAM or at least 2GB
-            guard = MemoryGuard()
-            mem_info = guard.get_memory_status()
-            ceiling_gb = max(2, int((mem_info.available_bytes * 0.60) / (1024 ** 3)))
-            self.memory_limit = f"{ceiling_gb}GB"
-        else:
-            self.memory_limit = memory_limit
+        # The memory limit is never allowed to exceed available RAM minus reserve.
+        guard = MemoryGuard()
+        mem_info = guard.get_memory_status()
+        reserve = int(
+            memory_reserve_bytes
+            if memory_reserve_bytes is not None
+            else os.getenv("DATAPILOT_DUCKDB_MEMORY_RESERVE_BYTES", str(1024 * _MIB))
+        )
+        safe_available = max(0, int(mem_info.available_bytes) - max(0, reserve))
+        configured_ceiling = _parse_byte_limit(
+            memory_limit or os.getenv("DATAPILOT_DUCKDB_MEMORY_LIMIT"),
+            default=max(64 * _MIB, int(mem_info.available_bytes * 0.60)),
+        )
+        resolved_memory = min(configured_ceiling, safe_available)
+        if resolved_memory < 64 * _MIB:
+            self.close()
+            raise StreamingResourceError(
+                "Insufficient safe RAM for DuckDB streaming after reserving memory for Windows and DataPilot. "
+                "Close other applications or reduce DATAPILOT_DUCKDB_MEMORY_RESERVE_BYTES."
+            )
+
+        resolved_threads = thread_count
+        if resolved_threads is None:
+            env_threads = os.getenv("DATAPILOT_DUCKDB_THREADS")
+            resolved_threads = int(env_threads) if env_threads else max(1, min(4, (os.cpu_count() or 2) // 2))
+        resolved_threads = max(1, min(int(resolved_threads), 8))
+        resolved_timeout = float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else os.getenv("DATAPILOT_DUCKDB_TIMEOUT_SECONDS", "120")
+        )
+        if resolved_timeout <= 0:
+            self.close()
+            raise ValueError("DuckDB timeout_seconds must be greater than zero")
+
+        self.memory_limit_bytes = resolved_memory
+        self.memory_limit = f"{resolved_memory}B"
+        self.spill_quota_bytes = spill_limit
+        self.thread_count = resolved_threads
+        self.timeout_seconds = resolved_timeout
+        self.resource_budget = DuckDBResourceBudget(
+            memory_limit_bytes=resolved_memory,
+            available_memory_bytes=int(mem_info.available_bytes),
+            memory_reserve_bytes=max(0, reserve),
+            spill_quota_bytes=spill_limit,
+            spill_free_bytes_at_start=int(disk.free),
+            thread_count=resolved_threads,
+            timeout_seconds=resolved_timeout,
+        )
 
         self.con.execute(f"SET max_memory = '{self.memory_limit}';")
+        self.con.execute(f"SET max_temp_directory_size = '{spill_limit}B';")
+        self.con.execute(f"SET threads = {resolved_threads};")
+        self.con.execute("SET preserve_insertion_order = false;")
+
+    def _spill_bytes(self) -> int:
+        total = 0
+        try:
+            for root, _, files in os.walk(self.temp_directory):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        return total
+
+    def resource_telemetry(self) -> Dict[str, Any]:
+        """Return measured limits and spill state; never report a static success flag."""
+        spill_bytes = self._spill_bytes()
+        return {
+            **self.resource_budget.public_dict(),
+            "spill_directory": self.temp_directory,
+            "spill_bytes": spill_bytes,
+            "spilling_active": bool(self._active_queries and spill_bytes > 0),
+            "active_queries": self._active_queries,
+            "completed_queries": self._completed_queries,
+            "failed_queries": self._failed_queries,
+            "last_query_elapsed_ms": self._last_query_elapsed_ms,
+            "last_error": self._last_error,
+            "cancel_requested": self._cancel_requested.is_set(),
+        }
+
+    def cancel(self) -> None:
+        """Request cancellation and interrupt the active DuckDB connection when supported."""
+        self._cancel_requested.set()
+        interrupt = getattr(self.con, "interrupt", None)
+        if callable(interrupt):
+            interrupt()
+
+    def _preflight_query(self) -> None:
+        if self._closed:
+            raise StreamingResourceError("Streaming engine is closed")
+        if self._cancel_requested.is_set():
+            raise StreamingResourceError("Streaming query cancelled before execution")
+        disk = shutil.disk_usage(self.temp_directory)
+        if disk.free < min(self.spill_quota_bytes, 16 * _MIB):
+            raise StreamingResourceError(
+                f"Insufficient spill disk ({disk.free} bytes free). Free disk space or reduce the query scope."
+            )
+        used = self._spill_bytes()
+        if used > self.spill_quota_bytes:
+            raise StreamingResourceError(
+                f"DuckDB spill quota exceeded ({used} > {self.spill_quota_bytes} bytes). "
+                "Reduce selected columns/groups or raise the configured quota."
+            )
+
+    def _translate_query_error(self, exc: Exception) -> StreamingResourceError:
+        text = str(exc)
+        lowered = text.lower()
+        if "out of memory" in lowered or "memory limit" in lowered:
+            return StreamingResourceError(
+                f"DuckDB could not complete within the {self.memory_limit_bytes}-byte RAM limit. "
+                "Reduce selected columns, filter earlier, or use a simpler aggregation."
+            )
+        if "temp" in lowered and ("space" in lowered or "limit" in lowered):
+            return StreamingResourceError(
+                f"DuckDB spill quota/disk exhausted ({self.spill_quota_bytes} bytes allowed). "
+                "Free disk space or reduce the query scope."
+            )
+        if "interrupt" in lowered or "cancel" in lowered:
+            return StreamingResourceError("Streaming query was cancelled")
+        return StreamingResourceError(f"Source-native query failed safely: {text}")
+
+    def _execute(self, sql: str, parameters: Optional[List[Any]] = None):
+        """Execute one query under cancellation, RAM, spill, and elapsed-time accounting."""
+        self._preflight_query()
+        started = time.monotonic()
+        timed_out = threading.Event()
+
+        def _interrupt_on_timeout() -> None:
+            timed_out.set()
+            interrupt = getattr(self.con, "interrupt", None)
+            if callable(interrupt):
+                interrupt()
+
+        timer = threading.Timer(self.timeout_seconds, _interrupt_on_timeout)
+        timer.daemon = True
+        self._active_queries += 1
+        timer.start()
+        try:
+            result = self.con.execute(sql, parameters or [])
+            elapsed = time.monotonic() - started
+            self._last_query_elapsed_ms = round(elapsed * 1000.0, 2)
+            if timed_out.is_set() or elapsed > self.timeout_seconds:
+                raise StreamingResourceError(
+                    f"Streaming query exceeded the {self.timeout_seconds:.1f}s time budget. "
+                    "Reduce the query scope before retrying."
+                )
+            self._completed_queries += 1
+            self._last_error = None
+            return result
+        except StreamingResourceError:
+            self._failed_queries += 1
+            raise
+        except Exception as exc:
+            self._failed_queries += 1
+            translated = (
+                StreamingResourceError(
+                    f"Streaming query exceeded the {self.timeout_seconds:.1f}s time budget. "
+                    "Reduce the query scope before retrying."
+                )
+                if timed_out.is_set()
+                else self._translate_query_error(exc)
+            )
+            self._last_error = str(translated)
+            raise translated from exc
+        finally:
+            timer.cancel()
+            self._active_queries = max(0, self._active_queries - 1)
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        con = getattr(self, "con", None)
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+        if getattr(self, "_owns_temp_directory", False):
+            shutil.rmtree(getattr(self, "temp_directory", ""), ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def _validate_file_path(self, file_path: str) -> str:
         """
@@ -506,7 +767,7 @@ class StreamingEngine:
 
         try:
             with self._lock:
-                result = self.con.execute(query).fetchall()
+                result = self._execute(query).fetchall()
             schema: Dict[str, str] = {}
             for row in result:
                 # row format: (column_name, column_type, null, key, default, extra)
@@ -562,7 +823,7 @@ class StreamingEngine:
 
         try:
             with self._lock:
-                return self.con.execute(sql).df()
+                return self._execute(sql).df()
         except Exception as e:
             raise ValueError(f"Failed executing streaming projection query: {e}") from e
 
@@ -657,7 +918,7 @@ class StreamingEngine:
 
         try:
             with self._lock:
-                self.con.execute(sql)
+                self._execute(sql)
             return parquet_output_path
         except Exception as e:
             raise ValueError(f"CSV to Parquet conversion failed: {e}") from e
@@ -734,7 +995,7 @@ class StreamingAggregator:
         reader_expr = self.engine._get_reader_expression(clean_path)
 
         with self.engine._lock:
-            count_res = self.engine.con.execute(f"SELECT COUNT(*) FROM {reader_expr}").fetchone()
+            count_res = self.engine._execute(f"SELECT COUNT(*) FROM {reader_expr}").fetchone()
             total_rows = int(count_res[0]) if count_res and count_res[0] is not None else 0
 
         columns_summary: List[StreamingColumnSummary] = []
@@ -775,7 +1036,7 @@ class StreamingAggregator:
                     f"FROM {reader_expr}"
                 )
                 with self.engine._lock:
-                    row = self.engine.con.execute(query).fetchone()
+                    row = self.engine._execute(query).fetchone()
 
                 non_null_count = int(row[0]) if row and row[0] is not None else 0
                 null_count = total_rows - non_null_count
@@ -827,8 +1088,8 @@ class StreamingAggregator:
                     f"GROUP BY {escaped_col} ORDER BY cnt DESC LIMIT 10"
                 )
                 with self.engine._lock:
-                    row = self.engine.con.execute(query).fetchone()
-                    freq_rows = self.engine.con.execute(freq_query).fetchall()
+                    row = self.engine._execute(query).fetchone()
+                    freq_rows = self.engine._execute(freq_query).fetchall()
 
                 non_null_count = int(row[0]) if row and row[0] is not None else 0
                 null_count = total_rows - non_null_count
@@ -869,7 +1130,7 @@ class StreamingAggregator:
                     f"FROM {reader_expr}"
                 )
                 with self.engine._lock:
-                    row = self.engine.con.execute(query).fetchone()
+                    row = self.engine._execute(query).fetchone()
 
                 non_null_count = int(row[0]) if row and row[0] is not None else 0
                 null_count = total_rows - non_null_count
@@ -989,7 +1250,7 @@ class StreamingAggregator:
 
         try:
             with self.engine._lock:
-                df = self.engine.con.execute(sql).df()
+                df = self.engine._execute(sql).df()
             records = df.to_dict(orient="records")
             return [
                 {k: sanitize_value_for_json(v) for k, v in record.items()}

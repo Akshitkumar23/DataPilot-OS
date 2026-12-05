@@ -159,8 +159,21 @@ with open(output_json_path, "w", encoding="utf-8") as f:
 class PythonSandbox:
     def __init__(self):
         self._active_processes = {}
+        # Legacy generated-code runner is not a security boundary.  It remains
+        # disabled until it is migrated to CommandManifest + WindowsSandbox.
+        self.production_enabled = False
 
     def execute(self, code: str, dataset_context: dict, config: SandboxConfig = None) -> SandboxResult:
+        if not self.production_enabled:
+            return SandboxResult(
+                execution_id=str(uuid.uuid4()),
+                status=ExecutionStatus.FAILED,
+                stdout="",
+                stderr="",
+                exit_code=None,
+                execution_time_sec=0.0,
+                error_message="Generated-code execution is disabled until OS isolation is available.",
+            )
         if config is None:
             config = SandboxConfig()
             

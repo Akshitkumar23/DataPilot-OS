@@ -3,7 +3,6 @@
 Generated-code execution is default-deny until workflows are compiled to the
 same typed operator graph used by the canonical query path.
 """
-import os
 from typing import Any, Dict, Tuple
 
 from fastapi import APIRouter, HTTPException
@@ -86,37 +85,11 @@ async def preview_production(request: ProductionValidateRequest):
 
 @router.post("/execute")
 async def execute_production(request: ProductionExecuteRequest):
-    if os.getenv("DATAPILOT_ENABLE_LEGACY_PRODUCTION_EXECUTION", "0").strip() != "1":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "LEGACY_PRODUCTION_EXECUTION_DISABLED",
-                "message": "Generated-code production execution is quarantined.",
-                "required_action": "Migrate this workflow to a typed operator graph before execution.",
-            },
-        )
-    if not request.user_approved:
-        raise HTTPException(status_code=400, detail="PRODUCTION_BLOCKED: explicit user approval is required")
-
-    workflow, _, dataframe = _load_workflow_and_dataset(request.workflow_id, request.production_dataset_id)
-    validation = _validate(workflow, dataframe)
-    if not validation["is_compatible"]:
-        raise HTTPException(status_code=422, detail={"code": "PRODUCTION_BLOCKED", **validation})
-
-    try:
-        from modules.execution_engine import ModularExecutionEngine
-
-        result = ModularExecutionEngine().execute_code_subprocess(workflow.code, df=dataframe)
-    except Exception as exc:
-        workflow_store.update_status(workflow.workflow_id, "FAILED")
-        raise HTTPException(status_code=500, detail=f"Production execution failed: {exc}") from exc
-
-    succeeded = bool(result.get("success", True))
-    workflow_store.update_status(workflow.workflow_id, "SUCCEEDED" if succeeded else "FAILED")
-    return {
-        "status": "SUCCEEDED" if succeeded else "FAILED",
-        "workflow_id": workflow.workflow_id,
-        "output": result.get("stdout") or result.get("output"),
-        "plot_image": result.get("plot_image"),
-        "error": result.get("stderr") or result.get("error"),
-    }
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": "LEGACY_PRODUCTION_EXECUTION_DISABLED",
+            "message": "Generated-code production execution is quarantined and cannot be enabled by environment flags.",
+            "required_action": "Migrate this workflow to a typed operator graph that uses the command broker.",
+        },
+    )

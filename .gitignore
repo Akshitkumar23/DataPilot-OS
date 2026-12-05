@@ -14,6 +14,7 @@ node_modules/
 dist/
 dist-ssr/
 dist-electron/
+dist-electron-final/
 build/
 
 # Cache & Temp Files
@@ -58,6 +59,8 @@ htmlcov/
 *_processed.*
 *_output.*
 output/
+!src/components/output/
+!src/components/output/*.jsx
 uploads/
 
 
@@ -70,6 +73,9 @@ training/artifacts/
 
 # Internal Agent & IDE Logs
 .system_generated/
+.datapilot/
+workspace/
+backend/api/.env_token
 
 # Runtime Persistence Databases & History
 backend/data/*.json

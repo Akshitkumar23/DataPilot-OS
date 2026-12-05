@@ -66,20 +66,43 @@ class GovernedReportGenerator:
         evidence_ids = [item.analysis_id for item in evidence_items]
 
         # 2. Partition evidence by capability
+        active_items = [i for i in evidence_items if not i.is_stale]
+        survival_items = [
+            i for i in active_items
+            if "SURVIVAL" in (i.capability or "").upper()
+            or any(tok in (i.operation or "").lower() for tok in ("survival", "kaplan", "log_rank"))
+        ]
+        experiment_items = [
+            i for i in active_items
+            if any(tok in (i.capability or "").upper() for tok in ("EXPERIMENT", "AB_TEST", "AB_EXPERIMENT"))
+            or any(tok in (i.operation or "").lower() for tok in ("ab_experiment", "ab_test", "srm"))
+        ]
+        session_items = [
+            i for i in active_items
+            if "SESSION" in (i.capability or "").upper()
+            or "sessionize" in (i.operation or "").lower()
+        ]
+        causal_items = [
+            i for i in active_items
+            if any(tok in (i.capability or "").upper() for tok in ("CAUSAL", "SIMPSON", "CONFOUND"))
+            or any(tok in (i.operation or "").lower() for tok in ("causal", "simpson", "confound"))
+        ]
+        specialized_ids = {i.analysis_id for i in (survival_items + experiment_items + session_items + causal_items)}
+
         prof_items = [i for i in evidence_items if i.capability == "PROFILE"]
-        eda_items = [i for i in evidence_items if i.capability in ("EDA", "CORRELATION") and not i.is_stale]
-        stat_items = [i for i in evidence_items if i.capability == "STATS" and not i.is_stale]
-        ml_items = [i for i in evidence_items if i.capability == "ML" and not i.is_stale]
-        unsupervised_items = [i for i in evidence_items if i.capability in ("CLUSTERING", "PCA") and not i.is_stale]
-        ts_items = [i for i in evidence_items if i.capability == "TIMESERIES" and not i.is_stale]
-        sql_items = [i for i in evidence_items if i.capability == "SQL" and not i.is_stale]
-        gov_items = [i for i in evidence_items if i.capability == "GOVERNANCE" and not i.is_stale]
+        eda_items = [i for i in active_items if i.capability in ("EDA", "CORRELATION") and i.analysis_id not in specialized_ids]
+        stat_items = [i for i in active_items if i.capability == "STATS" and i.analysis_id not in specialized_ids]
+        ml_items = [i for i in active_items if i.capability == "ML"]
+        unsupervised_items = [i for i in active_items if i.capability in ("CLUSTERING", "PCA")]
+        ts_items = [i for i in active_items if i.capability == "TIMESERIES"]
+        sql_items = [i for i in active_items if i.capability == "SQL"]
+        gov_items = [i for i in active_items if i.capability == "GOVERNANCE"]
 
         # 3. Assemble Key Findings
         key_findings: List[str] = []
         if prof_items:
             key_findings.append(prof_items[0].finding)
-        for item in (gov_items + eda_items + stat_items + ml_items + unsupervised_items + ts_items + sql_items)[:8]:
+        for item in (gov_items + eda_items + stat_items + survival_items + experiment_items + causal_items + session_items + ml_items + unsupervised_items + ts_items + sql_items)[:8]:
             if item.finding and item.finding not in key_findings:
                 key_findings.append(item.finding)
 
@@ -290,12 +313,84 @@ class GovernedReportGenerator:
                 evidence_ids=[]
             ))
 
+        # Optional Industry DS Workflow Sections (included cleanly when verified evidence exists)
+        if survival_items:
+            sections.append(ReportSection(
+                section_id="survival",
+                title="Survival Analysis & Time-to-Event Modeling",
+                subtitle="Kaplan-Meier survival curves, censoring diagnostics, and Log-Rank comparisons",
+                narrative=(
+                    f"Time-to-event survival analysis ({len(survival_items)} analysis item(s)) accounted for right-censored observations. "
+                    + " ".join([i.finding for i in survival_items if i.finding])
+                ),
+                metrics={"survival_analyses": len(survival_items)},
+                tables=[{"operation": s.operation, "metrics": s.metrics, "finding": s.finding} for s in survival_items],
+                evidence_ids=[i.analysis_id for i in survival_items],
+            ))
+
+        if experiment_items:
+            sections.append(ReportSection(
+                section_id="experimentation",
+                title="A/B Experimentation & Sample Ratio Validation",
+                subtitle="SRM chi-square integrity gate, treatment lift, and guardrail safety checks",
+                narrative=(
+                    f"Controlled experimentation evaluation ({len(experiment_items)} experiment(s)) verified traffic allocation and treatment effects. "
+                    + " ".join([i.finding for i in experiment_items if i.finding])
+                ),
+                metrics={"experiments_analyzed": len(experiment_items)},
+                tables=[{"operation": e.operation, "metrics": e.metrics, "finding": e.finding} for e in experiment_items],
+                evidence_ids=[i.analysis_id for i in experiment_items],
+            ))
+
+        if causal_items:
+            sections.append(ReportSection(
+                section_id="causal_diagnostics",
+                title="Confounder Stratification & Simpson's Paradox Audit",
+                subtitle="Subgroup effect consistency and FDR-controlled confounder diagnostics",
+                narrative=(
+                    f"Confounder stratification diagnostics ({len(causal_items)} audit(s)) tested effect direction stability across subgroups. "
+                    + " ".join([i.finding for i in causal_items if i.finding])
+                ),
+                metrics={"confounder_audits": len(causal_items)},
+                tables=[{"operation": c.operation, "metrics": c.metrics, "finding": c.finding} for c in causal_items],
+                evidence_ids=[i.analysis_id for i in causal_items],
+            ))
+
+        if session_items:
+            sections.append(ReportSection(
+                section_id="sessionization",
+                title="Event-Stream Sessionization & Interval Coverage",
+                subtitle="UTC session reconstruction, interval merging, and completion/exit reconciliation",
+                narrative=(
+                    f"Event telemetry sessionization ({len(session_items)} sessionization run(s)) reconstructed entity sessions with non-overlapping interval coverage. "
+                    + " ".join([i.finding for i in session_items if i.finding])
+                ),
+                metrics={"sessionization_runs": len(session_items)},
+                tables=[{"operation": s.operation, "metrics": s.metrics, "finding": s.finding} for s in session_items],
+                evidence_ids=[i.analysis_id for i in session_items],
+            ))
+
         # Section: Limitations (always present)
+        has_survival = bool(survival_items)
+        has_causal = bool(causal_items)
+        unperformed_examples: List[str] = []
+        if not has_survival:
+            unperformed_examples.append("survival analysis")
+        if not has_causal:
+            unperformed_examples.append("nonlinear causal graphs")
+
         limitations = [
             "Empirical observations reflect the specific sample collected and cannot be extrapolated to unobserved populations without domain verification.",
             "Correlation and regression associations identify mathematical co-variation, not causal mechanisms.",
-            "Analyses not listed above (e.g. survival analysis, nonlinear causal graphs) were not performed in this session and must not be inferred."
         ]
+        if unperformed_examples:
+            limitations.append(
+                f"Analyses not listed above (e.g. {', '.join(unperformed_examples)}) were not performed in this session and must not be inferred."
+            )
+        else:
+            limitations.append(
+                "Analytical methodologies not explicitly recorded in the verified sections above were not performed in this session and must not be inferred."
+            )
         if pkg.has_stale_evidence:
             limitations.append(
                 "Notice: Some historical evidence items were collected on an earlier dataset version and were excluded from primary findings."
@@ -333,6 +428,14 @@ class GovernedReportGenerator:
             f"The investigation spans {p_row:,} records across {p_col} features, drawing from "
             f"{len(evidence_items)} discrete, verified evidence items. "
         )
+        if survival_items:
+            exec_summary += f"Time-to-event survival dynamics were modeled across {len(survival_items)} cohort analysis(es). "
+        if experiment_items:
+            exec_summary += f"Controlled A/B experimentation and SRM validation covered {len(experiment_items)} test(s). "
+        if causal_items:
+            exec_summary += f"Confounder stratification evaluated {len(causal_items)} potential Simpson's paradox check(s). "
+        if session_items:
+            exec_summary += f"Event-stream sessionization reconstructed {len(session_items)} telemetry workflow(s). "
         if ml_items:
             exec_summary += f"Predictive modeling was established across {len(ml_items)} candidate algorithms. "
         if unsupervised_items:

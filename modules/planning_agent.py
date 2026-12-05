@@ -13,13 +13,6 @@ import pandas as pd
 
 # Configure logging for the planning agent
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    ch = logging.StreamHandler()
-    ch.setLevel(logging.INFO)
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    ch.setFormatter(formatter)
-    logger.addHandler(ch)
 
 
 class AIPlanningAgent:
@@ -32,7 +25,7 @@ class AIPlanningAgent:
 
     def __init__(self) -> None:
         """Initialize the AI Planning Agent."""
-        logger.info("Initializing AIPlanningAgent")
+        logger.debug("Initializing AIPlanningAgent")
 
     def construct_multi_step_plan(
         self, query_raw: str, parsed_intent: Any, df: pd.DataFrame

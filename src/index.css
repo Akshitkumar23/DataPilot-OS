@@ -210,7 +210,7 @@ body,
 .ribbon__tabs {
   display: flex;
   align-items: stretch;
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -271,10 +271,9 @@ body,
   display: flex;
   align-items: center;
   gap: 4px;
-  padding-right: 10px;
+  padding: 0 10px 0 6px;
   flex-shrink: 0;
-  overflow-x: auto;
-  max-width: 45%;
+  white-space: nowrap;
 }
 
 @media (max-width: 1024px) {
@@ -1567,4 +1566,68 @@ body,
 
 .dark-theme .status-divider {
   background: #1a2921;
+}
+
+/* ── Dark-Mode Scrollbars (Copilot & Dark Theme Panels) ── */
+.dark-scrollbar,
+.dark-theme {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(52, 211, 153, 0.25) transparent;
+}
+
+.dark-scrollbar::-webkit-scrollbar,
+.dark-theme ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-track,
+.dark-theme ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb,
+.dark-theme ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb:hover,
+.dark-theme ::-webkit-scrollbar-thumb:hover {
+  background: rgba(52, 211, 153, 0.45);
+}
+
+/* ── Resizable Copilot Splitter ── */
+.copilot-resize-splitter {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  position: relative;
+  z-index: 20;
+  touch-action: none;
+  transition: background-color 0.15s ease;
+}
+
+.copilot-resize-splitter::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: #1a2921;
+  transition: background-color 0.15s ease, width 0.15s ease, left 0.15s ease;
+}
+
+.copilot-resize-splitter:hover,
+.copilot-resize-splitter.is-resizing {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.copilot-resize-splitter:hover::after,
+.copilot-resize-splitter.is-resizing::after {
+  left: 1px;
+  width: 3px;
+  background: #10b981;
 }

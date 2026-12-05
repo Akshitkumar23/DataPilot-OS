@@ -34,11 +34,9 @@ def clean_registry():
     """Ensure clean workspace state before and after each test."""
     workspace_registry.clear()
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
     yield
     workspace_registry.clear()
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
 
 
 @pytest.fixture

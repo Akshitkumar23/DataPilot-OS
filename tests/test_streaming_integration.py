@@ -73,8 +73,22 @@ def synthetic_parquet_dataset() -> Generator[str, None, None]:
     temp_file = os.path.join(tempfile.gettempdir(), f"synthetic_test_{uuid.uuid4().hex[:8]}.parquet")
     df.to_parquet(temp_file, index=False)
 
+    ds_id = f"test_parquet_{uuid.uuid4().hex[:8]}"
+    dataset_registry.register(ds_id, DatasetEntry(
+        dataset_id=ds_id,
+        name="synthetic_test.parquet",
+        file_path=os.path.abspath(temp_file),
+        format="parquet",
+        row_count=n_rows,
+        column_count=len(df.columns),
+        knowledge_model={"columns": list(df.columns)},
+        loaded_at=datetime.now(timezone.utc).isoformat(),
+        file_hash=uuid.uuid4().hex,
+    ))
+
     yield temp_file
 
+    dataset_registry.unregister(ds_id)
     if os.path.exists(temp_file):
         try:
             os.remove(temp_file)
@@ -94,8 +108,22 @@ def synthetic_csv_dataset() -> Generator[str, None, None]:
     temp_file = os.path.join(tempfile.gettempdir(), f"synthetic_test_{uuid.uuid4().hex[:8]}.csv")
     df.to_csv(temp_file, index=False)
 
+    ds_id = f"test_csv_{uuid.uuid4().hex[:8]}"
+    dataset_registry.register(ds_id, DatasetEntry(
+        dataset_id=ds_id,
+        name="synthetic_test.csv",
+        file_path=os.path.abspath(temp_file),
+        format="csv",
+        row_count=n_rows,
+        column_count=len(df.columns),
+        knowledge_model={"columns": list(df.columns)},
+        loaded_at=datetime.now(timezone.utc).isoformat(),
+        file_hash=uuid.uuid4().hex,
+    ))
+
     yield temp_file
 
+    dataset_registry.unregister(ds_id)
     if os.path.exists(temp_file):
         try:
             os.remove(temp_file)
@@ -508,6 +536,18 @@ def test_anti_hardcoding_multiple_schemas(client: TestClient, domain_name: str, 
     df = pd.DataFrame(schema_spec)
     temp_file = os.path.join(tempfile.gettempdir(), f"antihardcode_{domain_name}_{uuid.uuid4().hex[:6]}.parquet")
     df.to_parquet(temp_file, index=False)
+    ds_id = f"test_ah_{uuid.uuid4().hex[:8]}"
+    dataset_registry.register(ds_id, DatasetEntry(
+        dataset_id=ds_id,
+        name=f"antihardcode_{domain_name}.parquet",
+        file_path=os.path.abspath(temp_file),
+        format="parquet",
+        row_count=len(df),
+        column_count=len(df.columns),
+        knowledge_model={"columns": list(df.columns)},
+        loaded_at=datetime.now(timezone.utc).isoformat(),
+        file_hash=uuid.uuid4().hex,
+    ))
 
     try:
         # Profile dataset
@@ -540,6 +580,7 @@ def test_anti_hardcoding_multiple_schemas(client: TestClient, domain_name: str, 
         assert len(agg_data["records"]) > 0
 
     finally:
+        dataset_registry.unregister(ds_id)
         if os.path.exists(temp_file):
             try:
                 os.remove(temp_file)

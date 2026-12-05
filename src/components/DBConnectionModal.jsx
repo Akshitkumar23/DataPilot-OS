@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Database, HardDrive, Server, Link, AlertCircle, CheckCircle2,
-  Loader2, X, Play, ArrowRight, Table, Terminal, RefreshCw
+  Loader2, X, Play, Table, Terminal, RefreshCw
 } from 'lucide-react';
 
 import { API, getAuthHeaders } from '../apiConfig';
@@ -27,7 +27,7 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
   const [uri, setUri] = useState('');
 
   // Table & Query Selection States
-  const [fetchedTables, setFetchedTables] = useState([]);
+  const [fetchedTables] = useState([]);
   const [selectedTable, setSelectedTable] = useState('');
   const [sqlQuery, setSqlQuery] = useState('');
 
@@ -68,6 +68,7 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
 
   const getPayload = () => ({
     engine,
+    db_type: engine,
     file_path: filePath.trim(),
     host: host.trim(),
     port: port ? Number(port) : null,
@@ -78,6 +79,49 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
     uri: uri.trim(),
   });
 
+  const authorizeAndConnectSqlite = async (payload) => {
+    const targetPath = (payload.file_path || payload.database || '').trim();
+    if (!targetPath) {
+      throw new Error('Please enter a valid SQLite database file path.');
+    }
+
+    const authResp = await fetch(`${API}/api/datasets/authorize-source`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ file_path: targetPath }),
+    });
+    const authData = await authResp.json().catch(() => ({}));
+    if (!authResp.ok) {
+      throw new Error(
+        authData.detail?.message ||
+        (typeof authData.detail === 'string' ? authData.detail : null) ||
+        authData.message ||
+        'Failed to authorize SQLite database path'
+      );
+    }
+
+    const resp = await fetch(`${API}/api/datasets/connect`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        file_path: authData.resolved_file_path || targetPath,
+        source_type: 'sqlite',
+        ...(selectedTable ? { table_name: selectedTable } : {}),
+        source_authorization: authData.source_authorization,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(
+        data.detail?.message ||
+        (typeof data.detail === 'string' ? data.detail : null) ||
+        data.message ||
+        'Failed to connect to SQLite database'
+      );
+    }
+    return data;
+  };
+
   // ── Test Connection & Fetch Tables ─────────────────────────────
   const handleTestConnection = async () => {
     setIsTesting(true);
@@ -86,14 +130,8 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
 
     try {
       const payload = getPayload();
-      if (payload.db_type === 'sqlite') {
-        const resp = await fetch(`${API}/api/datasets/connect`, {
-          method: 'POST',
-          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ file_path: payload.database || payload.file_path, source_type: 'sqlite' })
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.detail || data.message || 'Failed to connect to SQLite database');
+      if (payload.engine === 'sqlite' || payload.db_type === 'sqlite') {
+        const data = await authorizeAndConnectSqlite(payload);
         setTestSuccess(`Successfully connected to SQLite database '${data.name || 'database'}'!`);
         if (onImportSuccess) onImportSuccess(data);
         return;
@@ -114,14 +152,8 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
 
     try {
       const payload = getPayload();
-      if (payload.db_type === 'sqlite') {
-        const resp = await fetch(`${API}/api/datasets/connect`, {
-          method: 'POST',
-          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ file_path: payload.database || payload.file_path, source_type: 'sqlite' })
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.detail || data.message || 'Database table import failed');
+      if (payload.engine === 'sqlite' || payload.db_type === 'sqlite') {
+        const data = await authorizeAndConnectSqlite(payload);
         if (onImportSuccess) onImportSuccess(data);
         return;
       }
@@ -623,7 +655,7 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
             <button
               type="button"
               onClick={handleImportTable}
-              disabled={isImporting || (!selectedTable && !sqlQuery.trim())}
+              disabled={isImporting || (engine === 'sqlite' ? !filePath.trim() : (!selectedTable && !sqlQuery.trim()))}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -635,8 +667,8 @@ export default function DBConnectionModal({ isOpen, onClose, onImportSuccess }) 
                 borderRadius: '6px',
                 fontSize: '13px',
                 fontWeight: 600,
-                cursor: isImporting || (!selectedTable && !sqlQuery.trim()) ? 'not-allowed' : 'pointer',
-                opacity: isImporting || (!selectedTable && !sqlQuery.trim()) ? 0.5 : 1,
+                cursor: isImporting || (engine === 'sqlite' ? !filePath.trim() : (!selectedTable && !sqlQuery.trim())) ? 'not-allowed' : 'pointer',
+                opacity: isImporting || (engine === 'sqlite' ? !filePath.trim() : (!selectedTable && !sqlQuery.trim())) ? 0.5 : 1,
                 transition: 'background-color 0.15s ease'
               }}
             >

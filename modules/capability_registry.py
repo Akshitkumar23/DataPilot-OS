@@ -720,12 +720,79 @@ class GeneralChatArgs(StrictBaseModel):
     message: Optional[str] = None
     text: Optional[str] = None
     topic: Optional[str] = None
+    query: Optional[str] = None
 
 class ClarificationArgs(StrictBaseModel):
     reason: str
 
 class SQLQueryArgs(StrictBaseModel):
     query: str = Field(description="DuckDB SQL query string to execute against the active dataset table 'active_dataset'.")
+
+class SurvivalAnalysisArgs(StrictBaseModel):
+    duration_col: str = Field(description="Numeric time-to-event or follow-up duration column.")
+    event_col: str = Field(description="Binary event/censoring indicator column (1=event observed, 0=censored).")
+    group_col: Optional[str] = Field(default=None, description="Optional categorical stratification/cohort column for multi-curve Kaplan-Meier comparison and log-rank test.")
+    alpha: float = Field(default=0.05, ge=0.0001, le=0.5, description="Significance level for confidence intervals and log-rank test.")
+    n_hazard_bins: int = Field(default=5, ge=2, le=50, description="Number of time bins for piecewise hazard estimation.")
+    chart_type: Optional[ChartType] = Field(default=None, strict=False, description="Optional chart type: 'line' for survival curve or 'none'.")
+
+class ABExperimentArgs(StrictBaseModel):
+    action: Literal["analyze", "power_sample_size"] = Field(default="analyze", description="Run experiment evaluation ('analyze') or prospective sample size calculation ('power_sample_size').")
+    variant_col: Optional[str] = Field(default=None, description="Experiment arm/variant assignment column (required when action='analyze').")
+    outcome_col: Optional[str] = Field(default=None, description="Primary numeric or binary outcome column (required when action='analyze').")
+    user_col: Optional[str] = Field(default=None, description="Optional user/cluster identifier for clustered/entity-level variance adjustment.")
+    guardrail_cols: Optional[List[str]] = Field(default=None, description="Optional secondary guardrail metric columns to monitor alongside primary outcome.")
+    expected_ratio: float = Field(default=0.5, gt=0.0, lt=1.0, description="Expected treatment allocation proportion for Sample Ratio Mismatch (SRM) check.")
+    alpha: float = Field(default=0.05, ge=0.0001, le=0.5, description="Two-sided significance level.")
+    srm_alpha: float = Field(default=0.001, ge=1e-9, le=0.1, description="SRM chi-square significance threshold.")
+    mde: Optional[float] = Field(default=None, gt=0.0, description="Minimum detectable effect for power/sample size analysis.")
+    baseline: Optional[float] = Field(default=None, description="Baseline conversion rate or mean for prospective sample size calculation.")
+    delta: Optional[float] = Field(default=None, description="Absolute lift/difference to detect for sample size calculation.")
+    power: float = Field(default=0.80, gt=0.0, lt=1.0, description="Target statistical power (1 - beta).")
+    std: Optional[float] = Field(default=None, gt=0.0, description="Baseline standard deviation for continuous outcome sample size calculation.")
+    metric_type: Optional[Literal["binary", "proportion", "continuous"]] = Field(default=None, description="Outcome metric scale.")
+    cluster_size: int = Field(default=1, ge=1, description="Average cluster size for design effect adjustment.")
+    icc: float = Field(default=0.0, ge=0.0, le=1.0, description="Intra-cluster correlation coefficient.")
+    control_value: Optional[Union[str, int, float]] = Field(default=None, description="Explicit value representing the control variant.")
+    treatment_value: Optional[Union[str, int, float]] = Field(default=None, description="Explicit value representing the treatment variant.")
+    chart_type: Optional[ChartType] = Field(default=None, strict=False, description="Optional chart type: 'bar' or 'none'.")
+
+class SimpsonParadoxArgs(StrictBaseModel):
+    confounder_cols: List[str] = Field(min_length=1, description="One or more categorical/ordinal confounder columns to stratify across.")
+    metric_col: Optional[str] = Field(default=None, description="Numeric outcome column when comparing groups.")
+    group_col: Optional[str] = Field(default=None, description="Binary/categorical comparison group column when metric_col is specified.")
+    col_x: Optional[str] = Field(default=None, description="First numeric variable for stratified correlation comparison.")
+    col_y: Optional[str] = Field(default=None, description="Second numeric variable for stratified correlation comparison.")
+    method: Literal["pearson", "spearman", "kendall"] = Field(default="pearson", description="Correlation method when comparing col_x and col_y.")
+    min_stratum_size: int = Field(default=5, ge=2, description="Minimum observations required per stratum.")
+    fdr_method: str = Field(default="fdr_bh", description="Multiple testing correction method across strata.")
+    alpha: float = Field(default=0.05, ge=0.0001, le=0.5, description="Significance level.")
+    chart_type: Optional[ChartType] = Field(default=None, strict=False, description="Optional chart type: 'bar' or 'none'.")
+
+class SessionizeEventsArgs(StrictBaseModel):
+    entity_col: str = Field(description="User/device/entity identifier column to partition event streams.")
+    timestamp_col: str = Field(description="Timestamp column ordering events within each entity.")
+    event_col: Optional[str] = Field(default=None, description="Optional event action/type column (e.g., play, pause, seek, complete).")
+    item_col: Optional[str] = Field(default=None, description="Optional content/item identifier column.")
+    position_col: Optional[str] = Field(default=None, description="Optional playback offset/position column.")
+    interval_end_col: Optional[str] = Field(default=None, description="Optional interval end offset column.")
+    duration_col: Optional[str] = Field(default=None, description="Optional total item duration column.")
+    session_timeout_sec: float = Field(default=1800.0, gt=0.0, description="Inactivity gap threshold in seconds that starts a new session.")
+    completion_threshold: float = Field(default=0.90, gt=0.0, le=1.0, description="Fraction of duration completed to qualify as finished.")
+    require_start_event: bool = Field(default=False, description="Whether sessions must begin with an explicit start event.")
+    chart_type: Optional[ChartType] = Field(default=None, strict=False, description="Optional chart type: 'bar' or 'none'.")
+
+class DiagnoseMissingnessArgs(StrictBaseModel):
+    columns: Optional[List[str]] = Field(default=None, description="Target columns to diagnose for MCAR/MAR missingness; omit to inspect all columns with missing values.")
+    covariate_cols: Optional[List[str]] = Field(default=None, description="Explicit covariate columns to test for missingness dependence.")
+    alpha: float = Field(default=0.05, ge=0.0001, le=0.5, description="Significance threshold for covariate dependence tests.")
+    fdr_method: str = Field(default="fdr_bh", description="Multiple-testing adjustment method across target/covariate pairs.")
+    action: Literal["diagnose", "impute", "diagnose_and_impute"] = Field(default="diagnose", description="Run missingness diagnosis only or also perform group-stratified imputation.")
+    impute: bool = Field(default=False, description="Set true to apply non-destructive imputation preserving missingness indicator flags.")
+    impute_method: Optional[Literal["mean", "median", "mode", "zero", "group_median", "group_mean", "group_mode"]] = Field(default=None, description="Explicit imputation strategy when imputing.")
+    group_by_col: Optional[str] = Field(default=None, description="Optional grouping column for stratified imputation.")
+    preserve_indicators: bool = Field(default=True, description="Whether to add binary '<col>_is_missing' indicator columns when imputing.")
+    chart_type: Optional[ChartType] = Field(default=None, strict=False, description="Optional chart type: 'heatmap' or 'none'.")
 
 class EventWindowArgs(StrictBaseModel):
     columns: Optional[List[str]] = Field(default=None, description="Numeric measurements to compare across normal, pre-event, and event regimes.")
@@ -840,12 +907,6 @@ class CapabilityContract(BaseModel):
 
 # Configure module logger
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    handler.setFormatter(formatter)
-    logger.addHandler(handler)
 
 @dataclass
 class Capability:
@@ -877,7 +938,7 @@ class CapabilityRegistry:
         self._planner_embedding_cache: Dict[Tuple[str, Tuple[str, ...]], List[List[float]]] = {}
         if auto_bootstrap:
             self._bootstrap_canonical_tools()
-        logger.info("CapabilityRegistry initialized.")
+        logger.debug("CapabilityRegistry initialized.")
 
     def _bootstrap_canonical_tools(self) -> None:
         """
@@ -1291,9 +1352,11 @@ class CapabilityRegistry:
                 state["chart_type"] = getattr(ChartType, ct_upper)
 
         def adapt_chat(args: Any, state: Dict[str, Any]):
-            resp = getattr(args, "response", None) or getattr(args, "message", None) or getattr(args, "text", None)
+            resp = getattr(args, "response", None) or getattr(args, "message", None) or getattr(args, "text", None) or getattr(args, "query", None)
             if resp:
                 state["response_text"] = resp
+            if getattr(args, "query", None):
+                state.setdefault("arguments", {})["query"] = args.query
 
         def adapt_clarify(args: Any, state: Dict[str, Any]):
             if getattr(args, "reason", None):
@@ -1343,6 +1406,39 @@ class CapabilityRegistry:
             if query:
                 state["sql_query"] = str(query).strip()
                 state.setdefault("arguments", {})["query"] = str(query).strip()
+
+        def adapt_industry_ds(args: Any, state: Dict[str, Any]):
+            from backend.ds_engine.intent_schema import ChartType
+            dumped = args.model_dump(mode="json")
+            state.setdefault("arguments", {}).update(dumped)
+            for src_key, target_key in (
+                ("outcome_col", "target_column"),
+                ("metric_col", "target_column"),
+                ("duration_col", "target_column"),
+                ("timestamp_col", "time_column"),
+            ):
+                val = dumped.get(src_key)
+                if val and not state.get(target_key):
+                    state[target_key] = val
+            for grp_key in ("group_col", "variant_col", "group_by_col"):
+                val = dumped.get(grp_key)
+                if val:
+                    dims = state.setdefault("dimensions", [])
+                    if val not in dims:
+                        dims.append(val)
+            for col_list_key in ("columns", "confounder_cols", "covariate_cols", "guardrail_cols"):
+                vals = dumped.get(col_list_key)
+                if isinstance(vals, list):
+                    feats = state.setdefault("feature_columns", [])
+                    for item in vals:
+                        if item and item not in feats:
+                            feats.append(item)
+            chart_type = dumped.get("chart_type")
+            if chart_type:
+                ct_upper = str(getattr(chart_type, "value", chart_type)).upper()
+                if not hasattr(ChartType, ct_upper):
+                    raise ValueError(f"Unsupported chart type: {chart_type}")
+                state["chart_type"] = getattr(ChartType, ct_upper)
 
         # Register canonical ToolSpecs
         self.register_tool_spec(ToolSpec(
@@ -2396,12 +2492,215 @@ class CapabilityRegistry:
             allowed_predecessors=[],
             prerequisites=ToolPrerequisites(),
             planner_always_available=True,
-            planner_without_dataset_only=False,
+            planner_without_dataset_only=True,
             supported_chart_types=["none"],
             completion_policy=CompletionPolicy(
                 allowed_dataset_wide_mode=False,
             ),
         ))
+
+        try:
+            from backend.ds_engine.typed_operators import GovernedSQLOperator
+            sql_operator = GovernedSQLOperator()
+        except ImportError:
+            sql_operator = None
+
+        self.register_tool_spec(ToolSpec(
+            name="query_sql",
+            description=(
+                "Executes a read-only DuckDB SQL query against the active dataset table 'active_dataset' "
+                "(SELECT or WITH queries only) for exact aggregations, filtering, CTEs, and window functions."
+            ),
+            input_model=SQLQueryArgs,
+            objective=AnalysisObjective.DESCRIBE,
+            analysis_modes=[AnalysisMode.DESCRIPTIVE, AnalysisMode.RETROSPECTIVE],
+            supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+            requires_dataset=True,
+            compiler_or_driver=sql_operator,
+            adapter=adapt_sql,
+            result_contract="dataframe",
+            side_effect_level="read_only",
+            synonyms=["sql_query", "sql", "duckdb", "run_sql", "select_query"],
+            category="sql_query",
+            task_family=TaskFamily.SQL_QUERY,
+            allowed_predecessors=["filter_data", "clean_data"],
+            prerequisites=ToolPrerequisites(),
+            supported_chart_types=["none"],
+            completion_policy=CompletionPolicy(
+                allowed_dataset_wide_mode=False,
+            ),
+        ))
+
+        try:
+            from backend.ds_engine.industry_ds_operators import (
+                SurvivalAnalysisOperator,
+                ABExperimentOperator,
+                SimpsonParadoxAndConfounderOperator,
+                SessionizationOperator,
+                MissingnessDiagnosticOperator,
+            )
+            _industry_ops_available = True
+        except ImportError:
+            _industry_ops_available = False
+
+        if _industry_ops_available:
+            self.register_tool_spec(ToolSpec(
+                name="survival_analysis",
+                description=(
+                    "Performs Kaplan-Meier survival curve estimation, median survival time with Greenwood/Brookmeyer-Crowley "
+                    "confidence intervals, Nelson-Aalen cumulative hazard, and optional log-rank group comparisons."
+                ),
+                input_model=SurvivalAnalysisArgs,
+                objective=AnalysisObjective.INFER,
+                analysis_modes=[AnalysisMode.RETROSPECTIVE],
+                supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.METRICS, RequestedArtifact.CHART, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+                requires_dataset=True,
+                compiler_or_driver=SurvivalAnalysisOperator(),
+                adapter=adapt_industry_ds,
+                result_contract="dataframe",
+                side_effect_level="read_only",
+                synonyms=["kaplan_meier", "logrank_test", "hazard_rate", "time_to_event"],
+                category="statistical_test",
+                task_family=TaskFamily.STATISTICAL_TEST,
+                allowed_predecessors=["filter_data", "clean_data"],
+                prerequisites=ToolPrerequisites(),
+                supported_chart_types=["line", "none"],
+                completion_policy=CompletionPolicy(
+                    allowed_dataset_wide_mode=False,
+                    required_slots=["duration_col", "event_col"],
+                    argument_aliases={
+                        "duration_col": ["duration_col", "time_col", "time_column"],
+                        "event_col": ["event_col", "status_col", "event_column"],
+                        "group_col": ["group_col", "group_column", "strata_col"],
+                    },
+                ),
+            ))
+
+            self.register_tool_spec(ToolSpec(
+                name="ab_experiment",
+                description=(
+                    "Evaluates controlled A/B experiments with Sample Ratio Mismatch (SRM) chi-square check, "
+                    "two-sample hypothesis tests with effect size and CI, guardrail monitoring, or prospective sample size calculation."
+                ),
+                input_model=ABExperimentArgs,
+                objective=AnalysisObjective.INFER,
+                analysis_modes=[AnalysisMode.RETROSPECTIVE, AnalysisMode.PROSPECTIVE],
+                supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.METRICS, RequestedArtifact.CHART, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+                requires_dataset=True,
+                compiler_or_driver=ABExperimentOperator(),
+                adapter=adapt_industry_ds,
+                result_contract="dataframe",
+                side_effect_level="read_only",
+                synonyms=["ab_test", "srm_check", "experiment_analysis", "power_sample_size"],
+                category="statistical_test",
+                task_family=TaskFamily.STATISTICAL_TEST,
+                allowed_predecessors=["filter_data", "clean_data"],
+                prerequisites=ToolPrerequisites(),
+                supported_chart_types=["bar", "none"],
+                completion_policy=CompletionPolicy(
+                    allowed_dataset_wide_mode=False,
+                    argument_aliases={
+                        "variant_col": ["variant_col", "treatment_col", "group_col"],
+                        "outcome_col": ["outcome_col", "metric_col"],
+                    },
+                ),
+            ))
+
+            self.register_tool_spec(ToolSpec(
+                name="simpson_paradox_check",
+                description=(
+                    "Checks for Simpson's paradox and confounding reversal by comparing pooled vs. stratified "
+                    "group effects or correlations across one or more confounder columns with FDR adjustment."
+                ),
+                input_model=SimpsonParadoxArgs,
+                objective=AnalysisObjective.COMPARE,
+                analysis_modes=[AnalysisMode.RETROSPECTIVE],
+                supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.METRICS, RequestedArtifact.CHART, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+                requires_dataset=True,
+                compiler_or_driver=SimpsonParadoxAndConfounderOperator(),
+                adapter=adapt_industry_ds,
+                result_contract="dataframe",
+                side_effect_level="read_only",
+                synonyms=["confounder_analysis", "stratified_comparison", "simpson_paradox"],
+                category="statistical_test",
+                task_family=TaskFamily.STATISTICAL_TEST,
+                allowed_predecessors=["filter_data", "clean_data"],
+                prerequisites=ToolPrerequisites(),
+                supported_chart_types=["bar", "none"],
+                completion_policy=CompletionPolicy(
+                    allowed_dataset_wide_mode=False,
+                    required_slots=["confounder_cols"],
+                    argument_aliases={
+                        "confounder_cols": ["confounder_cols", "strata_cols", "stratify_by"],
+                        "metric_col": ["metric_col", "outcome_col"],
+                        "group_col": ["group_col", "treatment_col"],
+                    },
+                ),
+            ))
+
+            self.register_tool_spec(ToolSpec(
+                name="sessionize_events",
+                description=(
+                    "Reconstructs entity/user sessions from timestamped event streams using inactivity timeout gaps, "
+                    "playhead/duration metrics, completion rates, and exit/crash classification."
+                ),
+                input_model=SessionizeEventsArgs,
+                objective=AnalysisObjective.DESCRIBE,
+                analysis_modes=[AnalysisMode.RETROSPECTIVE],
+                supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.METRICS, RequestedArtifact.CHART, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+                requires_dataset=True,
+                compiler_or_driver=SessionizationOperator(),
+                adapter=adapt_industry_ds,
+                result_contract="dataframe",
+                side_effect_level="read_only",
+                synonyms=["sessionization", "user_sessions", "playback_sessions"],
+                category="event_window_analysis",
+                task_family=TaskFamily.EVENT_WINDOW_ANALYSIS,
+                allowed_predecessors=["filter_data", "clean_data"],
+                prerequisites=ToolPrerequisites(requires_temporal_column=True),
+                supported_chart_types=["bar", "none"],
+                completion_policy=CompletionPolicy(
+                    allowed_dataset_wide_mode=False,
+                    requires_temporal_column=True,
+                    temporal_slot_name="timestamp_col",
+                    required_slots=["entity_col", "timestamp_col"],
+                    argument_aliases={
+                        "timestamp_col": ["timestamp_col", "time_col", "time_column"],
+                        "entity_col": ["entity_col", "entity_id"],
+                    },
+                ),
+            ))
+
+            self.register_tool_spec(ToolSpec(
+                name="diagnose_missingness",
+                description=(
+                    "Diagnoses missingness mechanisms (MCAR vs. MAR covariate dependence tests with FDR adjustment) "
+                    "and optionally performs non-destructive group-stratified imputation with binary missingness indicators."
+                ),
+                input_model=DiagnoseMissingnessArgs,
+                objective=AnalysisObjective.TRANSFORM,
+                analysis_modes=[AnalysisMode.DESCRIPTIVE, AnalysisMode.RETROSPECTIVE],
+                supported_artifacts=[RequestedArtifact.TABLE, RequestedArtifact.TRANSFORMED_DATA, RequestedArtifact.CHART, RequestedArtifact.WRITTEN_FINDING, RequestedArtifact.CODE],
+                requires_dataset=True,
+                compiler_or_driver=MissingnessDiagnosticOperator(),
+                adapter=adapt_industry_ds,
+                result_contract="dataframe",
+                side_effect_level="modifies_data",
+                synonyms=["missingness_diagnosis", "mcar_mar_check", "group_impute"],
+                category="data_clean",
+                task_family=TaskFamily.DATA_CLEANING,
+                allowed_predecessors=["filter_data", "clean_data"],
+                prerequisites=ToolPrerequisites(),
+                supported_chart_types=["heatmap", "none"],
+                completion_policy=CompletionPolicy(
+                    allowed_dataset_wide_mode=True,
+                    dataset_wide_target_arg="columns",
+                    argument_aliases={
+                        "columns": ["columns", "target_cols", "column"],
+                        "covariate_cols": ["covariate_cols", "covariates"],
+                    },
+                ),
+            ))
 
         self.register_tool_spec(ToolSpec(
             name="clarification_needed",
@@ -2432,6 +2731,11 @@ class CapabilityRegistry:
         for intent_k, driver_obj in DRIVER_REGISTRY.items():
             self.register_driver(intent_k, driver_obj)
         self._canonical_tool_names = set(self._tool_specs.keys())
+        logger.info(
+            "CapabilityRegistry ready: %d tools, %d drivers.",
+            len(self._tool_specs),
+            len(self._driver_registry),
+        )
 
     def register_tool_spec(self, spec: ToolSpec) -> None:
         """
@@ -2448,7 +2752,7 @@ class CapabilityRegistry:
                 self._tool_specs[syn.lower().strip()] = spec
                 if spec.compiler_or_driver:
                     self._driver_registry[syn.lower().strip()] = spec.compiler_or_driver
-        logger.info(f"Registered ToolSpec: '{spec.name}' (category='{spec.category}').")
+        logger.debug(f"Registered ToolSpec: '{spec.name}' (category='{spec.category}').")
 
     def unregister_tool_spec(self, name: str) -> None:
         """
@@ -2592,7 +2896,7 @@ class CapabilityRegistry:
         """
         key = intent_or_tool.value if hasattr(intent_or_tool, "value") else str(intent_or_tool).strip()
         self._driver_registry[key] = driver_instance
-        logger.info(f"Registered driver '{driver_instance.__class__.__name__}' for intent '{key}'.")
+        logger.debug(f"Registered driver '{driver_instance.__class__.__name__}' for intent '{key}'.")
 
     def register_tool(
         self,
@@ -2713,6 +3017,108 @@ class CapabilityRegistry:
                     "description": s.description,
                     "parameters": self._planner_arguments_schema(s)
                 }
+            })
+        return tools
+
+    @classmethod
+    def flatten_schema_for_ollama(cls, schema: Dict[str, Any]) -> Dict[str, Any]:
+        """Flatten Pydantic JSON schemas into Qwen/Ollama-safe flat OpenAI parameter objects."""
+        inlined = cls._inline_local_schema_refs(schema)
+
+        def _clean_node(node: Any, *, is_root: bool = False) -> Any:
+            if isinstance(node, list):
+                return [_clean_node(item) for item in node]
+            if not isinstance(node, dict):
+                return node
+
+            work = dict(node)
+            work.pop("$defs", None)
+            if not is_root:
+                work.pop("title", None)
+
+            for union_key in ("anyOf", "oneOf"):
+                branches = work.get(union_key)
+                if not isinstance(branches, list):
+                    continue
+                non_null = [
+                    _clean_node(b)
+                    for b in branches
+                    if not (isinstance(b, dict) and b.get("type") == "null" and len(b) == 1)
+                ]
+                outer_desc = work.get("description")
+                outer_default = work.get("default")
+                if len(non_null) == 1 and isinstance(non_null[0], dict):
+                    merged = dict(non_null[0])
+                    if outer_desc and not merged.get("description"):
+                        merged["description"] = outer_desc
+                    if outer_default is not None and "default" not in merged:
+                        merged["default"] = outer_default
+                    work = merged
+                    break
+                if is_root and all(isinstance(b, dict) and (b.get("type") == "object" or "properties" in b) for b in non_null):
+                    merged_props: Dict[str, Any] = {}
+                    req_sets: List[set] = []
+                    for b in non_null:
+                        for prop_k, prop_v in (b.get("properties") or {}).items():
+                            merged_props.setdefault(prop_k, prop_v)
+                        req_sets.append(set(b.get("required") or []))
+                    common_req = sorted(set.intersection(*req_sets)) if req_sets else []
+                    work = {
+                        "type": "object",
+                        "properties": merged_props,
+                        **({"required": common_req} if common_req else {}),
+                    }
+                    if outer_desc:
+                        work["description"] = outer_desc
+                    break
+                work.pop(union_key, None)
+                work["anyOf"] = non_null
+
+            if work.get("default") is None and "default" in work:
+                work.pop("default", None)
+
+            if "properties" in work and isinstance(work["properties"], dict):
+                work["properties"] = {
+                    k: _clean_node(v)
+                    for k, v in work["properties"].items()
+                }
+            if "items" in work:
+                work["items"] = _clean_node(work["items"])
+            if "additionalProperties" in work and work["additionalProperties"] is False and is_root:
+                work.pop("additionalProperties", None)
+
+            return work
+
+        flattened = _clean_node(inlined, is_root=True)
+        if not isinstance(flattened, dict):
+            return {"type": "object", "properties": {}}
+        if "type" not in flattened and "properties" in flattened:
+            flattened["type"] = "object"
+        return flattened
+
+    def get_ollama_tool_definitions(
+        self,
+        specs: Optional[List[ToolSpec]] = None,
+        max_description_chars: int = 280,
+    ) -> List[Dict[str, Any]]:
+        """
+        Generates Qwen/Ollama-compatible flat OpenAI tool definitions without $defs/$ref,
+        nullable anyOf wrappers, or root oneOf unions.
+        """
+        tools: List[Dict[str, Any]] = []
+        for s in specs if specs is not None else self.list_tool_specs():
+            desc = " ".join(str(s.description or "").split())
+            if len(desc) > max_description_chars:
+                desc = desc[: max_description_chars - 3].rstrip() + "..."
+            raw_schema = self._planner_arguments_schema(s)
+            flat_params = self.flatten_schema_for_ollama(raw_schema)
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": s.name,
+                    "description": desc,
+                    "parameters": flat_params,
+                },
             })
         return tools
 

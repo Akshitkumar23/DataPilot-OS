@@ -17,7 +17,7 @@ class AgentConfig:
 
     # Ollama Intelligence Settings
     OLLAMA_URL: str = os.getenv("OLLAMA_URL", "http://localhost:11434")
-    PLANNER_MODEL: str = os.getenv("OLLAMA_PLANNER_MODEL", "qwen2.5:3b-instruct")
+    PLANNER_MODEL: str = os.getenv("OLLAMA_PLANNER_MODEL", "qwen2.5:7b-instruct")
     PLANNER_TIMEOUT_SEC: float = float(os.getenv("OLLAMA_PLANNER_TIMEOUT", "180.0"))
     NUM_CTX: int = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
     KEEP_ALIVE: str = os.getenv("OLLAMA_KEEP_ALIVE", "60m")

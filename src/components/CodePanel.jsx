@@ -40,6 +40,8 @@ export default function CodePanel({
     ?? validationResult?.isValid
     ?? validationResult?.evidence_sufficient;
   const validationIssues = validationResult?.issues ?? validationResult?.missing_evidence ?? [];
+  const autofixCode = validationResult?.autofixCode || validationResult?.autofixed_code || validationResult?.fixed_code || '';
+  const canApplyAutofix = Boolean(autofixCode);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', backgroundColor: '#0f172a', color: '#f8fafc' }}>
@@ -121,21 +123,27 @@ export default function CodePanel({
                   <li key={i}>{typeof issue === 'string' ? issue : `${issue.severity || 'Issue'}: ${issue.message || String(issue)}`}</li>
                 ))}
               </ul>
-              {validationResult.hasAutofix && (
-                <button style={{ 
-                  alignSelf: 'flex-start',
-                  marginTop: '8px',
-                  background: '#dc2626',
-                  color: 'white',
-                  border: 'none',
-                  padding: '4px 12px',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  fontSize: '12px'
-                }}>
+              {canApplyAutofix && (
+                <button
+                  onClick={() => {
+                    setEditedCode(autofixCode);
+                    onSaveUserEdit?.(autofixCode);
+                  }}
+                  style={{ 
+                    alignSelf: 'flex-start',
+                    marginTop: '8px',
+                    background: '#dc2626',
+                    color: 'white',
+                    border: 'none',
+                    padding: '4px 12px',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '12px'
+                  }}
+                >
                   <Zap size={14} /> Apply Autofix
                 </button>
               )}

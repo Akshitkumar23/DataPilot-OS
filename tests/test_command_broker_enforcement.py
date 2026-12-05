@@ -6,7 +6,7 @@ def test_process_launch_is_centralized_in_windows_sandbox():
     offenders = []
     # MCP servers are separately configured extension processes, not Copilot
     # workspace commands; they remain behind their own allowlisted config gate.
-    exceptions = {"windows_sandbox.py", "mcp_bridge.py"}
+    exceptions = {"windows_sandbox.py", "windows_native.py"}
     for path in root.glob("*.py"):
         if path.name in exceptions:
             continue

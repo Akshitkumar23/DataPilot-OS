@@ -32,6 +32,18 @@ class CommandBroker:
             background=True,
         )
 
+    def start_streaming(
+        self, manifest: CommandManifest, *, allow_reduced_isolation: bool, binary: bool = True
+    ) -> SandboxedProcess:
+        """Start a broker-owned stdio session while retaining Job ownership."""
+        return sandbox_runner.launch(
+            manifest,
+            allow_reduced_isolation=allow_reduced_isolation,
+            background=True,
+            binary_streams=binary,
+            merge_stderr=False,
+        )
+
     def run(self, manifest: CommandManifest, *, allow_reduced_isolation: bool) -> CommandExecutionResult:
         started = time.monotonic()
         proc = sandbox_runner.launch(

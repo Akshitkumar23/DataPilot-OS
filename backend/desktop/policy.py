@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -23,6 +25,18 @@ class ActionBudget:
     max_no_progress: int = 2
     max_stale_retries: int = 1
     max_focus_retries: int = 1
+
+
+def validate_postcondition(value: object) -> None:
+    """Accept only the deterministic predicates implemented by the UIA worker."""
+    if not isinstance(value, dict) or not value:
+        raise ValueError("desktop actions require a typed postcondition")
+    keys = set(value)
+    if keys == {"tree_changed"} and isinstance(value["tree_changed"], bool):
+        return
+    if keys == {"property", "equals"} and isinstance(value["property"], str) and value["property"].strip():
+        return
+    raise ValueError("unsupported desktop postcondition contract")
 
 
 @dataclass(frozen=True)
@@ -75,6 +89,8 @@ class DesktopPolicy:
             return PolicyResult(PolicyDecision.REFUSE, "target is no longer foreground")
         if action.effect is EffectClass.UNKNOWN:
             return PolicyResult(PolicyDecision.REFUSE, "unknown effects fail closed")
+        if action.consequential:
+            return PolicyResult(PolicyDecision.CONFIRM, "consequential action requires confirmation", True)
         if action.target_relative_point is not None or action.kind is ActionKind.POINTER:
             return PolicyResult(PolicyDecision.CONFIRM, "physical input requires exact approval", True)
         if action.effect in {EffectClass.DESTRUCTIVE, EffectClass.EXTERNAL}:
@@ -90,17 +106,55 @@ class DesktopPolicy:
 
 
 class DesktopLease:
-    """Process-local single writer; callers must also coordinate at API/run level."""
+    """Single desktop writer backed by a Windows named mutex."""
 
     _lock = threading.Lock()
     _owner: str | None = None
     _acquired_at: float | None = None
+    _handle: int | None = None
+    _mutex_name = r"Local\DataPilotDesktopAutomationWriter"
+
+    @classmethod
+    def _acquire_os_mutex(cls, blocking: bool) -> bool:
+        if os.name != "nt":
+            return cls._lock.acquire(blocking=blocking)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        handle = kernel32.CreateMutexW(None, False, cls._mutex_name)
+        if not handle:
+            raise OSError(ctypes.get_last_error(), "CreateMutexW failed")
+        timeout_ms = 0xFFFFFFFF if blocking else 0
+        result = kernel32.WaitForSingleObject(handle, timeout_ms)
+        if result not in {0x00000000, 0x00000080}:  # acquired or abandoned
+            kernel32.CloseHandle(handle)
+            return False
+        cls._handle = int(handle)
+        return True
+
+    @classmethod
+    def _release_os_mutex(cls) -> None:
+        if os.name != "nt":
+            cls._lock.release()
+            return
+        handle, cls._handle = cls._handle, None
+        if handle is None:
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.ReleaseMutex(ctypes.c_void_p(handle))
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
     @classmethod
     def acquire(cls, owner: str, *, blocking: bool = False) -> bool:
         if not owner:
             raise ValueError("owner is required")
-        acquired = cls._lock.acquire(blocking=blocking)
+        if cls._owner == owner:
+            return True
+        if cls._owner is not None:
+            return False
+        acquired = cls._acquire_os_mutex(blocking)
         if acquired:
             cls._owner = owner
             cls._acquired_at = time.monotonic()
@@ -112,7 +166,7 @@ class DesktopLease:
             raise PermissionError("desktop lease belongs to another owner")
         cls._owner = None
         cls._acquired_at = None
-        cls._lock.release()
+        cls._release_os_mutex()
 
     @classmethod
     def owner(cls) -> str | None:

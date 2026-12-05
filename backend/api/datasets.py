@@ -20,6 +20,8 @@ from pydantic import BaseModel, model_validator
 import pandas as pd
 
 from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError
+from backend.core.dataset_access import DEFAULT_MATERIALIZATION_POLICY
+from backend.core.dataset_handle import DatasetHandle, SOURCE_NATIVE_FORMATS, source_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -534,33 +536,86 @@ def connect_local_dataset(
     if require_authorization:
         _consume_source_authorization(source_authorization, target_path)
 
+    file_size = os.path.getsize(target_path)
     try:
-        df, load_result = dataset_loader.load(
-            target_path,
-            sheet_name=sheet_name,
-            table_name=table_name
-        )
+        detected_format = dataset_loader.detect_format(target_path).value.lower()
     except Exception as load_err:
         raise HTTPException(
             status_code=400,
             detail={
                 "error": True,
                 "error_code": "DATASET_INVALID",
-                "message": f"Failed to load dataset: {str(load_err)}",
+                "message": f"Failed to inspect dataset: {str(load_err)}",
                 "required_action": "Check the file format and path."
             }
         )
 
-    if not load_result.success or df is None:
+    multiplier = 5 if detected_format == "parquet" else 3
+    estimated_materialized_bytes = max(file_size, file_size * multiplier)
+    materialization_limit = DEFAULT_MATERIALIZATION_POLICY.effective_limit()
+    # Parquet compression can make the file thousands of times smaller than its
+    # in-memory pandas representation. Never admit it from compressed bytes
+    # alone; inspect it source-natively and apply a metadata/row-count estimate.
+    use_source_handle = detected_format == "parquet" or (
+        detected_format in SOURCE_NATIVE_FORMATS
+        and estimated_materialized_bytes > materialization_limit
+    )
+
+    if estimated_materialized_bytes > materialization_limit and detected_format not in SOURCE_NATIVE_FORMATS:
         raise HTTPException(
-            status_code=400,
+            status_code=413,
             detail={
                 "error": True,
-                "error_code": "DATASET_INVALID",
-                "message": load_result.error or "Failed to load dataset.",
-                "required_action": "Check the file format and try again."
-            }
+                "error_code": "SOURCE_NATIVE_CONVERSION_REQUIRED",
+                "message": (
+                    f"This {detected_format.upper()} source is estimated to require "
+                    f"{estimated_materialized_bytes:,} bytes, above the safe {materialization_limit:,}-byte budget."
+                ),
+                "required_action": "Convert the source to CSV or Parquet, or explicitly raise the materialization budget.",
+                "estimated_materialized_bytes": estimated_materialized_bytes,
+                "materialization_limit_bytes": materialization_limit,
+            },
         )
+
+    load_result = None
+    if use_source_handle:
+        try:
+            import duckdb
+            reader = "read_parquet(?)" if detected_format == "parquet" else "read_csv_auto(?, sample_size=20000)"
+            with duckdb.connect(":memory:") as connection:
+                description = connection.execute(f"DESCRIBE SELECT * FROM {reader}", [target_path]).fetchall()
+                row_count = int(connection.execute(f"SELECT COUNT(*) FROM {reader}", [target_path]).fetchone()[0])
+                if detected_format == "parquet":
+                    uncompressed = int(
+                        connection.execute(
+                            "SELECT COALESCE(SUM(total_uncompressed_size), 0) FROM parquet_metadata(?)",
+                            [target_path],
+                        ).fetchone()[0]
+                    )
+                df = connection.execute(f"SELECT * FROM {reader} LIMIT 1000", [target_path]).fetchdf()
+            schema = tuple((str(row[0]), str(row[1])) for row in description)
+            if detected_format == "parquet":
+                # Include per-cell/object overhead even when dictionary encoding
+                # makes Parquet metadata extremely small.
+                estimated_materialized_bytes = max(
+                    estimated_materialized_bytes,
+                    uncompressed * 3,
+                    row_count * max(1, len(schema)) * 64,
+                )
+        except Exception as load_err:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": True, "error_code": "DATASET_INVALID", "message": f"Failed to inspect source: {load_err}"},
+            ) from load_err
+    else:
+        try:
+            df, load_result = dataset_loader.load(target_path, sheet_name=sheet_name, table_name=table_name)
+        except Exception as load_err:
+            raise HTTPException(status_code=400, detail={"error": True, "error_code": "DATASET_INVALID", "message": f"Failed to load dataset: {load_err}"}) from load_err
+        if not load_result.success or df is None:
+            raise HTTPException(status_code=400, detail={"error": True, "error_code": "DATASET_INVALID", "message": load_result.error or "Failed to load dataset."})
+        row_count = int(load_result.row_count)
+        schema = tuple((str(column), str(df[column].dtype)) for column in df.columns)
 
     import uuid
     dataset_id = f"ds_{uuid.uuid4().hex[:8]}"
@@ -572,8 +627,8 @@ def connect_local_dataset(
             dataset_id=dataset_id,
             name=name,
             file_path=target_path,
-            format=load_result.format.value,
-            file_hash=load_result.file_hash
+            format=detected_format.upper(),
+            file_hash=source_fingerprint(target_path) if use_source_handle else load_result.file_hash
         )
     except Exception as prof_err:
         logger.error(f"Dataset profiling failed: {prof_err}", exc_info=True)
@@ -595,30 +650,33 @@ def connect_local_dataset(
         dataset_id=dataset_id,
         name=name,
         file_path=target_path,
-        format=load_result.format.value,
-        row_count=load_result.row_count,
-        column_count=load_result.column_count,
+        format=detected_format.upper(),
+        row_count=row_count,
+        column_count=len(schema),
         knowledge_model=knowledge.model_dump(),
         loaded_at=knowledge.created_at,
-        file_hash=load_result.file_hash,
-        initial_df_hash=DatasetProfiler.compute_hash(df),
+        file_hash=source_fingerprint(target_path) if use_source_handle else load_result.file_hash,
+        initial_df_hash=None if use_source_handle else DatasetProfiler.compute_hash(df),
         is_mutated=False,
         source_file_mtime=os.path.getmtime(target_path) if os.path.isfile(target_path) else None,
         source_file_size=os.path.getsize(target_path) if os.path.isfile(target_path) else None,
-        sheet_name=load_result.sheet_name,
-        available_sheets=load_result.available_sheets,
+        sheet_name=None if use_source_handle else load_result.sheet_name,
+        available_sheets=[] if use_source_handle else load_result.available_sheets,
         is_source_native=is_native,
-        source_storage=storage_type
+        source_storage=storage_type,
+        storage_mode="source_backed" if use_source_handle else "materialized",
+        estimated_materialized_bytes=estimated_materialized_bytes,
+        streaming_capabilities=["preview", "profile", "project", "filter", "aggregate"] if use_source_handle else [],
     )
 
     res = knowledge.model_dump()
     try:
         store = _get_investigation_store()
-        source_fingerprint = load_result.file_hash or hashlib.sha256(
+        source_fp = entry.file_hash or hashlib.sha256(
             os.path.normcase(os.path.abspath(target_path)).encode("utf-8")
         ).hexdigest()
         source_identity = hashlib.sha256(
-            f"{os.path.normcase(os.path.realpath(target_path))}:{source_fingerprint}".encode("utf-8")
+            f"{os.path.normcase(os.path.realpath(target_path))}:{source_fp}".encode("utf-8")
         ).hexdigest()
         investigation_id = store.create_investigation(
             {
@@ -634,7 +692,7 @@ def connect_local_dataset(
             investigation_id,
             "read",
             os.path.abspath(target_path),
-            fingerprint=source_fingerprint,
+            fingerprint=source_fp,
             metadata={"dataset_id": dataset_id, "source_storage": storage_type},
             idempotency_key=f"source-grant:{source_identity}",
         )
@@ -654,21 +712,40 @@ def connect_local_dataset(
     previous_active = dataset_registry.get_active()
     try:
         dataset_registry.register(dataset_id, entry)
-        dataset_registry._dataframes_cache[dataset_id] = df
+        if use_source_handle:
+            dataset_registry.register_handle(DatasetHandle(
+                dataset_id=dataset_id,
+                source_path=target_path,
+                format=detected_format,
+                fingerprint=entry.file_hash,
+                schema=schema,
+                row_count=row_count,
+                estimated_materialized_bytes=estimated_materialized_bytes,
+                selected_sheet=sheet_name,
+                selected_table=table_name,
+            ))
+        else:
+            dataset_registry.register(dataset_id, df)
         dataset_registry.set_active(dataset_id)
 
         prof_sum = compute_profile_summary(df, dataset_id, name)
         prof_sum["is_source_native"] = is_native
         prof_sum["source_storage"] = storage_type
-        prof_sum["sheet_name"] = load_result.sheet_name
-        prof_sum["available_sheets"] = load_result.available_sheets
+        prof_sum["sheet_name"] = entry.sheet_name
+        prof_sum["available_sheets"] = entry.available_sheets
+        prof_sum["row_count"] = row_count
+        prof_sum["storage_mode"] = entry.storage_mode
+        prof_sum["estimated_materialized_bytes"] = estimated_materialized_bytes
         prof_sum["safe_display_path"] = entry.get_safe_path()
 
         res["profile_summary"] = prof_sum
         res["is_source_native"] = is_native
         res["source_storage"] = storage_type
-        res["sheet_name"] = load_result.sheet_name
-        res["available_sheets"] = load_result.available_sheets
+        res["sheet_name"] = entry.sheet_name
+        res["available_sheets"] = entry.available_sheets
+        res["storage_mode"] = entry.storage_mode
+        res["estimated_materialized_bytes"] = estimated_materialized_bytes
+        res["streaming"] = use_source_handle
         res["safe_display_path"] = entry.get_safe_path()
         res["source_descriptor"] = entry.get_source_descriptor()
     except Exception:
@@ -702,23 +779,57 @@ def authorize_source(request: SourceAuthorizationRequest):
     return issue_source_authorization(request.file_path)
 
 
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def _is_authorized_local_source(canonical_path: str) -> bool:
+    """Return True if canonical_path is registered or contained in an authorized workspace/data root."""
+    from backend.agent.permissions import workspace_registry
+    from backend.agent.security import is_path_contained
+
+    target_norm = os.path.normcase(os.path.realpath(canonical_path))
+    if DATASET_ENGINE_AVAILABLE:
+        for entry in dataset_registry.list_all():
+            if entry.file_path and os.path.exists(entry.file_path):
+                if os.path.normcase(os.path.realpath(entry.file_path)) == target_norm:
+                    return True
+
+    candidate_roots = [
+        os.path.join(_PROJECT_ROOT, "sample_datasets"),
+        os.path.join(_PROJECT_ROOT, "data"),
+        os.path.join(_PROJECT_ROOT, "backend", "data"),
+        UPLOAD_DIR,
+    ]
+    data_dir = os.getenv("DATAPILOT_DATA_DIR", "").strip()
+    if data_dir:
+        candidate_roots.append(data_dir)
+    candidate_roots.extend(workspace_registry.get_authorized_workspaces())
+
+    return any(
+        root and os.path.isdir(root) and is_path_contained(canonical_path, root)
+        for root in candidate_roots
+    )
+
+
 @router.get("/excel-sheets")
-def get_excel_sheets(file_path: str = Query(...)):
+def get_excel_sheets(
+    file_path: str = Query(...),
+    source_authorization: Optional[str] = Query(default=None),
+):
     """Discovers all worksheet names in an Excel workbook (.xlsx or .xls) without full dataset loading."""
-    target_path = sanitize_dataset_path(file_path)
-    if not os.path.exists(target_path):
-        candidates = [
-            os.path.join(os.getcwd(), target_path),
-            os.path.abspath(target_path)
-        ]
-        found = False
-        for c in candidates:
-            if os.path.exists(c):
-                target_path = c
-                found = True
-                break
-        if not found:
-            raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+    target_path = _resolve_dataset_file(file_path)
+    if source_authorization is not None:
+        _consume_source_authorization(source_authorization, target_path)
+    elif not _is_authorized_local_source(target_path):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": True,
+                "error_code": "SOURCE_AUTHORIZATION_REQUIRED",
+                "message": "Authorize the selected local source before inspecting worksheets.",
+                "required_action": "Select the file again or explicitly authorize the typed path.",
+            },
+        )
 
     sheets = dataset_loader.get_excel_sheets(target_path)
     return {
@@ -888,8 +999,23 @@ def get_drift_status(dataset_id: str):
 def upload_dataset(file: UploadFile = File(...)):
     """Upload a dataset file then connect and profile it."""
     import uuid
-    safe_filename = os.path.basename(file.filename or f"dataset_{uuid.uuid4().hex[:6]}.csv")
-    dest_path = os.path.join(UPLOAD_DIR, safe_filename)
+    from backend.agent.security import is_path_contained
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    safe_filename = os.path.basename((file.filename or "").strip())
+    if not safe_filename or safe_filename in (".", ".."):
+        safe_filename = f"dataset_{uuid.uuid4().hex[:6]}.csv"
+    dest_path = os.path.realpath(os.path.join(UPLOAD_DIR, safe_filename))
+    if not is_path_contained(dest_path, UPLOAD_DIR):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": True,
+                "error_code": "INVALID_PATH",
+                "message": "Invalid upload filename.",
+                "required_action": "Provide a valid dataset filename.",
+            },
+        )
     try:
         with open(dest_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
@@ -901,7 +1027,12 @@ def upload_dataset(file: UploadFile = File(...)):
         })
 
     ext = os.path.splitext(safe_filename)[1].lower().lstrip(".") or "csv"
-    req = ConnectRequest(source_type=ext, file_path=dest_path)
+    auth = issue_source_authorization(dest_path)
+    req = ConnectRequest(
+        source_type=ext,
+        file_path=dest_path,
+        source_authorization=auth["source_authorization"],
+    )
     return connect_dataset(req)
 
 
@@ -1023,31 +1154,97 @@ async def get_dataset_profile(dataset_id: str):
     return entry.knowledge_model
 
 
-@router.get("/{dataset_id}/relationships")
-async def get_relationships(dataset_id: str):
-    """Detect relationships between connected datasets. Returns proposals only — never auto-joins."""
-    if not RELATIONSHIP_ENGINE_AVAILABLE:
-        return []
+def _detect_dataset_proposals() -> List[Any]:
+    """Detect candidate relationship proposals across currently connected datasets."""
     all_entries = dataset_registry.list_all()
     if len(all_entries) < 2:
         return []
 
     dfs = {}
     profiles = {}
-    for entry in all_entries:
-        df = dataset_registry.get_dataframe(entry.dataset_id)
+    for item in all_entries:
+        df = dataset_registry.get_dataframe(item.dataset_id)
         if df is not None:
-            dfs[entry.dataset_id] = df
-            profiles[entry.dataset_id] = entry.knowledge_model
+            dfs[item.dataset_id] = df
+            profiles[item.dataset_id] = item.knowledge_model
+    if len(dfs) < 2:
+        return []
+    return relationship_detector.detect(dfs, profiles)
 
-    proposals = relationship_detector.detect(dfs, profiles)
+
+@router.get("/{dataset_id}/relationships")
+async def get_relationships(dataset_id: str):
+    """Detect relationships between connected datasets. Returns proposals only — never auto-joins."""
+    if not DATASET_ENGINE_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Dataset engine not available")
+    entry = dataset_registry.get(dataset_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+    if not RELATIONSHIP_ENGINE_AVAILABLE:
+        return []
+
+    approved_map = entry.knowledge_model.get("approved_relationships", {}) if isinstance(entry.knowledge_model, dict) else {}
+    proposals = _detect_dataset_proposals()
+    for proposal in proposals:
+        saved = approved_map.get(proposal.proposal_id)
+        if isinstance(saved, dict) and saved.get("approved"):
+            proposal.approved = True
+            proposal.approved_at = saved.get("approved_at")
+            proposal.requires_user_approval = False
     return [p.model_dump() for p in proposals]
 
 
 @router.post("/{dataset_id}/relationships/{proposal_id}/approve")
 async def approve_relationship(dataset_id: str, proposal_id: str):
-    """User-initiated approval of a dataset relationship proposal."""
-    return {"status": "approved", "proposal_id": proposal_id, "requires_user_confirmation": True}
+    """User-initiated approval of a verified dataset relationship proposal."""
+    if not DATASET_ENGINE_AVAILABLE or not RELATIONSHIP_ENGINE_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Dataset or relationship engine not available")
+
+    entry = dataset_registry.get(dataset_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+
+    proposals = _detect_dataset_proposals()
+    matching = [
+        p for p in proposals
+        if p.proposal_id == proposal_id and dataset_id in (p.left_dataset_id, p.right_dataset_id)
+    ]
+    if not matching:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Relationship proposal '{proposal_id}' not found for dataset '{dataset_id}'",
+        )
+
+    approved = relationship_detector.approve_relationship(proposal_id, matching)
+    approved.requires_user_approval = False
+    approved_payload = approved.model_dump()
+
+    from backend.sql_engine.relation_catalog import relation_catalog
+
+    for related_id in (approved.left_dataset_id, approved.right_dataset_id):
+        related_entry = dataset_registry.get(related_id)
+        if related_entry is not None and isinstance(related_entry.knowledge_model, dict):
+            approved_map = related_entry.knowledge_model.setdefault("approved_relationships", {})
+            approved_map[proposal_id] = approved_payload
+        if relation_catalog.get_relation(related_id) is None:
+            related_df = dataset_registry.get_dataframe(related_id)
+            if related_entry is not None and related_df is not None:
+                relation_catalog.register_dataset(
+                    dataset_id=related_id,
+                    name=related_entry.name,
+                    df=related_df,
+                    is_active=(dataset_registry.get_active() is not None and dataset_registry.get_active().dataset_id == related_id),
+                )
+
+    return {
+        "status": "approved",
+        "dataset_id": dataset_id,
+        "proposal_id": approved.proposal_id,
+        "approved": approved.approved,
+        "approved_at": approved.approved_at,
+        "requires_user_confirmation": False,
+        "proposal": approved_payload,
+    }
 
 
 @router.post("/{dataset_id}/activate")
@@ -1178,3 +1375,35 @@ def save_result_as_dataset(req: SaveAsDatasetRequest):
         "profile_summary": prof_sum
     }
 
+
+@router.get("/{dataset_id}/versions")
+def get_dataset_versions(dataset_id: str):
+    """Return versioned dataset transformation history and undo/redo availability."""
+    from backend.core.run_events import dataset_version_manager
+
+    df = dataset_registry.get_dataframe(dataset_id)
+    if df is None:
+        raise HTTPException(status_code=404, detail={"error_code": "DATASET_NOT_FOUND", "message": f"Dataset '{dataset_id}' not found."})
+    entry = dataset_registry.get(dataset_id)
+    dataset_version_manager.ensure_baseline(dataset_id, df, dataset_name=getattr(entry, "name", dataset_id) if entry else dataset_id)
+    return dataset_version_manager.get_history(dataset_id)
+
+
+@router.post("/{dataset_id}/undo")
+def undo_dataset_version(dataset_id: str):
+    """Non-destructively revert active dataset to its parent version and record UNDO_TRANSITION."""
+    from backend.core.run_events import dataset_version_manager
+
+    restored_df, history = dataset_version_manager.undo(dataset_id)
+    if restored_df is None:
+        raise HTTPException(status_code=409, detail={"error_code": "UNDO_UNAVAILABLE", "message": "Already at initial dataset version (v1)."})
+    return {"status": "SUCCEEDED", **history}
+@router.post("/{dataset_id}/redo")
+def redo_dataset_version(dataset_id: str):
+    """Non-destructively advance active dataset to its next version and record REDO_TRANSITION."""
+    from backend.core.run_events import dataset_version_manager
+
+    restored_df, history = dataset_version_manager.redo(dataset_id)
+    if restored_df is None:
+        raise HTTPException(status_code=409, detail={"error_code": "REDO_UNAVAILABLE", "message": "No forward version available to redo."})
+    return {"status": "SUCCEEDED", **history}

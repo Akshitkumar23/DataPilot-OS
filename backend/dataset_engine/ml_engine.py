@@ -23,9 +23,14 @@ from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.model_selection import train_test_split, cross_val_score, StratifiedKFold, cross_val_predict
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import (
+    GradientBoostingClassifier,
+    GradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -255,14 +260,17 @@ class MLEngine:
         if task == "classification":
             return [
                 {"id": "random_forest", "name": "Random Forest Classifier", "family": "Ensemble"},
+                {"id": "gradient_boosting", "name": "Gradient Boosting Classifier", "family": "Boosting"},
                 {"id": "decision_tree", "name": "Decision Tree Classifier", "family": "Tree"},
                 {"id": "logistic_regression", "name": "Logistic Regression", "family": "Linear"},
             ]
         elif task == "regression":
             return [
                 {"id": "random_forest", "name": "Random Forest Regressor", "family": "Ensemble"},
+                {"id": "gradient_boosting", "name": "Gradient Boosting Regressor", "family": "Boosting"},
                 {"id": "decision_tree", "name": "Decision Tree Regressor", "family": "Tree"},
                 {"id": "linear_regression", "name": "Linear Regression", "family": "Linear"},
+                {"id": "ridge", "name": "Ridge Regression", "family": "Linear"},
             ]
         return []
 
@@ -273,6 +281,8 @@ class MLEngine:
         if task == "classification":
             if alg in ("random_forest", "rf", "random_forest_classifier"):
                 return RandomForestClassifier(n_estimators=100, max_depth=8, random_state=random_state)
+            elif alg in ("gradient_boosting", "gb", "gradient_boosting_classifier"):
+                return GradientBoostingClassifier(random_state=random_state)
             elif alg in ("decision_tree", "dt", "decision_tree_classifier"):
                 return DecisionTreeClassifier(max_depth=6, random_state=random_state)
             elif alg in ("logistic_regression", "logistic", "lr"):
@@ -280,20 +290,24 @@ class MLEngine:
             else:
                 raise ValueError(
                     f"UNSUPPORTED_ALGORITHM: Unknown classification algorithm '{algorithm}'. "
-                    "Supported: random_forest, decision_tree, logistic_regression."
+                    "Supported: random_forest, gradient_boosting, decision_tree, logistic_regression."
                 )
 
         elif task == "regression":
             if alg in ("random_forest", "rf", "random_forest_regressor"):
                 return RandomForestRegressor(n_estimators=100, max_depth=8, random_state=random_state)
+            elif alg in ("gradient_boosting", "gb", "gradient_boosting_regressor"):
+                return GradientBoostingRegressor(random_state=random_state)
             elif alg in ("decision_tree", "dt", "decision_tree_regressor"):
                 return DecisionTreeRegressor(max_depth=6, random_state=random_state)
             elif alg in ("linear_regression", "linear", "lr", "ols"):
                 return LinearRegression()
+            elif alg in ("ridge", "ridge_regression", "l2"):
+                return Ridge()
             else:
                 raise ValueError(
                     f"UNSUPPORTED_ALGORITHM: Unknown regression algorithm '{algorithm}'. "
-                    "Supported: random_forest, decision_tree, linear_regression."
+                    "Supported: random_forest, gradient_boosting, decision_tree, linear_regression, ridge."
                 )
         else:
             raise ValueError(f"UNSUPPORTED_TASK: Task '{task}' is not supported.")
@@ -1016,6 +1030,8 @@ class MLEngine:
             resolved_alg = "random_forest"
         elif alg_clean in ("random_forest", "rf", "random_forest_classifier"):
             resolved_alg = "random_forest"
+        elif alg_clean in ("gradient_boosting", "gb", "gradient_boosting_classifier"):
+            resolved_alg = "gradient_boosting"
         elif alg_clean in ("decision_tree", "dt", "decision_tree_classifier"):
             resolved_alg = "decision_tree"
         elif alg_clean in ("logistic_regression", "logistic", "lr"):
@@ -1023,7 +1039,7 @@ class MLEngine:
         else:
             raise ValueError(
                 f"UNSUPPORTED_ALGORITHM: Unknown classification algorithm '{algorithm}'. "
-                "Supported: random_forest, decision_tree, logistic_regression."
+                "Supported: random_forest, gradient_boosting, decision_tree, logistic_regression."
             )
 
         base_estimator = self.create_estimator("classification", resolved_alg, random_state=random_state)
@@ -1031,7 +1047,7 @@ class MLEngine:
 
         cal_clean = (calibration_policy or "auto").strip().lower()
         if cal_clean == "auto":
-            if resolved_alg in ("decision_tree", "random_forest"):
+            if resolved_alg in ("decision_tree", "random_forest", "gradient_boosting"):
                 resolved_cal = "sigmoid"
             else:
                 resolved_cal = "none"

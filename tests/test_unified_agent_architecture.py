@@ -45,6 +45,8 @@ from backend.intelligence.ollama_service import (
 
 @pytest.fixture
 def test_workspace(tmp_path):
+    orig_policy = workspace_registry.get_policy()
+    orig_active = workspace_registry.get_active_workspace()
     ws = str(tmp_path)
     workspace_registry.authorize_workspace(ws)
     workspace_registry.set_policy(AgentPolicy.REVIEW)
@@ -52,7 +54,13 @@ def test_workspace(tmp_path):
     sample_file.write_text("Hello from DataPilot Workspace!\n", encoding="utf-8")
     sample_csv = tmp_path / "sample.csv"
     sample_csv.write_text("id,val,category\n1,10.5,A\n2,20.0,B\n3,30.5,A\n", encoding="utf-8")
-    return ws
+    try:
+        yield ws
+    finally:
+        workspace_registry.revoke_workspace(ws)
+        workspace_registry.set_policy(orig_policy)
+        if orig_active and os.path.isdir(orig_active):
+            workspace_registry.set_active_workspace(orig_active)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -253,7 +261,12 @@ def test_unified_workspace_task_execution(test_workspace, monkeypatch):
         prompt="Read file hello.txt in workspace",
         workspace_path=test_workspace,
     )
-    report = coordinator.coordinate_task(envelope)
+    orig_policy = workspace_registry.get_policy()
+    workspace_registry.set_policy(AgentPolicy.AUTO_EDIT)
+    try:
+        report = coordinator.coordinate_task(envelope)
+    finally:
+        workspace_registry.set_policy(orig_policy)
 
     assert report.domain == TaskDomain.WORKSPACE
     assert report.status == "COMPLETED"
@@ -378,7 +391,18 @@ def test_coordinated_domain_real_csv_integration(test_workspace, monkeypatch, tm
     monkeypatch.setattr("backend.agent.coordinator.EVALUATION_LOG_PATH", str(log_path))
     monkeypatch.setenv("DATAPILOT_TELEMETRY_ENABLED", "1")
 
-    # 3. Deterministic semantic plan for unit testing
+    # 3. Deterministic Ollama readiness & semantic plan for unit testing
+    from backend.intelligence.ollama_service import OllamaReadinessStatus, ollama_service
+    monkeypatch.setattr(
+        ollama_service,
+        "verify_ready",
+        lambda: OllamaReadinessStatus(
+            ready=True,
+            ollama_url="http://localhost:11434",
+            model="qwen2.5:7b-instruct",
+            model_available=True,
+        ),
+    )
     monkeypatch.setattr(
         SemanticPlanner,
         "extract_semantic_intent",

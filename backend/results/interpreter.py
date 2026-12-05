@@ -3,7 +3,7 @@ DataPilot OS — Result Interpreter & Insight Engine.
 Converts validated execution results into evidence-backed natural language insights.
 Every numerical claim must reference a validated artifact. No invented values.
 """
-from typing import List, Dict, Any, Union
+from typing import List, Dict, Any, Union, Tuple
 from pydantic import BaseModel
 from .validator import ResultValidationReport
 from backend.execution.sandbox import SandboxResult

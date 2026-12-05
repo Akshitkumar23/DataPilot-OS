@@ -135,12 +135,16 @@ def test_automl_tournament_ranking(temp_ml_engine, sample_classification_df):
     )
 
     tournament = result["tournament"]
-    assert len(tournament) == 3  # random_forest, decision_tree, logistic_regression
-
+    advertised = {a["id"] for a in temp_ml_engine.get_supported_algorithms("classification")}
     alg_ids = [c["algorithm_id"] for c in tournament]
+    # The tournament must cover exactly the algorithms the engine advertises —
+    # no silently dropped or phantom entries.
+    assert len(tournament) == len(advertised)
+    assert set(alg_ids) == advertised
     assert "random_forest" in alg_ids
     assert "decision_tree" in alg_ids
     assert "logistic_regression" in alg_ids
+    assert "gradient_boosting" in alg_ids
 
     # Ranked in descending order of primary score
     scores = [c["primary_score"] for c in tournament]

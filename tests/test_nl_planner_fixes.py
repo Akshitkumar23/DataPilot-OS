@@ -15,8 +15,10 @@ def test_nl_planner_dataset_queries():
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     # 1. Connect dataset without source_type (test auto-detection and default)
+    from backend.api.datasets import issue_source_authorization
     conn_payload = {
-        "file_path": "sample_datasets/bank_marketing.csv"
+        "file_path": "sample_datasets/bank_marketing.csv",
+        "source_authorization": issue_source_authorization("sample_datasets/bank_marketing.csv")["source_authorization"],
     }
     conn_res = client.post("/api/datasets/connect", json=conn_payload, headers=headers)
     assert conn_res.status_code == 200, f"Connect failed: {conn_res.status_code} - {conn_res.text}"

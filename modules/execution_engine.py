@@ -40,13 +40,6 @@ from modules.visualization import EnterpriseVisualizationEngine
 from modules.report_generator import ReportGeneratorEngine
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    ch = logging.StreamHandler()
-    ch.setLevel(logging.INFO)
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    ch.setFormatter(formatter)
-    logger.addHandler(ch)
 
 
 RUNNER_SCRIPT_TEMPLATE = """
@@ -220,6 +213,17 @@ class ModularExecutionEngine:
         Returns:
             Dict[str, Any]: Dictionary containing status, success, stdout, stderr, plot_image, dataframe, etc.
         """
+        return {
+            "status": "error",
+            "success": False,
+            "error": "Generated-code execution is disabled until the OS process broker owns this path.",
+            "error_code": "OS_ISOLATION_REQUIRED",
+            "stdout": "",
+            "stderr": "",
+            "plot_images": [],
+            "dataframe": None,
+        }
+        # Unreachable legacy implementation retained temporarily for migration.
         with tempfile.TemporaryDirectory() as temp_dir:
             user_code_path = os.path.join(temp_dir, "user_code.py")
             runner_script_path = os.path.join(temp_dir, "runner.py")

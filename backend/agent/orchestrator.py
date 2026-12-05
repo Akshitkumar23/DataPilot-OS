@@ -27,6 +27,8 @@ from backend.agent.permissions import (
 from backend.agent.planner import TaskStep, WorkspaceTaskPlan
 from backend.agent.registry import ToolCategory, agent_tool_registry
 from backend.agent import tools
+from backend.agent.execution_context import ExternalToolSource, make_execution_context
+from backend.core.execution_trace import resolve_origin, sanitize_for_trace, trace_event
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +36,9 @@ logger = logging.getLogger(__name__)
 class TaskOrchestrator:
     def __init__(self):
         self._tasks: Dict[str, WorkspaceTaskPlan] = {}
-        # Backups for task-scoped rollback: task_id -> { path: original_bytes_or_None }
-        self._backups: Dict[str, Dict[str, Optional[bytes]]] = {}
 
     def register_plan(self, plan: WorkspaceTaskPlan) -> WorkspaceTaskPlan:
         self._tasks[plan.task_id] = plan
-        self._backups[plan.task_id] = {}
         if plan.is_ambiguous or plan.status == "NEEDS_CLARIFICATION":
             plan.status = "NEEDS_CLARIFICATION"
             return plan
@@ -93,19 +92,6 @@ class TaskOrchestrator:
             tool_obj = agent_tool_registry.get(tool_name)
             category = tool_obj.category if tool_obj else None
 
-            # Record backup for files before writing/patching/deleting
-            target_p = args.get("path")
-            if target_p and category in (ToolCategory.WORKSPACE_WRITE, ToolCategory.DESTRUCTIVE):
-                if target_p not in self._backups[task_id]:
-                    if os.path.exists(target_p) and os.path.isfile(target_p):
-                        try:
-                            with open(target_p, "rb") as bf:
-                                self._backups[task_id][target_p] = bf.read()
-                        except Exception:
-                            self._backups[task_id][target_p] = None
-                    else:
-                        self._backups[task_id][target_p] = None  # Did not exist originally
-
             # Execute tool
             res = self._dispatch_tool(tool_name, args, task_id)
 
@@ -134,7 +120,13 @@ class TaskOrchestrator:
                         trace_id=getattr(plan, "trace_id", None),
                     )
                 except Exception as e:
-                    print("LEDGER EXCEPTION:", repr(e))
+                    logger.warning("LEDGER EXCEPTION: %s", sanitize_for_trace(repr(e)))
+                    trace_event(
+                        "orchestrator.ledger_error",
+                        level=logging.WARNING,
+                        origin=resolve_origin(e),
+                        msg=repr(e),
+                    )
                 agent_audit.log(
                     task_id=plan.task_id,
                     trace_id=getattr(plan, "trace_id", None),
@@ -190,7 +182,13 @@ class TaskOrchestrator:
                         trace_id=getattr(plan, "trace_id", None),
                     )
                 except Exception as e:
-                    print("LEDGER EXCEPTION:", repr(e))
+                    logger.warning("LEDGER EXCEPTION: %s", sanitize_for_trace(repr(e)))
+                    trace_event(
+                        "orchestrator.ledger_error",
+                        level=logging.WARNING,
+                        origin=resolve_origin(e),
+                        msg=repr(e),
+                    )
                 agent_audit.log(
                     task_id=plan.task_id,
                     trace_id=getattr(plan, "trace_id", None),
@@ -541,26 +539,46 @@ class TaskOrchestrator:
         return plan
 
     def rollback_task(self, task_id: str) -> bool:
-        """Rolls back filesystem changes made during this task using captured backups."""
+        """Roll back only committed, verified durable effects for this task."""
         plan = self._tasks.get(task_id)
-        backups = self._backups.get(task_id)
-        if not backups:
+        if not plan:
             return False
+        from pathlib import Path
+        from backend.agent.effect_journal import EffectJournal
+        from backend.agent.file_effects import FileEffectCoordinator
+        from backend.agent.quarantine import QuarantineManager
+        from backend.agent.security import revalidate_path_containment
 
-        rolled_back = True
-        for path, orig_bytes in backups.items():
-            try:
-                if orig_bytes is None:
-                    # File did not exist originally; remove if it exists now
-                    if os.path.exists(path):
-                        os.remove(path)
+        try:
+            authorized = workspace_registry.get_authorized_workspaces()
+            workspace = revalidate_path_containment(plan.workspace_path, authorized)
+            state_root = Path(workspace) / ".datapilot"
+            db_path = state_root / "effects.db"
+            if not db_path.exists():
+                return False
+            journal = EffectJournal(db_path)
+            effects = journal.list_for_run(task_id)
+            if not effects:
+                return False
+            file_effects = FileEffectCoordinator(state_root)
+            quarantine = QuarantineManager(state_root / "trash", journal)
+            for effect in reversed(effects):
+                if effect["effect_class"] != "reversible":
+                    return False
+                if effect["state"] == "ROLLED_BACK":
+                    continue
+                if effect["state"] not in {"COMMITTED", "ROLLBACK_FAILED"}:
+                    return False
+                if effect["tool_name"] == "quarantine_path":
+                    quarantine.restore(effect["effect_id"], authorized_roots=authorized)
+                elif str(effect["tool_name"]).startswith("file_"):
+                    file_effects.rollback(effect["effect_id"], authorized_roots=authorized)
                 else:
-                    # Restore original content
-                    with open(path, "wb") as f:
-                        f.write(orig_bytes)
-            except Exception as e:
-                logger.error(f"Rollback failed for '{path}': {e}")
-                rolled_back = False
+                    return False
+            rolled_back = True
+        except Exception as exc:
+            logger.error("Durable rollback failed for task '%s': %s", task_id, exc)
+            rolled_back = False
 
         agent_audit.log(
             task_id=task_id,
@@ -572,49 +590,96 @@ class TaskOrchestrator:
 
     def _dispatch_tool(self, tool_name: str, args: Dict[str, Any], task_id: str) -> tools.ToolResult:
         """Dispatches tool execution dynamically via the agent tool capability registry."""
-        return agent_tool_registry.dispatch(tool_name, args, task_id)
+        execution_context = make_execution_context(
+            ExternalToolSource.LEGACY_PLAN,
+            task_id,
+            approval_token=str(args.get("approval_token")) if args.get("approval_token") else None,
+        )
+        return agent_tool_registry.dispatch(
+            tool_name,
+            args,
+            task_id,
+            execution_context=execution_context,
+        )
 
     def _authorize_read_verification(self, plan: WorkspaceTaskPlan) -> List[Dict[str, Any]]:
-        """Bind read-only verification to the already-authorized workspace.
+        """Bind verification checks to the already-authorized workspace.
 
-        Process checks are returned unchanged so they still require an explicit
-        caller-supplied PROCESS grant and bound approval.
+        Read checks get a READ grant. A process check is bound only when it
+        exactly re-runs a command step that already succeeded, so verification
+        can never smuggle in a command the run never executed.
         """
         checks = [dict(check) for check in plan.verification_criteria]
         read_checks = [check for check in checks if check.get("type", "file_exists") in {"file_exists", "file_contains"}]
-        if not read_checks:
-            return checks
+        process_checks = [check for check in checks if check.get("type") == "command_exit_zero"]
 
         workspace_path = plan.workspace_path or workspace_registry.get_active_workspace()
         if not workspace_path:
             return checks
 
         plan_version = str(plan.summary.setdefault("verification_plan_version", f"workspace-{plan.task_id}"))
-        grant = workspace_registry.register_capability_grant(CapabilityGrant(
-            grant_id=f"verification-read-{uuid.uuid4().hex}",
-            task_id=plan.task_id,
-            capability=CapabilityType.READ,
-            scope_path=workspace_path,
-        ))
-        for check in read_checks:
-            check_type = check.get("type", "file_exists")
-            normalized_args = {"path": str(check.get("path", ""))}
-            if check_type == "file_contains":
-                normalized_args["expected"] = str(check.get("expected", ""))
-            approval = workspace_registry.register_bound_approval(BoundApproval(
-                token=f"verification-read-{uuid.uuid4().hex}",
+
+        if read_checks:
+            grant = workspace_registry.register_capability_grant(CapabilityGrant(
+                grant_id=f"verification-read-{uuid.uuid4().hex}",
                 task_id=plan.task_id,
-                plan_version=plan_version,
-                tool_id=f"verification_{check_type}",
-                arguments_hash=hash_tool_arguments(normalized_args),
-                grant_ids=(grant.grant_id,),
-                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                capability=CapabilityType.READ,
+                scope_path=workspace_path,
             ))
-            check.update({
-                "plan_version": plan_version,
-                "grant_ids": [grant.grant_id],
-                "approval_token": approval.token,
-            })
+            for check in read_checks:
+                check_type = check.get("type", "file_exists")
+                normalized_args = {"path": str(check.get("path", ""))}
+                if check_type == "file_contains":
+                    normalized_args["expected"] = str(check.get("expected", ""))
+                approval = workspace_registry.register_bound_approval(BoundApproval(
+                    token=f"verification-read-{uuid.uuid4().hex}",
+                    task_id=plan.task_id,
+                    plan_version=plan_version,
+                    tool_id=f"verification_{check_type}",
+                    arguments_hash=hash_tool_arguments(normalized_args),
+                    grant_ids=(grant.grant_id,),
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                ))
+                check.update({
+                    "plan_version": plan_version,
+                    "grant_ids": [grant.grant_id],
+                    "approval_token": approval.token,
+                })
+
+        if process_checks:
+            executed_commands = {
+                (str(step.arguments.get("command", "")), str(step.arguments.get("cwd") or workspace_path))
+                for step in plan.steps
+                if step.tool_name == "execute_command" and step.status == "SUCCEEDED"
+            }
+            process_grant: Optional[CapabilityGrant] = None
+            for check in process_checks:
+                cmd = str(check.get("command", ""))
+                cwd = str(check.get("cwd") or workspace_registry.get_active_workspace() or "")
+                if (cmd, cwd) not in executed_commands:
+                    continue
+                if process_grant is None:
+                    process_grant = workspace_registry.register_capability_grant(CapabilityGrant(
+                        grant_id=f"verification-process-{uuid.uuid4().hex}",
+                        task_id=plan.task_id,
+                        capability=CapabilityType.PROCESS,
+                        scope_path=workspace_path,
+                    ))
+                normalized_args = {"type": "command_exit_zero", "command": cmd, "cwd": cwd}
+                approval = workspace_registry.register_bound_approval(BoundApproval(
+                    token=f"verification-process-{uuid.uuid4().hex}",
+                    task_id=plan.task_id,
+                    plan_version=plan_version,
+                    tool_id="run_verification",
+                    arguments_hash=hash_tool_arguments(normalized_args),
+                    grant_ids=(process_grant.grant_id,),
+                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                ))
+                check.update({
+                    "plan_version": plan_version,
+                    "grant_ids": [process_grant.grant_id],
+                    "approval_token": approval.token,
+                })
         return checks
 
     def _update_summary(

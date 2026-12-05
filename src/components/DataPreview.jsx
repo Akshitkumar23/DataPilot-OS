@@ -1,6 +1,13 @@
-import React, { useState, useMemo } from 'react';
-import { Table, Search, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, FileSpreadsheet, Database, Filter, Hash, Type, RefreshCw, Layers, AlertTriangle } from 'lucide-react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Table, Search, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, FileSpreadsheet, Database, Filter, Hash, Type, RefreshCw, Layers, AlertTriangle, X } from 'lucide-react';
 import { API, getAuthHeaders } from '../apiConfig';
+
+const extractErrorMessage = (err, fallback) => (
+  err?.detail?.message
+  || (typeof err?.detail === 'string' ? err.detail : null)
+  || err?.message
+  || fallback
+);
 
 export default function DataPreview({
   tableData = [],
@@ -16,6 +23,11 @@ export default function DataPreview({
   const [pageSize, setPageSize] = useState(25);
   const [isSwitchingSheet, setIsSwitchingSheet] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [actionError, setActionError] = useState(null);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [activeDataset?.id, activeDataset?.dataset_id]);
 
   const availableSheets = activeDataset?.available_sheets || profile?.available_sheets || [];
   const currentSheet = activeDataset?.sheet_name || profile?.sheet_name || (availableSheets.length > 0 ? availableSheets[0] : '');
@@ -29,6 +41,7 @@ export default function DataPreview({
     const newSheet = e.target.value;
     const dsId = activeDataset?.id || activeDataset?.dataset_id;
     if (!dsId || !newSheet) return;
+    setActionError(null);
     setIsSwitchingSheet(true);
     try {
       const res = await fetch(`${API}/api/datasets/${dsId}/select-sheet`, {
@@ -40,10 +53,11 @@ export default function DataPreview({
         if (onRefresh) onRefresh();
       } else {
         const err = await res.json().catch(() => null);
-        alert(err?.detail || err?.message || 'Failed to switch worksheet');
+        setActionError(extractErrorMessage(err, 'Failed to switch worksheet'));
       }
     } catch (err) {
       console.error('Worksheet selection failed:', err);
+      setActionError(err?.message || 'Failed to switch worksheet');
     } finally {
       setIsSwitchingSheet(false);
     }
@@ -52,6 +66,7 @@ export default function DataPreview({
   const handleRefreshSource = async () => {
     const dsId = activeDataset?.id || activeDataset?.dataset_id;
     if (!dsId) return;
+    setActionError(null);
     setIsRefreshing(true);
     try {
       const res = await fetch(`${API}/api/datasets/${dsId}/refresh`, {
@@ -62,10 +77,11 @@ export default function DataPreview({
         if (onRefresh) onRefresh();
       } else {
         const err = await res.json().catch(() => null);
-        alert(err?.detail || err?.message || 'Failed to refresh dataset from disk');
+        setActionError(extractErrorMessage(err, 'Failed to refresh dataset from disk'));
       }
     } catch (err) {
       console.error('Dataset refresh failed:', err);
+      setActionError(err?.message || 'Failed to refresh dataset from disk');
     } finally {
       setIsRefreshing(false);
     }
@@ -369,6 +385,45 @@ export default function DataPreview({
           </div>
         </div>
       </div>
+
+      {/* Inline Action Error Banner */}
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            background: '#450a0a',
+            borderBottom: '1px solid #7f1d1d',
+            color: '#fca5a5',
+            padding: '8px 16px',
+            fontSize: 12,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={14} color="#ef4444" style={{ flexShrink: 0 }} />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Dismiss error"
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#fca5a5',
+              cursor: 'pointer',
+              padding: 2,
+              display: 'flex',
+              alignItems: 'center'
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Drift Warning Banner */}
       {driftDetected && (

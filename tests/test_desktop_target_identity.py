@@ -89,7 +89,17 @@ def test_broker_timeout_terminates_worker(monkeypatch):
             return 0
 
     process = HungProcess()
-    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: process)
+    class Owned:
+        def __init__(self):
+            self.process = process
+
+        def terminate_tree(self):
+            process.kill()
+
+        def close_job(self):
+            pass
+
+    monkeypatch.setattr("backend.desktop.broker.launch_job_owned", lambda *_args, **_kwargs: Owned())
     with pytest.raises(DesktopBrokerError, match="timed out"):
         DesktopBroker(timeout_seconds=0.1).request("ping")
     assert process.killed

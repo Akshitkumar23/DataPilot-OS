@@ -10,7 +10,9 @@
 
 export const DECISION_TYPES = {
   EXECUTE: 'execute',
+  CONVERSE: 'converse',
   PLAN: 'plan',
+  PLAN_PROPOSAL: 'plan_proposal',
   CLARIFY: 'clarify',
   UNSUPPORTED: 'unsupported',
   UNSAFE: 'unsafe',

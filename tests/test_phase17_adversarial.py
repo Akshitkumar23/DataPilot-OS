@@ -559,7 +559,7 @@ def test_tokenless_non_loopback_binding_fails_closed(monkeypatch: pytest.MonkeyP
         validate_bind_host("0.0.0.0")
 
 
-def test_autonomous_python_still_requires_one_use_approval(tmp_path: Path) -> None:
+def test_autonomous_system_level_command_still_requires_one_use_approval(tmp_path: Path) -> None:
     workspace_registry.clear()
     workspace_registry.authorize_workspace(str(tmp_path))
     workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
@@ -568,7 +568,7 @@ def test_autonomous_python_still_requires_one_use_approval(tmp_path: Path) -> No
             enforce_operation_permission(
                 AgentAction.EXECUTE_COMMAND,
                 target_path=str(tmp_path),
-                command="python -c \"print('unsafe')\"",
+                command="shutdown /s /t 0",
             )
         assert denied.value.code == "APPROVAL_REQUIRED"
     finally:

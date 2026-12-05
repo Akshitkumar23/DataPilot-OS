@@ -34,6 +34,14 @@ def _canonical(path: str, *, must_exist: bool = False) -> str:
         raise CommandManifestError(exc.message) from exc
 
 
+def executable_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 @dataclass(frozen=True)
 class CommandLimits:
     timeout_seconds: int = 30
@@ -79,8 +87,11 @@ class CommandManifest:
         declared_outputs: Sequence[str] = (),
         **kwargs: object,
     ) -> "CommandManifest":
+        resolved_executable = _canonical(executable, must_exist=True)
+        if not kwargs.get("executable_sha256"):
+            kwargs["executable_sha256"] = executable_digest(resolved_executable)
         manifest = cls(
-            executable=_canonical(executable, must_exist=True),
+            executable=resolved_executable,
             argv=tuple(str(item) for item in argv),
             cwd=_canonical(cwd, must_exist=True),
             read_paths=tuple(_canonical(item) for item in read_paths),
@@ -94,6 +105,10 @@ class CommandManifest:
     def validate(self) -> None:
         if not os.path.isfile(self.executable):
             raise CommandManifestError("Executable must resolve to an existing file.")
+        if not self.executable_sha256 or len(self.executable_sha256) != 64:
+            raise CommandManifestError("Executable SHA-256 identity is required.")
+        if executable_digest(self.executable) != self.executable_sha256.lower():
+            raise CommandManifestError("Executable bytes changed after the manifest was approved.")
         if any("\x00" in value for value in self.argv):
             raise CommandManifestError("Arguments cannot contain NUL bytes.")
         if self.argv and os.path.normcase(self.argv[0]) != os.path.normcase(self.executable):
@@ -117,3 +132,8 @@ class CommandManifest:
 
     def sanitized_env(self) -> dict[str, str]:
         return {str(key): str(value) for key, value in self.env.items()}
+
+
+__all__ = [
+    "CommandLimits", "CommandManifest", "CommandManifestError", "executable_digest",
+]

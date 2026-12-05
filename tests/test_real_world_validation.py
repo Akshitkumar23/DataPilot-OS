@@ -1179,7 +1179,12 @@ def test_centralized_agent_config_invariants():
 
     assert agent_config.PROMPT_VERSION == "1.0"
     assert agent_config.SCHEMA_VERSION == "1.0"
-    assert agent_config.PLANNER_MODEL in ("qwen2.5:3b-instruct", "qwen2.5-coder:3b-instruct")
+    assert agent_config.PLANNER_MODEL in (
+        "qwen2.5:7b-instruct",
+        "qwen2.5-coder:7b",
+        "qwen2.5:3b-instruct",
+        "qwen2.5-coder:3b-instruct",
+    )
     assert agent_config.OLLAMA_URL.startswith("http")
     assert agent_config.PLANNER_TIMEOUT_SEC >= 10.0
     assert agent_config.NUM_CTX >= 2048

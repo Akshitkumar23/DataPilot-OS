@@ -193,8 +193,13 @@ class UIAAdapter:
         rect = info.rectangle
         patterns = []
         for name in ("invoke", "value", "selection_item", "grid", "text", "expand_collapse", "scroll"):
-            if getattr(wrapper, f"iface_{name}", None) is not None:
-                patterns.append(name)
+            try:
+                if getattr(wrapper, f"iface_{name}", None) is not None:
+                    patterns.append(name)
+            except Exception:
+                # pywinauto raises NoPatternInterfaceError when a control does
+                # not implement a pattern; absence is a capability result.
+                continue
         return {
             "runtime_id": list(getattr(info, "runtime_id", ()) or ()),
             "automation_id": str(info.automation_id or ""),

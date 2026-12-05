@@ -21,6 +21,7 @@ from modules.planner_learning_memory import planner_learning_memory
 from modules.planner_prompt_contract import render_tool_contract, render_user_prompt, render_system_prompt, eligible_tools, render_runtime_system
 from backend.core.error_states import ErrorState
 from backend.core.request_context import get_request_context
+from backend.core.execution_trace import resolve_origin, sanitize_for_trace, trace_event
 from backend.ds_engine.repair_budget import RepairBudgetManager
 from modules.planner_audit import planner_auditor, PlannerAuditRecord, PlannerAuditor as PlannerAuditorCls
 
@@ -407,40 +408,22 @@ class SemanticPlanner:
             )
 
             try:
-                logger.info(f"OLLAMA_SEMANTIC_PLANNER_ATTEMPT | Attempt #{attempt} | Query: '{query_raw}'")
+                safe_query_log = sanitize_for_trace(query_raw, max_len=160)
+                logger.info(f"OLLAMA_SEMANTIC_PLANNER_ATTEMPT | Attempt #{attempt} | Query: '{safe_query_log}'")
+                trace_event(
+                    "planner.attempt",
+                    req_id=request_id,
+                    level=logging.DEBUG,
+                    attempt=attempt,
+                    model=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
+                    tools=[s.name for s in planner_specs],
+                    query=safe_query_log,
+                )
                 response = ollama_service.structured_request(req)
                 if not response.success:
                     logger.warning(f"OLLAMA_SERVICE_FAILED | Attempt #{attempt} | Code: {response.error_code} | Msg: {response.error_message}")
                     last_error_reason = response.error_code or "OLLAMA_UNAVAILABLE"
-                    if df is not None and isinstance(df, pd.DataFrame):
-                        q_lower = query_raw.lower().strip()
-                        overview_words = ["summary", "summarize", "overview", "describe", "profile", "about", "batao", "kya hai"]
-                        norm_q = " " + re.sub(r"[_\W]+", " ", q_lower).strip() + " "
-                        cols_in_q = [c for c in df.columns if len(str(c)) >= 2 and f" {re.sub(r'[_\W]+', ' ', str(c).casefold()).strip()} " in norm_q]
-                        if any(w in q_lower for w in overview_words) and not cols_in_q:
-                            parsed = {
-                                "tool": "eda_data",
-                                "arguments": {"is_dataset_wide": True},
-                                "is_dataset_wide": True,
-                            }
-                            raw_content = json.dumps(parsed)
-                        elif any(w in q_lower for w in ["clean", "cleaning", "cleanse", "drop null", "missing"]):
-                            parsed = {
-                                "tool": "clean_data",
-                                "arguments": {"method": "drop_missing"},
-                                "is_dataset_wide": True,
-                            }
-                            raw_content = json.dumps(parsed)
-                        elif any(w in q_lower for w in ["how many rows", "what is this dataset about", "what columns", "tell me about"]):
-                            parsed = {
-                                "tool": "general_chat",
-                                "arguments": {"query": query_raw},
-                            }
-                            raw_content = json.dumps(parsed)
-                        else:
-                            continue
-                    else:
-                        continue
+                    continue
 
                 raw_content = response.content or ""
                 if initial_raw is None:
@@ -481,7 +464,7 @@ class SemanticPlanner:
                             planner_auditor.record(PlannerAuditRecord(
                                 request_id=request_id,
                                 query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                                model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                                model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
                                 retrieved_tools=[s.name for s in planner_specs],
                                 locked_tool=candidate_tool_name,
                                 initial_raw_response=initial_raw,
@@ -531,15 +514,17 @@ class SemanticPlanner:
                 )
 
                 # For dataset-wide overview requests (e.g. summary, overview, or what is in data without column mentions),
-                # if no columns are mentioned, allow eda_data with is_dataset_wide=True
+                # if no columns are mentioned, allow eda_data with is_dataset_wide=True (never override general_chat)
                 is_dataset_wide_overview = False
                 if df is not None and isinstance(df, pd.DataFrame):
                     q_lower = query_raw.lower().strip()
-                    overview_words = [
-                        "summary", "summarize", "overview", "describe", "profile",
-                        "about", "batao", "kya hai", "how many rows", "how many records", "row count"
-                    ]
-                    if any(w in q_lower for w in overview_words):
+                    has_dataset_overview_phrase = bool(
+                        re.search(r"\b(summary|summarize|overview|profile|eda|explore)\b", q_lower)
+                        or re.search(r"\b(about|describe|what is)\b.*\b(dataset|data|table|csv)\b", q_lower)
+                        or re.search(r"\b(dataset|data|table|csv)\b.*\b(about|describe|batao|kya hai)\b", q_lower)
+                        or any(w in q_lower for w in ("how many rows", "how many records", "row count"))
+                    )
+                    if has_dataset_overview_phrase:
                         norm_q = " " + re.sub(r"[_\W]+", " ", q_lower).strip() + " "
                         cols_in_q = [c for c in df.columns if len(str(c)) >= 2 and f" {re.sub(r'[_\W]+', ' ', str(c).casefold()).strip()} " in norm_q]
                         if not cols_in_q:
@@ -550,23 +535,31 @@ class SemanticPlanner:
                     if t_name in ("eda_data", "eda", "clarification_needed", ""):
                         parsed["tool"] = "eda_data"
                         parsed["is_dataset_wide"] = True
+                        parsed.pop("clarification_reason", None)
+                        parsed.pop("clarification", None)
                         if not isinstance(parsed.get("arguments"), dict):
                             parsed["arguments"] = {}
                         parsed["arguments"]["is_dataset_wide"] = True
                         parsed["arguments"].pop("columns", None)
                         parsed["arguments"].pop("column", None)
                         parsed["arguments"].pop("metrics", None)
+                        parsed["arguments"].pop("reason", None)
                     elif isinstance(parsed.get("commands"), list):
+                        parsed.pop("clarification_reason", None)
+                        parsed.pop("clarification", None)
                         for c in parsed["commands"]:
                             if isinstance(c, dict) and str(c.get("tool", "")).lower().strip() in ("eda_data", "eda", "clarification_needed", ""):
                                 c["tool"] = "eda_data"
                                 c["is_dataset_wide"] = True
+                                c.pop("clarification_reason", None)
+                                c.pop("clarification", None)
                                 if not isinstance(c.get("arguments"), dict):
                                     c["arguments"] = {}
                                 c["arguments"]["is_dataset_wide"] = True
                                 c["arguments"].pop("columns", None)
                                 c["arguments"].pop("column", None)
                                 c["arguments"].pop("metrics", None)
+                                c["arguments"].pop("reason", None)
 
                 is_dataset_cleaning = False
                 if df is not None and isinstance(df, pd.DataFrame):
@@ -623,6 +616,7 @@ class SemanticPlanner:
                             f"{prompt}\n\nREPAIR NOTICE: Your previous output produced an error: {last_error_reason}. "
                             f"Return a call only from: {', '.join(sorted(allowed_tool_names))}."
                         )
+                    continue
                 # Data-aware intent completion for dataset-wide modes and missing role slots
                 if df is not None and isinstance(df, pd.DataFrame):
                     from backend.ds_engine.dataset_profiler import DatasetProfiler
@@ -652,7 +646,7 @@ class SemanticPlanner:
                                     planner_auditor.record(PlannerAuditRecord(
                                         request_id=request_id,
                                         query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
                                         retrieved_tools=[s.name for s in planner_specs],
                                         locked_tool=candidate_tool_name,
                                         initial_raw_response=initial_raw,
@@ -735,7 +729,7 @@ class SemanticPlanner:
                             planner_auditor.record(PlannerAuditRecord(
                                 request_id=request_id,
                                 query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                                model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                                model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
                                 retrieved_tools=[s.name for s in planner_specs],
                                 locked_tool=candidate_tool_name,
                                 initial_raw_response=initial_raw,
@@ -794,7 +788,7 @@ class SemanticPlanner:
                     planner_auditor.record(PlannerAuditRecord(
                         request_id=request_id,
                         query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
                         retrieved_tools=[s.name for s in planner_specs],
                         locked_tool=candidate_tool_name,
                         initial_raw_response=initial_raw,
@@ -826,7 +820,7 @@ class SemanticPlanner:
                     planner_auditor.record(PlannerAuditRecord(
                         request_id=request_id,
                         query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+                        model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
                         retrieved_tools=[s.name for s in planner_specs],
                         locked_tool=candidate_tool_name,
                         initial_raw_response=initial_raw,
@@ -899,7 +893,16 @@ class SemanticPlanner:
                         )
 
             except Exception as e:
-                logger.error(f"OLLAMA_SEMANTIC_PLANNER_EXCEPTION | Attempt #{attempt}: {e}")
+                logger.error(f"OLLAMA_SEMANTIC_PLANNER_EXCEPTION | Attempt #{attempt}: {sanitize_for_trace(str(e), max_len=240)}")
+                trace_event(
+                    "planner.error",
+                    req_id=request_id,
+                    level=logging.ERROR,
+                    attempt=attempt,
+                    exc=type(e).__name__,
+                    origin=resolve_origin(e),
+                    msg=str(e),
+                )
                 last_error_reason = str(e)
                 validation_failures.append(last_error_reason)
                 previous_candidate = parsed if 'parsed' in locals() and parsed else {"raw": raw_content if 'raw_content' in locals() else ""}
@@ -908,7 +911,7 @@ class SemanticPlanner:
         planner_auditor.record(PlannerAuditRecord(
             request_id=request_id,
             query_fingerprint=PlannerAuditorCls.fingerprint_query(query_raw),
-            model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct"),
+            model_name=planner_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
             retrieved_tools=[s.name for s in planner_specs],
             locked_tool=candidate_tool_name,
             initial_raw_response=initial_raw,
@@ -918,7 +921,15 @@ class SemanticPlanner:
             final_decision="failed",
             stage_latencies_ms={"planning_ms": round((time.time() - t_start) * 1000, 2)},
         ))
-        logger.error(f"SEMANTIC_PLANNER_EXHAUSTED_RETRIES | Query: '{query_raw}' | Last Reason: {last_error_reason}")
+        safe_exhausted_query = sanitize_for_trace(query_raw, max_len=160)
+        logger.error(f"SEMANTIC_PLANNER_EXHAUSTED_RETRIES | Query: '{safe_exhausted_query}' | Last Reason: {last_error_reason}")
+        trace_event(
+            "planner.exhausted",
+            req_id=request_id,
+            level=logging.ERROR,
+            reason=last_error_reason,
+            query=safe_exhausted_query,
+        )
         if last_error_reason in ["OLLAMA_UNAVAILABLE", "OLLAMA_MODEL_NOT_FOUND", "OLLAMA_TIMEOUT", "INTENT_PLANNER_UNAVAILABLE"]:
             return {
                 "error_code": "INTENT_PLANNER_UNAVAILABLE",

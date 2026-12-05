@@ -59,11 +59,9 @@ def clean_system_state():
     """Ensure clean registry, task orchestrator, and evidence state before and after each test."""
     workspace_registry.clear()
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
     yield
     workspace_registry.clear()
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
 
 
 # =============================================================================

@@ -131,12 +131,98 @@ def test_tool_requires_matching_capability_type(tmp_path):
 
 
 @pytest.mark.parametrize("command", ["python script.py", "python -m pytest", "pytest", "npm test", "git status"])
-def test_autonomous_commands_still_require_approval(tmp_path, command):
+def test_autonomous_safe_commands_run_without_approval(tmp_path, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    decision = enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert decision.allowed is True
+
+
+@pytest.mark.parametrize("policy", [AgentPolicy.REVIEW, AgentPolicy.AUTO_EDIT])
+@pytest.mark.parametrize("command", ["python script.py", "git status"])
+def test_non_autonomous_commands_still_require_approval(tmp_path, policy, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(policy)
+    with pytest.raises(PermissionDeniedError) as denied:
+        enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert denied.value.code == "APPROVAL_REQUIRED"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["shutdown /s", "format D:", "diskpart", "reg add HKLM\\x", "taskkill /IM foo.exe", "sc stop foo", "bcdedit /set safe boot"],
+)
+def test_autonomous_system_level_commands_still_require_approval(tmp_path, command):
     workspace_registry.authorize_workspace(str(tmp_path))
     workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
     with pytest.raises(PermissionDeniedError) as denied:
         enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
     assert denied.value.code == "APPROVAL_REQUIRED"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c \"import os; os.system('shutdown /s /t 0')\"",
+        "python -c \"import subprocess; subprocess.run(['format', 'D:'])\"",
+        "py -c \"import shutil; shutil.rmtree('C:/Users')\"",
+        "powershell -Command \"Remove-Item -Recurse -Force C:\\\\Temp\"",
+        "pwsh -EncodedCommand ZQBjAGgAbwA=",
+        "cmd /c shutdown /s",
+        "bash -c \"rm -rf /\"",
+        "echo hi && shutdown /s /t 0",
+        "sudo shutdown now",
+        "FOO=1 python -c \"import os; os.remove('x')\"",
+    ],
+)
+def test_autonomous_interpreter_and_chained_system_commands_require_approval(tmp_path, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    with pytest.raises(PermissionDeniedError) as denied:
+        enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert denied.value.code == "APPROVAL_REQUIRED"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c \"print('hello')\"",
+        "python -c \"import sys; print(sys.version_info)\"",
+        "node -e \"console.log(1 + 1)\"",
+    ],
+)
+def test_autonomous_benign_interpreter_payloads_run_without_approval(tmp_path, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    decision = enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert decision.allowed is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "type .env",
+        "cat .env_token",
+        "cat C:\\Users\\me\\.ssh\\id_rsa",
+        "powershell -Command \"Get-Content .env\"",
+        "python -c \"print(open('.env').read())\"",
+    ],
+)
+def test_commands_referencing_explicitly_denied_paths_are_denied(tmp_path, command):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
+    with pytest.raises(PermissionDeniedError) as denied:
+        enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command=command)
+    assert denied.value.code == "EXPLICITLY_DENIED"
+
+
+@pytest.mark.parametrize("policy", [AgentPolicy.REVIEW, AgentPolicy.AUTO_EDIT, AgentPolicy.AUTONOMOUS])
+def test_denied_path_scan_overrides_every_policy(tmp_path, policy):
+    workspace_registry.authorize_workspace(str(tmp_path))
+    workspace_registry.set_policy(policy)
+    with pytest.raises(PermissionDeniedError) as denied:
+        enforce_operation_permission(AgentAction.EXECUTE_COMMAND, command="type .env", approval_token="any")
+    assert denied.value.code == "EXPLICITLY_DENIED"
 
 
 def test_command_rejects_out_of_scope_cwd_before_approval(tmp_path):
@@ -257,3 +343,41 @@ def test_token_allows_remote_client_and_bind(monkeypatch):
     request.scope["headers"] = [(b"authorization", b"Bearer secret-token")]
     assert verify_token(request) is True
     assert validate_bind_host("0.0.0.0") == "0.0.0.0"
+
+
+def test_full_access_allows_outside_paths_but_keeps_explicit_denies(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    workspace_registry.authorize_workspace(str(ws))
+
+    with pytest.raises(PermissionDeniedError):
+        enforce_operation_permission(AgentAction.READ, target_path=str(outside / "note.txt"))
+
+    workspace_registry.set_full_access(True)
+    try:
+        decision = enforce_operation_permission(AgentAction.READ, target_path=str(outside / "note.txt"))
+        assert decision.allowed is True
+
+        created = tools.create_file(
+            path=str(outside / "note.txt"),
+            content="hello",
+            workspace_path=str(ws),
+        )
+        assert created.success is True
+        assert (outside / "note.txt").read_text(encoding="utf-8") == "hello"
+
+        with pytest.raises(PermissionDeniedError) as denied:
+            enforce_operation_permission(AgentAction.READ, target_path=str(outside / ".env"))
+        assert denied.value.code == "EXPLICITLY_DENIED"
+    finally:
+        workspace_registry.set_full_access(False)
+
+
+def test_full_access_state_defaults_off_and_clear_resets_it():
+    assert workspace_registry.get_full_access() is False
+    workspace_registry.set_full_access(True)
+    assert workspace_registry.get_full_access() is True
+    workspace_registry.clear()
+    assert workspace_registry.get_full_access() is False

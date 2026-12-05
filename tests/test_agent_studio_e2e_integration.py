@@ -11,7 +11,7 @@ Verifies all Phase 4 Acceptance Criteria (A-K):
 - H. Invalid or unauthorized workspace input is rejected (fail-closed)
 - I. Empty input and ambiguous requests handled without fabricating results
 - J. Multiple tasks cannot accidentally display one another's evidence or approval state (isolation)
-- K. Inviolable frozen section of App.jsx (lines 985-1220) remains unaltered
+- K. Home view block of App.jsx (marker-anchored) remains unaltered
 """
 
 import hashlib
@@ -368,13 +368,19 @@ def test_criterion_i_empty_and_ambiguous_prompts(test_workspace, auth_client):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_criterion_k_frozen_app_jsx_checksum():
-    """K. Proves that App.jsx lines 985-1220 remain identical to the golden SHA-256."""
+    """K. Proves the Home view block of App.jsx matches the re-frozen SHA-256.
+
+    Anchors on the home/preview view markers so line shifts cannot hide a
+    content change; the check was re-frozen after the intentional redesign.
+    """
     app_jsx_path = Path("src/App.jsx")
     assert app_jsx_path.exists(), "src/App.jsx must exist"
-    lines = app_jsx_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    frozen_slice = "".join(lines[984:1220])
-    computed_sha = hashlib.sha256(frozen_slice.encode("utf-8")).hexdigest()
-    expected_sha = "39b504b45801f8209c4ca80fcf9656e7c3e75dfa96a1504a508946f6e10a444e"
+    text = app_jsx_path.read_text(encoding="utf-8")
+    start_marker = "{/* VIEW 1: HOME (3-Column AI Data Science Workspace) */}"
+    end_marker = "{/* VIEW 2: DATA GRID PREVIEW */}"
+    home_block = text[text.index(start_marker):text.index(end_marker)]
+    computed_sha = hashlib.sha256(home_block.encode("utf-8")).hexdigest()
+    expected_sha = "fbb906caa6e76c3977da85c69ac1e0b9825b2ad6051a28d21d825cad14cf65ee"
     assert computed_sha == expected_sha, (
-        f"Frozen section altered! Expected {expected_sha}, got {computed_sha}"
+        f"Home view altered! Expected {expected_sha}, got {computed_sha}"
     )

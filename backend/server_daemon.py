@@ -135,11 +135,20 @@ class ServerDaemon:
 
     def create_uvicorn_server(self) -> uvicorn.Server:
         """Create and configure the uvicorn Server instance."""
+        from backend.main import validate_bind_host
+
+        validated_host = validate_bind_host(self.config.host)
+        if self.config.workers > 1:
+            raise RuntimeError(
+                "Multi-worker execution (workers > 1) is disabled while shared registries, "
+                "locks, and in-memory state are single-process; configure workers=1."
+            )
+
         uvicorn_config = uvicorn.Config(
             "backend.main:app",
-            host=self.config.host,
+            host=validated_host,
             port=self.config.port,
-            workers=self.config.workers,
+            workers=1,
             log_level=self.config.log_level,
         )
         return uvicorn.Server(config=uvicorn_config)

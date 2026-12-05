@@ -31,9 +31,14 @@
     "dist": "npm run build && npm run backend:build && electron-builder --win"
   },
   "dependencies": {
+    "@tanstack/react-virtual": "^3.14.32",
+    "echarts": "^6.1.0",
+    "katex": "^0.19.1",
     "lucide-react": "^1.25.0",
+    "mermaid": "^12.4.1",
     "react": "^19.2.7",
-    "react-dom": "^19.2.7"
+    "react-dom": "^19.2.7",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@oxlint/binding-win32-x64-msvc": "^1.71.0",
@@ -59,7 +64,6 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "models/**/*",
       "requirements.txt"
     ],
     "extraResources": [
@@ -78,6 +82,12 @@
       "target": [
         {
           "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
           "arch": [
             "x64"
           ]

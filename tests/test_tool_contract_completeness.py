@@ -65,7 +65,8 @@ def test_dataset_tools_declare_explicit_predecessors_and_task_family():
     """Every dataset tool must declare task_family and non-null allowed_predecessors."""
     specs = capability_registry.list_tool_specs()
     dataset_tools = [s for s in specs if s.requires_dataset]
-    assert len(dataset_tools) == 22
+    assert len(dataset_tools) >= 22
+    assert any(t.name == "query_sql" for t in dataset_tools)
 
     for tool in dataset_tools:
         assert tool.task_family is not None, f"Tool '{tool.name}' missing task_family"

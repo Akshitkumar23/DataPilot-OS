@@ -2,6 +2,15 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
+function opaqueArtifactRef(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  const grantId = typeof source.grant_id === 'string' ? source.grant_id : '';
+  const fileToken = typeof source.file_token === 'string' ? source.file_token : '';
+  if (grantId && !fileToken) return { grant_id: grantId };
+  if (fileToken && !grantId) return { file_token: fileToken };
+  return {};
+}
+
 // Get synchronous API token on preload initialization
 let initialApiToken = '';
 let initialApiBaseUrl = '';
@@ -59,8 +68,17 @@ const electronAPI = {
   // Native directory open dialog for workspace agent
   openDirectoryDialog: (options) => ipcRenderer.invoke('dialog:openDirectory', options),
 
-  // Native desktop screen capture
-  captureScreen: (options) => ipcRenderer.invoke('screen:capture', options),
+  // Exact one-use target-window capture; no whole-screen fallback.
+  captureTargetWindow: (grant) => ipcRenderer.invoke('screen:captureTarget', { grant }),
+  captureScreen: (options) => ipcRenderer.invoke('screen:captureTarget', options),
+
+  // Native artifact access accepts opaque capabilities only; paths never cross this bridge.
+  openArtifact: (ref) => ipcRenderer.invoke('artifact:open', opaqueArtifactRef(ref)),
+  revealArtifact: (ref) => ipcRenderer.invoke('artifact:reveal', opaqueArtifactRef(ref)),
+  saveArtifactCopy: (ref, suggestedName) => ipcRenderer.invoke('artifact:saveCopy', {
+    ...opaqueArtifactRef(ref),
+    suggested_name: typeof suggestedName === 'string' ? suggestedName : '',
+  }),
 
   // Open external links safely in default browser
   openExternal: (url) => ipcRenderer.send('open-external', url),

@@ -12,7 +12,7 @@ import os
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent.audit import agent_audit
 from backend.agent.permissions import (
@@ -25,6 +25,13 @@ from backend.agent.planner import PlannerError, WorkspaceTaskPlan, generate_task
 from backend.agent.orchestrator import task_orchestrator
 from backend.agent.security import SecurityContainmentError
 from backend.agent import tools
+from backend.agent.execution_context import (
+    ExternalToolSource,
+    consume_pending_tool_approval,
+    issue_pending_tool_approval,
+    make_execution_context,
+)
+from backend.agent.registry import agent_tool_registry
 from backend.core.error_contract import create_error_envelope
 from backend.persistence.investigation_store import InvestigationStore, InvestigationStoreError, VersionConflict
 
@@ -56,7 +63,8 @@ class RevokeWorkspaceRequest(BaseModel):
 
 
 class PolicyRequest(BaseModel):
-    policy: str = Field(..., description="Policy mode: review | auto_edit | autonomous")
+    policy: Optional[str] = Field(None, description="Policy mode: review | auto_edit | autonomous")
+    full_access: Optional[bool] = Field(None, description="Whole-laptop access toggle")
 
 
 class PlanTaskRequest(BaseModel):
@@ -82,8 +90,11 @@ class StepRejectRequest(BaseModel):
 
 
 class ToolInvokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     tool_name: str = Field(..., description="Name of the tool to invoke")
     arguments: Dict[str, Any] = Field(default_factory=dict, description="Tool arguments")
+    approval_token: Optional[str] = Field(default=None, description="One-use approval token bound by the backend")
+    request_id: Optional[str] = Field(default=None, description="Optional request correlation ID")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -97,6 +108,7 @@ def get_workspaces():
         "authorized_workspaces": workspace_registry.get_authorized_workspaces(),
         "active_workspace": workspace_registry.get_active_workspace(),
         "policy": workspace_registry.get_policy().value,
+        "full_access": workspace_registry.get_full_access(),
     }
 
 
@@ -105,6 +117,7 @@ def authorize_workspace(req: AuthorizeWorkspaceRequest):
     """Authorizes a local directory for filesystem agent inspection and operations."""
     try:
         canonical = workspace_registry.authorize_workspace(req.path)
+        workspace_registry.save_settings()
         return {
             "success": True,
             "authorized_path": canonical,
@@ -115,7 +128,7 @@ def authorize_workspace(req: AuthorizeWorkspaceRequest):
         envelope = create_error_envelope(
             code=sce.code,
             message=sce.message,
-            required_action="Select a valid existing folder that is not an entire root drive.",
+            required_action="Select a valid existing folder to authorize.",
             stage="authorization",
         )
         return JSONResponse(status_code=400, content=envelope.to_dict())
@@ -128,6 +141,7 @@ def authorize_workspace(req: AuthorizeWorkspaceRequest):
 def revoke_workspace(req: RevokeWorkspaceRequest):
     """Revokes authorization for a directory."""
     revoked = workspace_registry.revoke_workspace(req.path)
+    workspace_registry.save_settings()
     return {
         "success": revoked,
         "revoked_path": req.path,
@@ -138,20 +152,43 @@ def revoke_workspace(req: RevokeWorkspaceRequest):
 
 @router.get("/policy")
 def get_policy():
-    """Gets the active agent permission policy."""
-    return {"policy": workspace_registry.get_policy().value}
+    """Gets the active agent permission policy and whole-laptop access state."""
+    return {
+        "policy": workspace_registry.get_policy().value,
+        "full_access": workspace_registry.get_full_access(),
+        "active_workspace": workspace_registry.get_active_workspace(),
+        "authorized_workspaces": workspace_registry.get_authorized_workspaces(),
+    }
 
 
 @router.post("/policy")
 def set_policy(req: PolicyRequest):
-    """Sets the active agent permission policy (review, auto_edit, autonomous)."""
-    try:
-        updated = workspace_registry.set_policy(req.policy)
-        return {"success": True, "policy": updated.value}
-    except Exception as exc:
+    """Updates the permission policy and/or whole-laptop access toggle."""
+    if req.policy is None and req.full_access is None:
         envelope = create_error_envelope(
             code="INVALID_POLICY",
-            message=f"Invalid policy '{req.policy}'. Valid policies: review, auto_edit, autonomous.",
+            message="Provide 'policy' and/or 'full_access'.",
+            required_action="Specify one of 'review', 'auto_edit', or 'autonomous', and/or 'full_access'.",
+            stage="policy",
+        )
+        return JSONResponse(status_code=400, content=envelope.to_dict())
+    try:
+        workspace_registry.update_access_state(
+            policy=req.policy,
+            full_access=req.full_access,
+        )
+        workspace_registry.save_settings()
+        return {
+            "success": True,
+            "policy": workspace_registry.get_policy().value,
+            "full_access": workspace_registry.get_full_access(),
+            "active_workspace": workspace_registry.get_active_workspace(),
+        }
+    except Exception as exc:
+        workspace_registry.save_settings()
+        envelope = create_error_envelope(
+            code="INVALID_POLICY",
+            message=f"Invalid policy update: {exc}. Valid policies: review, auto_edit, autonomous.",
             required_action="Specify one of 'review', 'auto_edit', or 'autonomous'.",
             stage="policy",
         )
@@ -346,7 +383,7 @@ def cancel_task(task_id: str):
 
 @router.post("/tasks/{task_id}/rollback")
 def rollback_task(task_id: str):
-    """Rolls back filesystem changes made during this task using captured file backups."""
+    """Roll back verified durable effects for this task."""
     success = task_orchestrator.rollback_task(task_id)
     return {"success": success, "task_id": task_id}
 
@@ -361,8 +398,64 @@ def invoke_tool(req: ToolInvokeRequest):
     name = req.tool_name.strip()
     args = req.arguments
 
-    res = task_orchestrator._dispatch_tool(name, args, task_id="direct_invoke")
+    task_id = "direct_invoke"
+    session_id = req.request_id or ""
+    if req.approval_token:
+        validation = consume_pending_tool_approval(
+            req.approval_token,
+            name,
+            args,
+            task_id,
+            session_id=session_id,
+        )
+        if not validation.ok:
+            return {
+                "ok": False,
+                "status": "APPROVAL_INVALID",
+                "code": validation.code,
+                "message": validation.message,
+            }
+        workspace_registry.register_approval_token(req.approval_token)
+    execution_context = make_execution_context(
+        ExternalToolSource.DIRECT_API,
+        task_id,
+        request_id=req.request_id or "",
+        session_id=session_id,
+        approval_token=req.approval_token,
+    )
+    res = agent_tool_registry.dispatch(name, args, task_id=task_id, execution_context=execution_context)
     if not res.success:
+        if res.error_code == "APPROVAL_REQUIRED":
+            tool = agent_tool_registry.get(name)
+            side_effect = "read_only" if tool and tool.category.value in {"READ_ONLY", "VERIFICATION"} else "mutating"
+            approval = issue_pending_tool_approval(
+                name,
+                args,
+                task_id,
+                session_id=session_id,
+            )
+            return {
+                "ok": False,
+                "status": "AWAITING_APPROVAL",
+                "code": "APPROVAL_REQUIRED",
+                "message": res.error or "This exact tool call requires approval.",
+                "approval_id": approval.token,
+                "approval_token": approval.token,
+                "proposed_tool_calls": [{
+                    "id": req.request_id or "direct-tool-call",
+                    "name": name,
+                    "arguments": args,
+                    "side_effect_level": side_effect,
+                    "destructive": bool(tool and tool.category.value == "DESTRUCTIVE"),
+                    "policy": workspace_registry.get_policy().value,
+                }],
+                "approval_required": {
+                    **res.metadata,
+                    "approval_id": approval.token,
+                    "approval_token": approval.token,
+                    "expires_at": approval.expires_at,
+                },
+            }
         status_code = 403 if res.error_code in ("PATH_NOT_AUTHORIZED", "APPROVAL_REQUIRED", "EXPLICITLY_DENIED") else 400
         envelope = create_error_envelope(
             code=res.error_code or "TOOL_ERROR",

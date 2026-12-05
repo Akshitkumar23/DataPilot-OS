@@ -95,17 +95,27 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
   if (!isOpen) return null;
 
   // Formatting helpers safe against null receiptData
-  const inputHash = receiptData?.input_fingerprint?.sha256_hash || receiptData?.input_fingerprint?.sha256 || 'N/A';
+  // Accept both receipt schemas (legacy dataset receipts and canonical ExecutionReceipt).
+  const inputFingerprint = receiptData?.input_fingerprint
+    || (Array.isArray(receiptData?.inputs) ? receiptData.inputs[0] : null);
+  const modelRecord = receiptData?.model_record || receiptData?.model_tracking || null;
+  const verificationChecks = receiptData?.checks || receiptData?.verification_checks || null;
+  const timestampUtc = receiptData?.timestamp_utc || receiptData?.timestamp || null;
+
+  const inputHash = inputFingerprint?.sha256_hash || inputFingerprint?.sha256 || 'N/A';
   const astHash = receiptData?.code_record?.ast_hash || receiptData?.code_ast?.ast_hash || 'N/A';
-  const modelId = receiptData?.model_record?.model_id || 'embedded_engine';
-  const provider = receiptData?.model_record?.provider || 'local';
-  const promptHash = receiptData?.model_record?.prompt_hash || 'N/A';
-  const outputArtifact = (receiptData?.output_artifacts && receiptData.output_artifacts[0]) || receiptData?.output_fingerprint || {};
+  const modelId = modelRecord?.model_id || 'embedded_engine';
+  const provider = modelRecord?.provider || 'local';
+  const promptHash = modelRecord?.prompt_hash || 'N/A';
+  const outputArtifact = (receiptData?.output_artifacts && receiptData.output_artifacts[0])
+    || receiptData?.output_fingerprint
+    || (Array.isArray(receiptData?.outputs) ? receiptData.outputs[0] : null)
+    || {};
   const outputHash = outputArtifact.sha256_hash || outputArtifact.sha256 || 'N/A';
 
-  const besselChecked = receiptData?.checks?.bessel_ddof_checked ?? receiptData?.statistical_checks?.bessel_verified ?? true;
-  const leakGuardChecked = receiptData?.checks?.leak_guard_validated ?? receiptData?.statistical_checks?.leak_guard_validated ?? true;
-  const tukeyChecked = receiptData?.checks?.tukey_fences_applied ?? receiptData?.statistical_checks?.tukey_fences_applied ?? true;
+  const besselChecked = verificationChecks?.bessel_ddof_checked ?? receiptData?.statistical_checks?.bessel_verified ?? true;
+  const leakGuardChecked = verificationChecks?.leak_guard_validated ?? receiptData?.statistical_checks?.leak_guard_validated ?? true;
+  const tukeyChecked = verificationChecks?.tukey_fences_applied ?? receiptData?.statistical_checks?.tukey_fences_applied ?? true;
 
   const isValid = Boolean(verificationResult && verificationResult.valid === true && !verificationResult.tampered);
 
@@ -153,7 +163,7 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
       <h1>DataPilot Cryptographic Execution Receipt</h1>
       <span class="badge valid">HMAC-SHA256 SIGNATURE VALID</span>
     </div>
-    <p style="color:#94a3b8; font-size:13px; margin:4px 0 20px 0;">Receipt ID: <strong>${receiptData.receipt_id}</strong> • UTC: ${receiptData.timestamp_utc}</p>
+    <p style="color:#94a3b8; font-size:13px; margin:4px 0 20px 0;">Receipt ID: <strong>${receiptData.receipt_id}</strong> • UTC: ${timestampUtc}</p>
     <div class="grid">
       <div class="box">
         <strong style="font-size:12px; color:#64748b;">INPUT DATASET SHA-256</strong>
@@ -380,10 +390,10 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
           }}>
             <div style={{ display: 'flex', gap: 16 }}>
               <span>Capability: <strong style={{ color: '#38bdf8' }}>{receiptData.capability}</strong></span>
-              <span>Action: <strong style={{ color: '#f8fafc' }}>{receiptData.action}</strong></span>
+              <span>Action: <strong style={{ color: '#f8fafc' }}>{receiptData.action || receiptData.task_name || '—'}</strong></span>
             </div>
             <span style={{ color: '#94a3b8', fontSize: 11 }}>
-              UTC Timestamp: <strong>{receiptData.timestamp_utc ? new Date(receiptData.timestamp_utc).toUTCString() : 'N/A'}</strong>
+              UTC Timestamp: <strong>{timestampUtc ? new Date(timestampUtc).toUTCString() : 'N/A'}</strong>
             </span>
           </div>
 
@@ -407,12 +417,12 @@ export default function ReceiptsModal({ isOpen, receipt, onClose }) {
                   </span>
                 </div>
                 <span style={{ fontSize: 11, color: '#94a3b8' }}>
-                  {receiptData.input_fingerprint?.row_count?.toLocaleString() || 0} rows • {receiptData.input_fingerprint?.column_count || 0} cols
+                  {inputFingerprint?.row_count?.toLocaleString() || 0} rows • {inputFingerprint?.column_count || 0} cols
                 </span>
               </div>
               <div>
                 <span style={{ fontSize: 10, color: '#64748b', display: 'block', marginBottom: 2 }}>DATASET NAME</span>
-                <span style={{ fontSize: 12, color: '#e2e8f0', fontWeight: 600 }}>{receiptData.input_fingerprint?.dataset_name || receiptData.dataset_name || 'dataset'}</span>
+                <span style={{ fontSize: 12, color: '#e2e8f0', fontWeight: 600 }}>{inputFingerprint?.dataset_name || receiptData.dataset_name || 'dataset'}</span>
               </div>
               <div>
                 <span style={{ fontSize: 10, color: '#64748b', display: 'block', marginBottom: 2 }}>SHA-256 DIGEST</span>

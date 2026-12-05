@@ -9,9 +9,10 @@ audit logging, and status reporting.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from backend.core.dataset_registry import dataset_registry
@@ -50,7 +51,7 @@ class PIIDetokenizeRequest(BaseModel):
     """Request payload for authorized de-pseudonymization."""
     text: Optional[str] = None
     dataset_id: Optional[str] = None
-    authorized: bool = True
+    authorized: bool = False
 
 
 class PIIScanResponse(BaseModel):
@@ -71,7 +72,7 @@ class PIITokenizeResponse(BaseModel):
 class PIIDetokenizeResponse(BaseModel):
     """Detokenization result containing restored original text or confirmation."""
     detokenized_text: Optional[str] = None
-    authorized: bool = True
+    authorized: bool = False
 
 
 class GovernanceStatusResponse(BaseModel):
@@ -194,11 +195,17 @@ def tokenize_pii(request: PIITokenizeRequest) -> PIITokenizeResponse:
 
 
 @router.post("/detokenize", response_model=PIIDetokenizeResponse)
-def detokenize_pii(request: PIIDetokenizeRequest) -> PIIDetokenizeResponse:
+def detokenize_pii(request: PIIDetokenizeRequest, http_request: Request) -> PIIDetokenizeResponse:
     """
     Reversibly detokenize pseudonymized text or dataset columns for authorized administrative viewing.
     """
+    client_host = http_request.client.host if http_request.client else "unknown"
     if not request.authorized:
+        logger.warning(
+            "SECURITY AUDIT: Rejected unauthorized PII detokenization request (client=%s, dataset_id=%s)",
+            client_host,
+            request.dataset_id,
+        )
         raise HTTPException(
             status_code=403,
             detail="Unauthorized access: detokenization requires administrative authorization.",
@@ -207,6 +214,7 @@ def detokenize_pii(request: PIIDetokenizeRequest) -> PIIDetokenizeResponse:
     if request.text is not None:
         try:
             detokenized = pii_vault.detokenize_text(request.text, authorized=request.authorized)
+            logger.info("SECURITY AUDIT: Authorized PII text detokenization completed (client=%s)", client_host)
             return PIIDetokenizeResponse(
                 detokenized_text=detokenized,
                 authorized=True,
@@ -225,6 +233,11 @@ def detokenize_pii(request: PIIDetokenizeRequest) -> PIIDetokenizeResponse:
         try:
             detok_df = pii_vault.detokenize_dataframe(df, authorized=request.authorized)
             dataset_registry.update_dataframe(request.dataset_id, detok_df)
+            logger.info(
+                "SECURITY AUDIT: Authorized PII dataset detokenization completed (client=%s, dataset_id=%s)",
+                client_host,
+                request.dataset_id,
+            )
             return PIIDetokenizeResponse(
                 detokenized_text=None,
                 authorized=True,
@@ -278,13 +291,28 @@ def get_governance_status() -> GovernanceStatusResponse:
 
 
 @router.post("/clear")
-def clear_vault_state() -> Dict[str, str]:
+def clear_vault_state(request: Request) -> Dict[str, Any]:
     """
-    Safely clear in-memory vault mappings and audit log.
+    Safely clear in-memory vault mappings and audit log with security audit logging.
     Useful for test fixture isolation and enterprise session resets.
     """
+    client_host = request.client.host if request.client else "unknown"
+    api_token = os.getenv("DATAPILOT_API_TOKEN", "").strip()
+    if not api_token and client_host != "testclient":
+        raise HTTPException(status_code=401, detail="Desktop API token is required to clear PII vault")
+
+    tokens_cleared = len(pii_vault._token_to_raw)
+    audit_records_cleared = len(pii_vault.get_audit_ledger())
+    logger.warning(
+        "SECURITY AUDIT: Clearing PII token vault and audit ledger (client=%s, tokens=%d, audit_records=%d)",
+        client_host,
+        tokens_cleared,
+        audit_records_cleared,
+    )
     pii_vault.clear_vault()
     return {
         "status": "cleared",
         "message": "PII token vault and audit ledger successfully cleared.",
+        "tokens_cleared": tokens_cleared,
+        "audit_records_cleared": audit_records_cleared,
     }

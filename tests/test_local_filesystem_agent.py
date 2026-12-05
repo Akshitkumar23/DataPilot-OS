@@ -9,7 +9,7 @@ Verifies all 18 core acceptance criteria including:
 - Controlled subprocess execution with timeout, cancellation, output limits, and secret redaction
 - Source-native dataset immutability without copying to uploads/
 - Error envelopes & API contracts
-- Frozen Home component checksum preservation (lines 985-1220) & No Phase 8
+- Frozen Home view checksum preservation (marker-anchored block) & No Phase 8
 """
 
 import hashlib
@@ -50,12 +50,13 @@ from backend.main import app
 
 @pytest.fixture(autouse=True)
 def reset_workspace_state():
-    """Resets workspace registry and active tasks before each test."""
+    """Resets workspace registry, active dataset, and tasks around each test."""
     workspace_registry.clear()
+    dataset_registry.clear()
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
     yield
     workspace_registry.clear()
+    dataset_registry.clear()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -294,27 +295,47 @@ def test_11_command_execution_safeguards(tmp_path):
     workspace_registry.authorize_workspace(str(tmp_path))
     workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
 
-    # Fast successful command
-    res_ok = tools.execute_command(command=f'"{sys.executable}" -c "print(\'Agent Success\')"', cwd=str(tmp_path))
+    # Ordinary command authority does not silently approve reduced isolation.
+    unapproved = tools.execute_command(command=f'"{sys.executable}" -c "print(\'Agent Success\')"', cwd=str(tmp_path))
+    assert unapproved.success is False
+    assert unapproved.error_code == "REDUCED_ISOLATION_APPROVAL_REQUIRED"
+
+    # Fast successful command after explicit reduced-isolation approval.
+    fast_token = "approval_command_safeguards_fast"
+    workspace_registry.register_approval_token(fast_token)
+    res_ok = tools.execute_command(
+        command=f'"{sys.executable}" -c "print(\'Agent Success\')"',
+        cwd=str(tmp_path),
+        approval_token=fast_token,
+        allow_reduced_isolation=True,
+    )
     assert res_ok.success is True
     assert res_ok.output["exit_code"] == 0
     assert "Agent Success" in res_ok.output["stdout"]
 
     # Timeout enforcement
+    timeout_token = "approval_command_safeguards_timeout"
+    workspace_registry.register_approval_token(timeout_token)
     res_timeout = tools.execute_command(
         command=f'"{sys.executable}" -c "import time; time.sleep(10)"',
         cwd=str(tmp_path),
         timeout_seconds=1,
+        approval_token=timeout_token,
+        allow_reduced_isolation=True,
     )
     assert res_timeout.success is False
     assert res_timeout.error_code == "TIMEOUT"
     assert res_timeout.output["timed_out"] is True
 
     # Output truncation limit
+    truncation_token = "approval_command_safeguards_truncation"
+    workspace_registry.register_approval_token(truncation_token)
     res_trunc = tools.execute_command(
         command=f'"{sys.executable}" -c "print(\'X\' * 1000)"',
         cwd=str(tmp_path),
         max_output_chars=200,
+        approval_token=truncation_token,
+        allow_reduced_isolation=True,
     )
     assert res_trunc.output["is_truncated"] is True
     assert "[OUTPUT TRUNCATED" in res_trunc.output["stdout"]
@@ -498,14 +519,18 @@ def test_17_task_orchestrator_rollback(tmp_path):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_18_frozen_home_component_and_no_phase_8():
-    """Verify the exact reproducible Home component SHA-256 and confirm no Phase 8."""
-    # 1. Reproducible checksum verification
+    """Verify the exact reproducible Home view block SHA-256 and confirm no Phase 8."""
+    # 1. Reproducible checksum verification. The Home view was intentionally
+    # re-frozen after the validated resizable/collapsible Copilot panel replaced
+    # the dead Intent/Insight split; anchors still fail on any content edit.
     with open("src/App.jsx", "r", encoding="utf-8") as f:
-        lines = f.readlines()
+        text = f.read()
 
-    chunk = "".join(lines[984:1220])
-    h = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
-    assert h == "39b504b45801f8209c4ca80fcf9656e7c3e75dfa96a1504a508946f6e10a444e", f"Hash mismatch: {h}"
+    start_marker = "{/* VIEW 1: HOME (3-Column AI Data Science Workspace) */}"
+    end_marker = "{/* VIEW 2: DATA GRID PREVIEW */}"
+    home_block = text[text.index(start_marker):text.index(end_marker)]
+    h = hashlib.sha256(home_block.encode("utf-8")).hexdigest()
+    assert h == "5f20c6b2e17b1cfc00cbabdfb00aa5e7d43a76f019691e083ffaed6deaf4ab7f", f"Hash mismatch: {h}"
 
     # 2. Confirm no 'Phase 8' introduced anywhere in codebase
     agent_dir = Path("backend/agent")

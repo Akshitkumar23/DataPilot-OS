@@ -172,7 +172,7 @@ class TestHardwareFingerprintGenerator:
     def test_hardware_identity_error_raised_when_unrecoverable(self, tmp_path):
         """Verify HardwareIdentityError is raised when hardware commands fail and persistent identity cannot be written."""
         with patch.object(HardwareFingerprintGenerator, "_harvest_windows_registry", return_value=None), \
-             patch("subprocess.run", side_effect=RuntimeError("Subprocess failed")), \
+             patch("backend.licensing.node_license.run_trusted_helper", side_effect=RuntimeError("Subprocess failed")), \
              patch.object(HardwareFingerprintGenerator, "_get_or_create_persistent_node_identity", side_effect=HardwareIdentityError("Disk full")), \
              patch("platform.node", return_value=""):
             with pytest.raises(HardwareIdentityError):

@@ -1,16 +1,14 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Database, Play, CheckCircle2, AlertCircle, Copy, Download, Eraser,
+  Database, Play, CheckCircle2, Copy, Download, Eraser,
   RefreshCw, Search, Clock, ChevronLeft, ChevronRight, Terminal, Sparkles,
-  Table as TableIcon, History, ArrowUpDown, ChevronDown, Check, X, ShieldAlert
+  Table as TableIcon, History, ArrowUpDown, Check, X, ShieldAlert
 } from 'lucide-react';
 import { API, getAuthHeaders } from '../apiConfig';
 
 export default function SqlStudio({ activeDataset }) {
   // SQL Editor state
   const [sql, setSql] = useState('SELECT * FROM active_dataset LIMIT 25;');
-  const [editorHistory, setEditorHistory] = useState([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
 
   // Execution & Validation state
   const [isRunning, setIsRunning] = useState(false);
@@ -32,14 +30,13 @@ export default function SqlStudio({ activeDataset }) {
 
   // Pagination & Sorting state
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const pageSize = 50;
   const [sortCol, setSortCol] = useState(null);
   const [sortDir, setSortDir] = useState('asc'); // 'asc' | 'desc'
   const [copied, setCopied] = useState(false);
 
   // History state
   const [queryHistory, setQueryHistory] = useState([]);
-  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
 
   // Multi-table catalog state (FW-04)
   const [catalogTables, setCatalogTables] = useState([]);
@@ -82,7 +79,6 @@ export default function SqlStudio({ activeDataset }) {
 
   // 2. Fetch Query History
   const fetchHistory = useCallback(async () => {
-    setIsLoadingHistory(true);
     try {
       const res = await fetch(`${API}/api/sql/history?limit=25`, {
         headers: getAuthHeaders(),
@@ -93,8 +89,6 @@ export default function SqlStudio({ activeDataset }) {
       }
     } catch (err) {
       console.error('Failed to load SQL history:', err);
-    } finally {
-      setIsLoadingHistory(false);
     }
   }, []);
 
@@ -172,66 +166,170 @@ export default function SqlStudio({ activeDataset }) {
 
   // 5. NL to SQL Generation
   const handleNlGenerate = async () => {
-    if (!nlQuery.trim()) return;
+    const prompt = nlQuery.trim();
+    if (!prompt) return;
     setNlLoading(true);
     setNlMessage(null);
 
     try {
       // If query is a multi-table relational join request, route to /api/sql/relational-intent
-      const isRelational = /\b(join|merge|combine|lookup|enrich)\b/i.test(nlQuery.trim());
+      const isRelational = /\b(join|merge|combine|lookup|enrich)\b/i.test(prompt);
       if (isRelational) {
         const relRes = await fetch(`${API}/api/sql/relational-intent`, {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ query: nlQuery.trim() })
+          body: JSON.stringify({ query: prompt }),
         });
+        const relData = await relRes.json().catch(() => ({}));
         if (!relRes.ok) {
-          const errData = await relRes.json().catch(() => ({}));
-          const detail = errData.detail || {};
-          if (detail.error_code === 'OLLAMA_UNAVAILABLE') {
+          const detail = relData.detail || relData;
+          if (detail?.error_code === 'OLLAMA_UNAVAILABLE') {
             setNlMessage({ type: 'error', text: 'Ollama semantic service unavailable. Natural-language relational requests cannot be interpreted until Ollama is available.' });
             return;
           }
-          if (detail.error_code === 'JOIN_REQUIRES_CLARIFICATION' || detail.error_code === 'OLLAMA_SCHEMA_VALIDATION_ERROR') {
+          if (detail?.error_code === 'JOIN_REQUIRES_CLARIFICATION' || detail?.error_code === 'OLLAMA_SCHEMA_VALIDATION_ERROR') {
             setNlMessage({ type: 'warning', text: `Natural-language relational request requires clarification: ${detail.message || 'Please specify join tables and keys.'}` });
             return;
           }
-          setNlMessage({ type: 'error', text: detail.message || 'Relational semantic interpretation failed.' });
+          setNlMessage({ type: 'error', text: relData.message || detail?.message || (typeof relData.detail === 'string' ? relData.detail : null) || 'Relational semantic interpretation failed.' });
           return;
         }
-        const relData = await relRes.json();
-        if (relData.intent?.needs_clarification) {
-          setNlMessage({ type: 'warning', text: `Natural-language relational request requires clarification: ${relData.intent.clarification_reason || 'Please specify the exact join keys.'}` });
+
+        const relIntent = relData.intent;
+        if (!relIntent) {
+          setNlMessage({ type: 'error', text: relData.message || 'Relational semantic interpretation returned no intent.' });
           return;
         }
+        if (relIntent.needs_clarification) {
+          setNlMessage({ type: 'warning', text: `Natural-language relational request requires clarification: ${relIntent.clarification_reason || 'Please specify the exact join keys.'}` });
+          return;
+        }
+        if (relData.sql) {
+          setSql(relData.sql);
+          setNlMessage({ type: 'success', text: 'Relational SQL query generated.' });
+          return;
+        }
+
+        const relations = relIntent.candidate_relations || [];
+        const joinKeys = relIntent.join_keys_explicit || [];
+        const joinType = (relIntent.join_type || 'LEFT').toUpperCase();
+        if (joinKeys.length > 0 && (relations.length >= 2 || (joinKeys[0]?.left_table && joinKeys[0]?.right_table))) {
+          const quoteId = (id) => `"${String(id).replace(/"/g, '""')}"`;
+          const leftTbl = joinKeys[0].left_table || relations[0];
+          const rightTbl = joinKeys[0].right_table || relations[1];
+          const onClause = joinKeys
+            .map((k) => `${quoteId(k.left_table || leftTbl)}.${quoteId(k.left_key)} = ${quoteId(k.right_table || rightTbl)}.${quoteId(k.right_key)}`)
+            .join(' AND ');
+          const cols = [...(relIntent.requested_dimensions || []), ...(relIntent.requested_measures || [])];
+          const selectExpr = cols.length > 0
+            ? cols.map((c) => (c.includes('.') || c.includes('(') ? c : quoteId(c))).join(', ')
+            : '*';
+          setSql(`SELECT ${selectExpr}\nFROM ${quoteId(leftTbl)}\n${joinType} JOIN ${quoteId(rightTbl)} ON ${onClause};`);
+          setNlMessage({ type: 'success', text: `Relational ${joinType} JOIN SQL generated for ${leftTbl} & ${rightTbl}.` });
+          return;
+        }
+
+        setNlMessage({
+          type: 'warning',
+          text: relIntent.clarification_reason || `Relational intent parsed (${joinType} join across ${relations.join(', ') || 'tables'}). Please specify explicit join keys (e.g. a.id = b.id) to compile SQL.`
+        });
+        return;
       }
 
-      // Send intent generation request to semantic planner / SQL compiler
-      const res = await fetch(`${API}/api/intent/plan`, {
+      if (!activeDataset?.id) {
+        setNlMessage({ type: 'warning', text: 'Please load an active dataset first to generate schema-grounded SQL.' });
+        return;
+      }
+
+      const res = await fetch(`${API}/api/chat`, {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          prompt: nlQuery.trim(),
-          dataset_id: activeDataset?.id || 'active_dataset',
+          query: `Generate a DuckDB SQL query against active_dataset for: ${prompt}`,
+          mode: 'act',
+          dataset_id: activeDataset.id,
+          context: {
+            active_module: 'sql',
+            dataset_id: activeDataset.id,
+            dataset_name: activeDataset.name,
+          },
         }),
       });
 
+      const payload = await res.json().catch(() => ({}));
       if (res.ok) {
-        const plan = await res.json();
-        // Check if plan returned a sql_query command or query
-        const sqlCmd = plan.commands?.find(c => c.tool === 'sql_query') || plan.commands?.[0];
-        if (sqlCmd && (sqlCmd.arguments?.query || sqlCmd.arguments?.sql)) {
-          const generatedSql = sqlCmd.arguments.query || sqlCmd.arguments.sql;
+        const resultData = payload.result?.data || {};
+        const plan = payload.plan || {};
+        const sqlCmd = plan.commands?.find((c) => c.tool === 'sql_query' || c.arguments?.sql || c.arguments?.query);
+        let generatedSql =
+          resultData.sql ||
+          payload.result?.sql ||
+          payload.sql ||
+          plan.sql_query ||
+          plan.arguments?.query ||
+          plan.arguments?.sql ||
+          sqlCmd?.arguments?.query ||
+          sqlCmd?.arguments?.sql ||
+          null;
+
+        if (!generatedSql && typeof payload.result?.code === 'string') {
+          const match = payload.result.code.match(/con\.execute\(\s*(?:'''|"""|'|")([\s\S]*?)(?:'''|"""|'|")\s*\)/);
+          if (match?.[1]) {
+            generatedSql = match[1].trim();
+          }
+        }
+
+        const structuredIntent = plan.sql_intent || sqlCmd?.arguments?.intent || (
+          (Array.isArray(plan.selected_columns) || Array.isArray(plan.aggregations) || Array.isArray(plan.group_by))
+            ? {
+                operation: plan.operation || 'select',
+                selected_columns: plan.selected_columns || [],
+                aggregations: plan.aggregations || [],
+                group_by: plan.group_by || [],
+                filters: plan.filters || [],
+                order_by: plan.order_by || [],
+                limit: plan.limit ?? null,
+              }
+            : null
+        );
+        if (!generatedSql && structuredIntent) {
+          const nlRes = await fetch(`${API}/api/sql/nl-intent`, {
+            method: 'POST',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              dataset_id: activeDataset.id,
+              intent: structuredIntent,
+            }),
+          });
+          const nlData = await nlRes.json().catch(() => ({}));
+          if (nlRes.ok && nlData.sql) {
+            generatedSql = nlData.sql;
+          } else if (!nlRes.ok) {
+            setNlMessage({
+              type: 'error',
+              text: nlData.message || nlData.detail?.message || nlData.detail || 'SQL compilation failed.',
+            });
+            return;
+          }
+        }
+
+        if (generatedSql) {
           setSql(generatedSql);
           setNlMessage({ type: 'success', text: 'SQL query generated from schema.' });
-        } else if (plan.decision === 'clarify' || plan.clarification) {
-          setNlMessage({ type: 'warning', text: plan.clarification || 'Clarification needed.' });
+        } else if (payload.decision === 'clarify' || payload.status === 'NEEDS_CLARIFICATION' || payload.clarification) {
+          setNlMessage({ type: 'warning', text: payload.clarification || payload.error?.message || 'Clarification needed.' });
         } else {
-          setNlMessage({ type: 'error', text: 'Could not resolve query into schema-grounded SQL. Please refine prompt.' });
+          setNlMessage({ type: 'error', text: payload.error?.message || 'Could not resolve query into schema-grounded SQL. Please refine prompt.' });
         }
       } else {
-        const err = await res.json().catch(() => ({}));
-        setNlMessage({ type: 'error', text: err.detail || 'NL-to-SQL planning failed.' });
+        const errMsg =
+          payload.message ||
+          payload.detail?.error?.message ||
+          payload.detail?.message ||
+          (typeof payload.detail === 'string' ? payload.detail : null) ||
+          payload.error?.message ||
+          `NL-to-SQL planning failed (HTTP ${res.status}).`;
+        setNlMessage({ type: 'error', text: errMsg });
       }
     } catch (err) {
       setNlMessage({ type: 'error', text: `NL-to-SQL error: ${err.message}` });
@@ -243,6 +341,7 @@ export default function SqlStudio({ activeDataset }) {
   // 6. Handle CSV Export
   const handleExportCsv = async () => {
     if (!sql.trim()) return;
+    setErrorMessage(null);
     try {
       const res = await fetch(`${API}/api/sql/export?dataset_id=${encodeURIComponent(activeDataset?.id || 'active_dataset')}`, {
         method: 'POST',
@@ -264,9 +363,19 @@ export default function SqlStudio({ activeDataset }) {
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+      } else {
+        const errData = await res.json().catch(() => null);
+        const errMsg =
+          errData?.error_message ||
+          errData?.detail?.message ||
+          (typeof errData?.detail === 'string' ? errData.detail : null) ||
+          errData?.message ||
+          `CSV export failed (HTTP ${res.status}).`;
+        setErrorMessage(errMsg);
       }
     } catch (err) {
-      alert(`Export failed: ${err.message}`);
+      setErrorMessage(`Export failed: ${err.message}`);
     }
   };
 

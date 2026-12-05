@@ -1,7 +1,8 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Home, PlugZap, Eraser, Shuffle, BrainCircuit, BarChart3, LineChart,
-  FolderOpen, Folder, Save, Code2, Database, Table, ChevronUp, ChevronDown
+  FolderOpen, Folder, Save, Code2, Database, Table, ChevronUp, ChevronDown, ShieldCheck
 } from 'lucide-react';
 
 const TABS = [
@@ -35,19 +36,80 @@ export default function Ribbon({
   onToggleCollapse
 }) {
   const [isOpenMenuOpen, setIsOpenMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState({ top: 0, left: 0 });
+  const openButtonRef = useRef(null);
   const openMenuRef = useRef(null);
+  const menuVisible = isOpenMenuOpen && !isCollapsed;
+
+  const computeMenuPosition = useCallback(() => {
+    const btnEl = openButtonRef.current;
+    if (!btnEl) return null;
+    const rect = btnEl.getBoundingClientRect();
+    const menuEl = openMenuRef.current;
+    const menuWidth = menuEl ? menuEl.offsetWidth : 260;
+    const menuHeight = menuEl ? menuEl.offsetHeight : 112;
+    const margin = 8;
+    const gap = 4;
+
+    const maxLeft = Math.max(margin, window.innerWidth - menuWidth - margin);
+    const left = Math.min(Math.max(margin, rect.left), maxLeft);
+
+    let top = rect.bottom + gap;
+    const maxTop = Math.max(margin, window.innerHeight - menuHeight - margin);
+    if (top + menuHeight > window.innerHeight - margin) {
+      const aboveTop = rect.top - gap - menuHeight;
+      top = aboveTop >= margin ? aboveTop : maxTop;
+    }
+
+    return { top, left };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!menuVisible) return;
+    const syncPosition = () => {
+      const nextPos = computeMenuPosition();
+      if (!nextPos) return;
+      setMenuPos((prev) => (prev.top === nextPos.top && prev.left === nextPos.left ? prev : nextPos));
+    };
+    syncPosition();
+    window.addEventListener('resize', syncPosition);
+    window.addEventListener('scroll', syncPosition, true);
+    return () => {
+      window.removeEventListener('resize', syncPosition);
+      window.removeEventListener('scroll', syncPosition, true);
+    };
+  }, [menuVisible, computeMenuPosition]);
 
   useEffect(() => {
+    if (!menuVisible) return;
     const handleClickOutside = (e) => {
-      if (openMenuRef.current && !openMenuRef.current.contains(e.target)) {
+      const clickedButton = openButtonRef.current?.contains(e.target);
+      const clickedMenu = openMenuRef.current?.contains(e.target);
+      if (!clickedButton && !clickedMenu) {
         setIsOpenMenuOpen(false);
       }
     };
-    if (isOpenMenuOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsOpenMenuOpen(false);
+        openButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuVisible]);
+
+  const handleToggleOpenMenu = () => {
+    if (!menuVisible && openButtonRef.current) {
+      const nextPos = computeMenuPosition();
+      if (nextPos) setMenuPos(nextPos);
     }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isOpenMenuOpen]);
+    setIsOpenMenuOpen((prev) => !prev);
+  };
 
   return (
     <div className={`ribbon ${isCollapsed ? 'ribbon--collapsed' : ''}`} style={{
@@ -60,7 +122,7 @@ export default function Ribbon({
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const disabled = tab.id !== 'home' && tab.id !== 'connect' && !datasetLoaded;
-          const isActive = activeModule === tab.id || (tab.id === 'reports' && activeModule === 'report') || (tab.id === 'report' && activeModule === 'reports');
+          const isActive = activeModule === tab.id || (tab.id === 'reports' && activeModule === 'report');
           return (
             <button
               key={tab.id}
@@ -87,10 +149,14 @@ export default function Ribbon({
       <div className="ribbon__actions">
         {!isCollapsed && (
           <>
-            <div style={{ position: 'relative' }} ref={openMenuRef}>
+            <div style={{ position: 'relative' }}>
               <button
+                ref={openButtonRef}
+                type="button"
                 className="btn btn--ghost btn--sm"
-                onClick={() => setIsOpenMenuOpen(prev => !prev)}
+                onClick={handleToggleOpenMenu}
+                aria-haspopup="menu"
+                aria-expanded={menuVisible}
                 title="Open Dataset File or Folder (Ctrl+O)"
                 style={{
                   color: 'var(--accent)',
@@ -98,32 +164,41 @@ export default function Ribbon({
                   display: 'flex',
                   alignItems: 'center',
                   gap: 5,
-                  background: isOpenMenuOpen ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
-                  border: isOpenMenuOpen ? '1px solid rgba(52, 211, 153, 0.4)' : undefined
+                  background: menuVisible ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
+                  border: menuVisible ? '1px solid rgba(52, 211, 153, 0.4)' : undefined
                 }}
               >
                 <FolderOpen size={13} color="var(--accent)" />
                 <span className="ribbon-action-label">Open Data</span>
-                <ChevronDown size={11} style={{ transform: isOpenMenuOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s ease' }} />
+                <ChevronDown size={11} style={{ transform: menuVisible ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s ease' }} />
               </button>
 
-              {isOpenMenuOpen && (
-                <div style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 4px)',
-                  left: 0,
-                  background: '#0d131f',
-                  border: '1px solid #1e293b',
-                  borderRadius: 8,
-                  boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
-                  padding: 5,
-                  minWidth: 260,
-                  zIndex: 100,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 2
-                }}>
+              {menuVisible && typeof document !== 'undefined' && createPortal(
+                <div
+                  ref={openMenuRef}
+                  role="menu"
+                  aria-label="Open Data"
+                  style={{
+                    position: 'fixed',
+                    top: menuPos.top,
+                    left: menuPos.left,
+                    background: '#0d131f',
+                    border: '1px solid #1e293b',
+                    borderRadius: 8,
+                    boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+                    padding: 5,
+                    minWidth: 'min(260px, calc(100vw - 16px))',
+                    maxWidth: 'calc(100vw - 16px)',
+                    zIndex: 9999,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                    WebkitAppRegion: 'no-drag'
+                  }}
+                >
                   <button
+                    type="button"
+                    role="menuitem"
                     onClick={() => { setIsOpenMenuOpen(false); onOpenFile?.(); }}
                     style={{
                       display: 'flex',
@@ -151,6 +226,8 @@ export default function Ribbon({
                   </button>
 
                   <button
+                    type="button"
+                    role="menuitem"
                     onClick={() => { setIsOpenMenuOpen(false); onOpenFolder?.(); }}
                     style={{
                       display: 'flex',
@@ -176,13 +253,23 @@ export default function Ribbon({
                       <div style={{ fontSize: 10, color: '#94a3b8', fontWeight: 400 }}>Auto-detects data file or reconciles folder</div>
                     </div>
                   </button>
-                </div>
+                </div>,
+                document.body
               )}
             </div>
 
             <button className="btn btn--ghost btn--sm" onClick={onOpenDbModal} title="Connect to Database (SQL/Cloud)">
               <Database size={13} />
               <span className="ribbon-action-label">Database</span>
+            </button>
+
+            <button
+              className="btn btn--ghost btn--sm"
+              onClick={() => onOpenReceiptModal?.()}
+              title="Inspect Cryptographic Audit Receipts (HMAC-SHA256)"
+            >
+              <ShieldCheck size={13} color="#34d399" />
+              <span className="ribbon-action-label">Audit Receipts</span>
             </button>
           </>
         )}
@@ -217,7 +304,10 @@ export default function Ribbon({
         {/* Feature 2: Collapse / Expand Ribbon Toggle Button */}
         <button
           className="btn btn--ghost btn--sm"
-          onClick={onToggleCollapse}
+          onClick={() => {
+            setIsOpenMenuOpen(false);
+            onToggleCollapse?.();
+          }}
           title={isCollapsed ? 'Expand Ribbon' : 'Collapse Ribbon (Maximize Workspace)'}
           style={{ padding: '3px 8px', marginLeft: 4 }}
         >

@@ -43,7 +43,6 @@ def clean_agent_state():
     workspace_registry.clear()
     workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
     task_orchestrator._tasks.clear()
-    task_orchestrator._backups.clear()
     yield
     workspace_registry.clear()
 

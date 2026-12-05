@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import threading
 import uuid
@@ -18,11 +19,22 @@ ALLOWED_TRANSITIONS = {
     "VERIFIED": {"COMMITTED", "NEEDS_ATTENTION"},
     "COMMITTED": {"ROLLBACK_REQUESTED"},
     "ROLLBACK_REQUESTED": {"ROLLED_BACK", "ROLLBACK_FAILED"},
+    "ROLLBACK_FAILED": {"ROLLBACK_REQUESTED"},
 }
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _file_hash(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class EffectJournalError(RuntimeError):
@@ -88,6 +100,46 @@ class EffectJournal:
                 (effect_id, ordinal, operation, source_path, target_path, before_hash, json.dumps(metadata or {}, sort_keys=True)),
             )
 
+    def update_item(
+        self,
+        effect_id: str,
+        ordinal: int,
+        *,
+        after_hash: str | None = None,
+        blob_hash: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist verification data for an already prepared effect item."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM effect_items WHERE effect_id=? AND ordinal=?",
+                (effect_id, ordinal),
+            ).fetchone()
+            if not row:
+                raise EffectJournalError("Unknown effect item.")
+            merged = json.loads(row["metadata_json"] or "{}")
+            merged.update(metadata or {})
+            conn.execute(
+                "UPDATE effect_items SET after_hash=COALESCE(?,after_hash),blob_hash=COALESCE(?,blob_hash),metadata_json=? WHERE effect_id=? AND ordinal=?",
+                (after_hash, blob_hash, json.dumps(merged, sort_keys=True), effect_id, ordinal),
+            )
+
+    def list_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT effect_id FROM effects WHERE run_id=? ORDER BY created_at",
+                (str(run_id),),
+            ).fetchall()
+        return [record for row in rows if (record := self.get(row["effect_id"])) is not None]
+
+    def blob_reference_count(self, blob_hash: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM effect_items WHERE blob_hash=?",
+                (blob_hash,),
+            ).fetchone()
+        return int(row["count"] if row else 0)
+
     def transition(self, effect_id: str, to_state: str, evidence: dict[str, Any] | None = None, *, error_code: str | None = None, error_detail: str | None = None) -> None:
         stamp = _now()
         with self._lock, self._connect() as conn:
@@ -119,14 +171,107 @@ class EffectJournal:
 
     def undo_available(self, effect_id: str) -> bool:
         record = self.get(effect_id)
-        return bool(record and record["state"] == "COMMITTED" and record["effect_class"] == "reversible")
+        return bool(
+            record
+            and record["state"] in {"COMMITTED", "ROLLBACK_FAILED"}
+            and record["effect_class"] == "reversible"
+        )
 
     def recover(self) -> list[dict[str, str]]:
-        """Fail closed: unresolved mutations are surfaced, never silently replayed."""
+        """Reconcile durable quarantine effects without replaying a mutation."""
         recovered: list[dict[str, str]] = []
         with self._connect() as conn:
-            rows = conn.execute("SELECT effect_id,state FROM effects WHERE state NOT IN ('COMMITTED','ROLLED_BACK','ROLLBACK_FAILED','NEEDS_ATTENTION','ABANDONED')").fetchall()
+            rows = conn.execute(
+                "SELECT effect_id,state,tool_name FROM effects "
+                "WHERE state NOT IN ('COMMITTED','ROLLED_BACK','ROLLBACK_FAILED','NEEDS_ATTENTION','ABANDONED')"
+            ).fetchall()
         for row in rows:
-            self.transition(row["effect_id"], "NEEDS_ATTENTION", {"reason": "startup_recovery_requires_filesystem_verification"})
-            recovered.append({"effect_id": row["effect_id"], "state": "NEEDS_ATTENTION"})
+            effect_id, state = row["effect_id"], row["state"]
+            if row["tool_name"] == "quarantine_path":
+                record = self.get(effect_id) or {}
+                item = next(iter(record.get("items") or []), None)
+                source = Path(item["source_path"]) if item and item.get("source_path") else None
+                payload = Path(item["target_path"]) if item and item.get("target_path") else None
+                source_exists = bool(source and source.exists())
+                payload_exists = bool(payload and payload.exists())
+                if state == "PREPARED" and source_exists and not payload_exists:
+                    self.transition(effect_id, "ABANDONED", {"reason": "mutation_not_started"})
+                    recovered.append({"effect_id": effect_id, "state": "ABANDONED"})
+                    continue
+                if state in {"PREPARED", "APPLIED", "VERIFIED"} and payload_exists and not source_exists:
+                    try:
+                        from backend.agent.quarantine import _inventory
+                        metadata = json.loads((payload.parent / "metadata.json").read_text(encoding="utf-8"))
+                        inventory, total = _inventory(payload)
+                        if inventory != metadata["items"] or total != metadata["bytes"]:
+                            raise ValueError("quarantine inventory mismatch")
+                        if state == "PREPARED":
+                            self.transition(effect_id, "APPLIED", {"startup_recovered": True})
+                            state = "APPLIED"
+                        if state == "APPLIED":
+                            self.transition(effect_id, "VERIFIED", {"startup_recovered": True})
+                        self.transition(effect_id, "COMMITTED", {"startup_recovered": True, "restorable": True})
+                        recovered.append({"effect_id": effect_id, "state": "COMMITTED"})
+                        continue
+                    except Exception as exc:
+                        self.transition(
+                            effect_id,
+                            "NEEDS_ATTENTION",
+                            {"reason": "quarantine_verification_failed", "error": str(exc)},
+                        )
+                        recovered.append({"effect_id": effect_id, "state": "NEEDS_ATTENTION"})
+                        continue
+                if state == "ROLLBACK_REQUESTED" and source_exists and not payload_exists:
+                    self.transition(effect_id, "ROLLED_BACK", {"startup_recovered": True})
+                    recovered.append({"effect_id": effect_id, "state": "ROLLED_BACK"})
+                    continue
+                if state == "ROLLBACK_REQUESTED" and payload_exists and not source_exists:
+                    self.transition(
+                        effect_id,
+                        "ROLLBACK_FAILED",
+                        {"reason": "restore_not_completed", "retry_available": True},
+                    )
+                    recovered.append({"effect_id": effect_id, "state": "ROLLBACK_FAILED"})
+                    continue
+            if str(row["tool_name"]).startswith("file_"):
+                record = self.get(effect_id) or {}
+                item = next(iter(record.get("items") or []), None)
+                if item:
+                    operation = item["operation"]
+                    source = Path(item["source_path"])
+                    target = Path(item["target_path"]) if item.get("target_path") else None
+                    current = target if operation == "move" else source
+                    current_hash = _file_hash(current) if current else None
+                    before_hash = item.get("before_hash")
+                    after_hash = item.get("after_hash")
+                    mutation_not_started = (
+                        (operation == "create" and not source.exists())
+                        or (operation in {"edit", "patch", "overwrite"} and current_hash == before_hash)
+                        or (operation == "move" and source.is_file() and not (target and target.exists()) and _file_hash(source) == before_hash)
+                    )
+                    if state == "PREPARED" and mutation_not_started:
+                        self.transition(effect_id, "ABANDONED", {"reason": "mutation_not_started"})
+                        recovered.append({"effect_id": effect_id, "state": "ABANDONED"})
+                        continue
+                    if state in {"APPLIED", "VERIFIED"} and after_hash and current_hash == after_hash:
+                        if state == "APPLIED":
+                            self.transition(effect_id, "VERIFIED", {"startup_recovered": True})
+                        self.transition(effect_id, "COMMITTED", {"startup_recovered": True, "undo_available": True})
+                        recovered.append({"effect_id": effect_id, "state": "COMMITTED"})
+                        continue
+                    if state == "ROLLBACK_REQUESTED":
+                        rolled_back = (
+                            (operation == "create" and not source.exists())
+                            or (operation in {"edit", "patch", "overwrite"} and _file_hash(source) == before_hash)
+                            or (operation == "move" and source.is_file() and not (target and target.exists()) and _file_hash(source) == before_hash)
+                        )
+                        self.transition(
+                            effect_id,
+                            "ROLLED_BACK" if rolled_back else "ROLLBACK_FAILED",
+                            {"startup_recovered": True, "verified": rolled_back},
+                        )
+                        recovered.append({"effect_id": effect_id, "state": "ROLLED_BACK" if rolled_back else "ROLLBACK_FAILED"})
+                        continue
+            self.transition(effect_id, "NEEDS_ATTENTION", {"reason": "startup_recovery_requires_filesystem_verification"})
+            recovered.append({"effect_id": effect_id, "state": "NEEDS_ATTENTION"})
         return recovered

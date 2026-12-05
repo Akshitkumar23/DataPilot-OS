@@ -145,7 +145,7 @@ class TestOllamaAdapter:
             sent_req = captured_requests[0]
             assert sent_req.full_url == "http://localhost:11434/api/generate"
             sent_payload = json.loads(sent_req.data.decode("utf-8"))
-            assert sent_payload["model"] == "qwen2.5:3b-instruct"
+            assert sent_payload["model"] == "qwen2.5:7b-instruct"
             assert sent_payload["options"]["temperature"] == 0.0
             assert "format" in sent_payload
             assert "properties" in sent_payload["format"]
@@ -509,7 +509,7 @@ class TestModelGatewayManagement:
     def test_default_provider_initialization(self):
         gateway = ModelGateway()
         assert gateway.config.active_provider == ProviderType.OLLAMA
-        assert gateway.config.active_model == "qwen2.5:3b-instruct"
+        assert gateway.config.active_model == "qwen2.5:7b-instruct"
         adapter = gateway.get_active_adapter()
         assert isinstance(adapter, OllamaAdapter)
 

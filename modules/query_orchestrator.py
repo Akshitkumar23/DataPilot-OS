@@ -38,6 +38,7 @@ from modules.models.execution_result import (
     LifecycleState,
 )
 from backend.core.request_context import get_request_context, set_request_context, RequestContext
+from backend.core.execution_trace import sanitize_for_trace, trace_event, trace_scope
 from backend.core.error_states import ErrorState
 from backend.core.session_telemetry import (
     log_query_received,
@@ -294,19 +295,49 @@ class QueryOrchestrator:
         request_id: Optional[str] = None,
         **kwargs
     ) -> CanonicalQueryResponse:
+        req_id = request_id or f"req-{uuid.uuid4().hex[:8]}"
+        with trace_scope(req_id):
+            return cls._process_query_scoped(
+                query_raw=query_raw,
+                df=df,
+                conversation_history=conversation_history,
+                context=context,
+                request_id=req_id,
+                **kwargs,
+            )
+
+    @classmethod
+    def _process_query_scoped(
+        cls,
+        query_raw: str,
+        df: Optional[pd.DataFrame] = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        request_id: Optional[str] = None,
+        **kwargs
+    ) -> CanonicalQueryResponse:
         t_start = time.time()
         request_id = request_id or f"req-{uuid.uuid4().hex[:8]}"
         query_raw = query_raw.strip()
-        logger.info(f"[request_id={request_id}] QUERY_RECEIVED | Query: '{query_raw}'")
+        safe_query = sanitize_for_trace(query_raw, max_len=240)
+        logger.info(f"[request_id={request_id}] QUERY_RECEIVED | Query: '{safe_query}'")
         ds_name = (
             getattr(df, "name", None)
             or (df.attrs.get("name") if hasattr(df, "attrs") else None)
             or (context.get("dataset_name") if isinstance(context, dict) else None)
         )
         ds_hash = context.get("dataset_hash") if isinstance(context, dict) else None
+        trace_event(
+            "pipeline.enter",
+            req_id=request_id,
+            ds=ds_name,
+            rows=len(df) if df is not None and isinstance(df, pd.DataFrame) else None,
+            cols=len(df.columns) if df is not None and isinstance(df, pd.DataFrame) else None,
+            query=safe_query,
+        )
         log_query_received(
             request_id=request_id,
-            query=query_raw,
+            query=safe_query,
             dataset_name=ds_name,
             row_count=len(df) if df is not None and isinstance(df, pd.DataFrame) else None,
             col_count=len(df.columns) if df is not None and isinstance(df, pd.DataFrame) else None,
@@ -781,24 +812,12 @@ class QueryOrchestrator:
                         f"- Columns ({len(df.columns)}): {cols_str}\n"
                         "Use this dataset context to accurately answer questions about the active dataset's shape, row count, column count, column names, overview, or domain."
                     )
-                try:
-                    gen_res = ollama_service.chat_completion(messages=messages, system_prompt=sys_prompt)
-                    chat_response = gen_res.get("content", "") if isinstance(gen_res, dict) else str(gen_res)
-                except Exception as call_err:
-                    if df is not None:
-                        ds_name = (context.get("dataset_name") or context.get("dataset_id") or "active dataset") if isinstance(context, dict) else "active dataset"
-                        q_lower = query_raw.lower()
-                        if "row" in q_lower or "shape" in q_lower or "size" in q_lower:
-                            chat_response = f"The dataset **{ds_name}** contains **{df.shape[0]:,} rows** and **{df.shape[1]} columns**."
-                        elif "column" in q_lower or "feature" in q_lower:
-                            cols_list = ", ".join(f"`{c}`" for c in df.columns)
-                            chat_response = f"The dataset **{ds_name}** has **{df.shape[1]} columns**:\n\n{cols_list}"
-                        elif "about" in q_lower or "what is" in q_lower:
-                            chat_response = f"The dataset **{ds_name}** has {df.shape[0]:,} rows and {df.shape[1]} columns with features: {', '.join(str(c) for c in df.columns[:8])}."
-                        else:
-                            chat_response = f"Dataset **{ds_name}** has {df.shape[0]:,} rows × {df.shape[1]} columns."
-                    else:
-                        raise call_err
+                gen_res = ollama_service.chat_completion(messages=messages, system_prompt=sys_prompt)
+                chat_response = (
+                    (gen_res.get("content") or "") if isinstance(gen_res, dict) else str(gen_res or "")
+                ).strip()
+                if not chat_response:
+                    raise RuntimeError("Ollama returned an empty conversational response.")
             except Exception as e:
                 return CanonicalQueryResponse(
                     request_id=request_id,
@@ -1014,7 +1033,14 @@ class QueryOrchestrator:
                     ),
                     diagnostics={"phase_timings": dict(req_ctx.phase_timings)}
                 )
-            logger.warning(f"[request_id={request_id}] OPERATOR_EXECUTION_FAILED | code={err_code} | msg={err_msg}")
+            logger.warning(f"[request_id={request_id}] OPERATOR_EXECUTION_FAILED | code={err_code} | msg={sanitize_for_trace(err_msg, max_len=240)}")
+            trace_event(
+                "pipeline.operator_error",
+                req_id=request_id,
+                level=logging.WARNING,
+                code=err_code,
+                msg=err_msg,
+            )
             return CanonicalQueryResponse(
                 request_id=request_id,
                 status=LifecycleState.FAILED.value,
@@ -1123,6 +1149,13 @@ class QueryOrchestrator:
             else (manifest_dict.get("row_count_out", 0), len(df.columns) if df is not None else 0)
         )
         logger.info(f"[request_id={request_id}] QUERY_SUCCEEDED | Duration: {dt_total}s")
+        trace_event(
+            "pipeline.complete",
+            req_id=request_id,
+            status="SUCCEEDED",
+            operator=manifest_dict.get("operator") if isinstance(manifest_dict, dict) else None,
+            duration_ms=round(dt_total * 1000, 2),
+        )
         log_query_success(
             request_id=request_id,
             duration_sec=dt_total,

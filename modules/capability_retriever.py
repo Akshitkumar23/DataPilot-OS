@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from sklearn.feature_extraction.text import TfidfVectorizer
 
@@ -153,39 +154,60 @@ class CapabilityRetriever:
             always_available.sort(key=lambda s: 0 if s.name == "general_chat" else 1)
 
         lower_q = query_text.lower()
-        is_general_dataset_inquiry = any(
-            kw in lower_q for kw in [
-                "summary", "summarize", "overview", "describe", "profile",
-                "insight", "about", "batao", "kya hai", "kya_hai", "explore"
-            ]
+        is_general_dataset_inquiry = bool(
+            re.search(r"\b(summary|summarize|overview|profile|insight|explore|eda)\b", lower_q)
+            or re.search(r"\b(describe|about|tell me about)\b.*\b(dataset|data|table|csv|file|columns|features)\b", lower_q)
+            or re.search(r"\b(dataset|data|table|csv)\b.*\b(about|describe|batao|kya hai)\b", lower_q)
+            or any(kw in lower_q for kw in ("batao", "kya hai", "kya_hai", "how many rows", "how many records", "row count"))
         )
-        is_conversational = any(
-            kw in lower_q for kw in [
-                "hello", "hi", "hey", "what is", "what are", "how many", "explain", "help",
-                "who are you", "what can you", "tell me", "concept", "meaning", "why",
-                "batao", "kya", "kaisa", "dataset about"
-            ]
+        is_conversational = bool(
+            re.search(r"\b(hi|hello|hey|thanks|thank you)\b", lower_q)
+            or lower_q in {"help", "help me", "?"}
+            or any(
+                kw in lower_q for kw in (
+                    "what is", "what are", "how many", "explain", "who are you",
+                    "what can you", "tell me about", "concept", "meaning",
+                    "why is", "why does", "batao", "kya hai", "kaisa", "dataset about"
+                )
+            )
         )
 
-        injected_specs: List[Any] = []
+        injected_executable: List[Any] = []
         if is_general_dataset_inquiry and has_dataset is not False:
             eda_spec = next((s for s in specs if s.name == "eda_data"), None)
             if eda_spec:
-                injected_specs.append(eda_spec)
+                injected_executable.append(eda_spec)
 
-        is_clean_inquiry = any(kw in lower_q for kw in ["clean", "cleaning", "cleanse"])
+        is_clean_inquiry = bool(re.search(r"\b(clean|cleaning|cleanse)\b", lower_q))
         if is_clean_inquiry and has_dataset is not False:
             clean_spec = next((s for s in specs if s.name == "clean_data"), None)
-            if clean_spec and clean_spec not in injected_specs:
-                injected_specs.append(clean_spec)
+            if clean_spec and clean_spec not in injected_executable:
+                injected_executable.append(clean_spec)
 
+        # Keep executable tool budget bounded by max_tools (while always preserving injected matches)
+        executable_pool: List[Any] = []
+        seen_exec: set[str] = set()
+        for spec in injected_executable + ranked:
+            if spec.planner_always_available:
+                continue
+            if spec.name not in seen_exec:
+                executable_pool.append(spec)
+                seen_exec.add(spec.name)
+            if len(executable_pool) >= max_tools:
+                break
+
+        always_selected: List[Any] = []
         if (has_dataset is True and is_conversational) or has_dataset is False:
             chat_spec = next((s for s in specs if s.name == "general_chat"), None)
-            if chat_spec and chat_spec not in injected_specs:
-                injected_specs.append(chat_spec)
+            if chat_spec:
+                always_selected.append(chat_spec)
+
+        for spec in always_available:
+            if spec.name not in {existing.name for existing in always_selected}:
+                always_selected.append(spec)
 
         selected: List[Any] = []
-        for spec in injected_specs + ranked + always_available:
+        for spec in executable_pool + always_selected:
             if spec.name not in {existing.name for existing in selected}:
                 selected.append(spec)
         if has_dataset is False:

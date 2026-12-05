@@ -132,7 +132,7 @@ export default function ClarificationPrompt({
 
       {/* Main explanation / prompt */}
       <div style={{ color: '#f1f5f9', fontSize: 12, marginBottom: 12, lineHeight: 1.5 }}>
-        {prompt || 'More information is required before this analysis can proceed.'}
+        {(typeof prompt === 'string' ? prompt : (prompt?.prompt || prompt?.message || prompt?.question)) || 'More information is required before this analysis can proceed.'}
       </div>
 
       {/* Suggested Quick Actions */}

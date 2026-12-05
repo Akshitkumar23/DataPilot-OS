@@ -1,10 +1,30 @@
 import os
 import sys
+from pathlib import Path
 import pytest
 
 os.environ.setdefault("DATAPILOT_SIGNING_KEY", "datapilot-phase21-autonomous-investigation-key")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_repo_llm_config(tmp_path, monkeypatch):
+    """Prevent tests running at repo root without DATAPILOT_DATA_DIR from polluting .datapilot/llm_config.json."""
+    import backend.intelligence.model_gateway as mg_mod
+
+    repo_root = Path(__file__).resolve().parent.parent
+    orig_fn = mg_mod._get_llm_config_path
+
+    def _isolated_path() -> Path:
+        data_dir = os.getenv("DATAPILOT_DATA_DIR", "").strip()
+        if data_dir:
+            return Path(data_dir) / "llm_config.json"
+        if Path.cwd().resolve() == repo_root:
+            return tmp_path / ".datapilot" / "llm_config.json"
+        return orig_fn()
+
+    monkeypatch.setattr(mg_mod, "_get_llm_config_path", _isolated_path)
 
 
 def pytest_configure(config):

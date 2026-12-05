@@ -62,10 +62,27 @@ Transforming DataPilot OS from a single-machine desktop prototype into a startup
 - [x] Close command auto-approval and tokenless non-loopback security gaps.
 - [x] Pass independent restart, replay, race, path-escape, command-bypass, and no-hidden-upload tests.
 
-### Phase 18–23: Autonomous Data Scientist Expansion
-- [ ] Phase 18: Generic reversible data-science investigation state machine and deterministic evidence gates.
-- [ ] Phase 19: Sandboxed workspace Act, verification, checkpoint, recovery, and rollback.
-- [ ] Phase 20: Proven lean deletion of replaced UI and legacy backend code.
-- [ ] Phase 21: Window-targeted desktop application broker with confirmations and observe-after-action.
-- [ ] Phase 22: Unseen-task evaluation benchmark and prompt/tool/retrieval optimization.
-- [ ] Phase 23: Fine-tuning decision gate based on measured residual failures and reviewed traces.
+### Phase 18–24: Autonomous Data Scientist Expansion (Completed)
+- [x] Phase 18: Reversible 14-stage DS investigation lifecycle engine with durable transitions and hash-verified evidence (72 tests passed).
+- [x] Phase 19: Safe in-place local path investigation and autonomous workspace execution (13 tests passed).
+- [x] Phase 20: Lean UI & backend consolidation (7,800+ lines of dead code purged).
+- [x] Phase 21: Autonomous multi-stage investigation decomposer and executive report runner (4/4 e2e must-haves passed).
+- [x] Phase 22: Cross-industry evaluation benchmark suite across 5 domains with HMAC receipts (6/6 passed).
+- [x] Phase 23: Local LLM fine-tuning pipeline and trace exporter with tamper rejection (10/10 passed).
+- [x] Phase 24: Privacy-safe controlled network mode, Copilot runtime parity, and resizable IDE chat UI (105 passed + live Ollama verification).
+
+### Phase 25: Engineering Hygiene & Distribution (In Progress)
+- [x] Fix stale manifest-count contract test and sync README test count.
+- [x] Make `DataPilot-OS.bat` launcher path-portable (`%~dp0`).
+- [ ] Add GitHub Actions CI (offline pytest subset + Vite build + oxlint).
+- [x] Audit `modules/` stack — reclassified as shared live kernel, deletion rejected (68 test files, packaged PyInstaller bundle, and UI `/api/production/execute` depend on it).
+- [x] Ship packaged Windows installer (`dist-electron-final/DataPilot OS Setup 1.0.0.exe`; bundled `server.exe` verified `/livez` 200).
+- [x] Split first two monoliths: `typed_operators.py` → `operators/` package + facade; `AICoPilot.jsx` → `copilot/` helpers + renderer. Remaining backlog: `chat.py`, `copilot_tools.py`, `DataScienceStudio.jsx`.
+
+### Phase 31: Scalable Outputs, File Understanding & Honest Access Modes (In Progress)
+- [ ] Enforce Ask/Approve/Full access semantics for read and write actions at the central execution boundary.
+- [ ] Make file-content requests perform bounded real reads with deterministic grounded answers.
+- [ ] Add source-backed million-row grid windows and virtualized visible-row rendering.
+- [ ] Replace large inline artifacts and browser Blob downloads with descriptors and native streamed file actions.
+- [ ] Add first-class offline Mermaid, GeoJSON map, and bounded WebGL scientific 3D renderers.
+- [ ] Add Run Canvas pin/filter state and complete independent adversarial verification.

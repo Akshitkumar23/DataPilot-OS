@@ -68,12 +68,13 @@ def remove_sql_comments_respecting_quotes(sql: str) -> str:
     n = len(sql)
     in_single = False
     in_double = False
+    in_backtick = False
 
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
 
-        if not in_single and not in_double:
+        if not in_single and not in_double and not in_backtick:
             if ch == "-" and nxt == "-":
                 j = i + 2
                 while j < n and sql[j] not in ("\r", "\n"):
@@ -87,13 +88,18 @@ def remove_sql_comments_respecting_quotes(sql: str) -> str:
                 i = j + 2
                 continue
 
-        if ch == "'" and not in_double:
+        if ch == "'" and not in_double and not in_backtick:
             in_single = not in_single
             out.append(ch)
             i += 1
             continue
-        elif ch == '"' and not in_single:
+        elif ch == '"' and not in_single and not in_backtick:
             in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        elif ch == "`" and not in_single and not in_double:
+            in_backtick = not in_backtick
             out.append(ch)
             i += 1
             continue
@@ -110,17 +116,22 @@ def split_sql_statements(sql: str) -> List[str]:
     current = []
     in_single = False
     in_double = False
+    in_backtick = False
 
     for ch in sql:
-        if ch == "'" and not in_double:
+        if ch == "'" and not in_double and not in_backtick:
             in_single = not in_single
             current.append(ch)
             continue
-        if ch == '"' and not in_single:
+        if ch == '"' and not in_single and not in_backtick:
             in_double = not in_double
             current.append(ch)
             continue
-        if ch == ';' and not in_single and not in_double:
+        if ch == "`" and not in_single and not in_double:
+            in_backtick = not in_backtick
+            current.append(ch)
+            continue
+        if ch == ';' and not in_single and not in_double and not in_backtick:
             stmt = "".join(current).strip()
             if stmt:
                 statements.append(stmt)
@@ -135,21 +146,26 @@ def split_sql_statements(sql: str) -> List[str]:
 
 
 def mask_quoted_segments(sql: str) -> str:
-    """Replaces contents of string literals ('...') and double-quoted identifiers (\"...\") with whitespace to scan keywords safely."""
+    """Replaces contents of string literals ('...') and quoted identifiers (\"...\", `...`) with whitespace to scan keywords safely."""
     out = []
     in_single = False
     in_double = False
+    in_backtick = False
 
     for ch in sql:
-        if ch == "'" and not in_double:
+        if ch == "'" and not in_double and not in_backtick:
             in_single = not in_single
             out.append(" ")
             continue
-        if ch == '"' and not in_single:
+        if ch == '"' and not in_single and not in_backtick:
             in_double = not in_double
             out.append(" ")
             continue
-        if in_single or in_double:
+        if ch == "`" and not in_single and not in_double:
+            in_backtick = not in_backtick
+            out.append(" ")
+            continue
+        if in_single or in_double or in_backtick:
             out.append(" ")
         else:
             out.append(ch)

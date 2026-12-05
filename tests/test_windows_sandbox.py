@@ -31,8 +31,8 @@ def test_approved_reduced_mode_is_truthfully_reported(tmp_path):
     assert result.ok is True
     assert result.stdout.strip() == "broker-ok"
     assert result.isolation_mode == "reduced_isolation"
-    assert result.job_enforced is False
-    assert "does not enforce" in (result.warning or "")
+    assert result.job_enforced is True
+    assert "low integrity" in (result.warning or "").lower()
 
 
 def test_manifest_rejects_secret_environment(tmp_path):

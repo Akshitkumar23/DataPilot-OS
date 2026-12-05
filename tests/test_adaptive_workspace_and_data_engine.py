@@ -303,12 +303,17 @@ def test_f_command_execution(adaptive_workspace):
     assert res_denied.success is False
     assert res_denied.error_code == "APPROVAL_REQUIRED"
 
-    # 2. Authorized execution under AUTONOMOUS policy
+    # 2. Authorized execution with explicit approval tokens
     workspace_registry.set_policy(AgentPolicy.AUTONOMOUS)
     try:
+        tok_ok = "tok-test-f-ok"
+        tok_fail = "tok-test-f-fail"
+        workspace_registry.register_approval_token(tok_ok)
+        workspace_registry.register_approval_token(tok_fail)
         res_ok = tools.execute_command(
             command="python -c \"print('Hello from DataPilot')\"",
             cwd=adaptive_workspace,
+            approval_token=tok_ok,
         )
         assert res_ok.success is True
         assert res_ok.output["exit_code"] == 0
@@ -319,6 +324,7 @@ def test_f_command_execution(adaptive_workspace):
         res_fail = tools.execute_command(
             command="python -c \"import sys; sys.stderr.write('Deliberate error\\n'); sys.exit(42)\"",
             cwd=adaptive_workspace,
+            approval_token=tok_fail,
         )
         assert res_fail.success is False
         assert res_fail.output["exit_code"] == 42

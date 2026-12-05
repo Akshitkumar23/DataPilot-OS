@@ -5,14 +5,42 @@ All requests go through typed validation and explicit error states.
 """
 import secrets
 import os
+import socket
 import ipaddress
 import logging
-from logging.handlers import RotatingFileHandler
+
+
+def _prefer_ipv4_for_remote_hosts() -> None:
+    """Prefer IPv4 ahead of IPv6 on Windows for remote hosts to avoid 100s+ IPv6 SYN stalls."""
+    if os.name != "nt" or os.getenv("DATAPILOT_PREFER_IPV4", "1").strip().lower() in {"0", "false", "no"}:
+        return
+    if getattr(socket.getaddrinfo, "_datapilot_ipv4_sorted", False):
+        return
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _sorted_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        results = orig_getaddrinfo(host, port, family, type, proto, flags)
+        if family == 0 and host not in {None, "", "localhost", "127.0.0.1", "::1"} and len(results) > 1:
+            results = sorted(results, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+        return results
+
+    _sorted_getaddrinfo._datapilot_ipv4_sorted = True  # type: ignore[attr-defined]
+    socket.getaddrinfo = _sorted_getaddrinfo
+
+
+_prefer_ipv4_for_remote_hosts()
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import uvicorn
+
+from backend.core.execution_trace import (
+    attach_uvicorn_access_filter,
+    configure_root_logging,
+    resolve_origin,
+    trace_event,
+)
 
 def _configure_backend_logging() -> None:
     """Configure one durable backend log sink when the desktop shell requests it.
@@ -22,35 +50,8 @@ def _configure_backend_logging() -> None:
     dependable diagnostic channel.  A bounded rotating file is therefore the
     authoritative process log for both packaged and local launches.
     """
-    log_path = os.getenv("DATAPILOT_LOG_FILE", "").strip()
-    if not log_path:
-        logging.basicConfig(level=logging.INFO)
-        return
-    try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        root_logger = logging.getLogger()
-        absolute_path = os.path.abspath(log_path)
-        already_configured = any(
-            isinstance(handler, RotatingFileHandler)
-            and os.path.abspath(getattr(handler, "baseFilename", "")) == absolute_path
-            for handler in root_logger.handlers
-        )
-        if not already_configured:
-            handler = RotatingFileHandler(
-                absolute_path,
-                maxBytes=2 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            )
-            handler.setFormatter(logging.Formatter(
-                "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-            ))
-            root_logger.addHandler(handler)
-        root_logger.setLevel(logging.INFO)
-    except OSError:
-        # Diagnostics must never stop the local analytical service from
-        # starting. stdout/stderr remain available for a non-detached launch.
-        logging.basicConfig(level=logging.INFO)
+    configure_root_logging()
+    attach_uvicorn_access_filter()
 
 
 _configure_backend_logging()
@@ -81,14 +82,18 @@ from backend.api.governance_routes import router as governance_pii_router
 from backend.api.streaming_routes import router as streaming_router
 from backend.api.licensing_routes import router as licensing_router
 from backend.api.model_routes import router as model_router
+from backend.api.extensions import router as extensions_router
+from backend.api.desktop import router as desktop_router
 
 try:
-    from backend.intelligence.ollama_service import ollama_service
+    from backend.intelligence.ollama_service import DEFAULT_PLANNER_MODEL, ollama_service
 except ImportError:
+    DEFAULT_PLANNER_MODEL = os.getenv("OLLAMA_PLANNER_MODEL", "qwen2.5:7b-instruct")
     ollama_service = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    attach_uvicorn_access_filter()
     logger.info("DataPilot OS Backend v2.0 starting...")
     try:
         from backend.persistence.workflow_store import workflow_store
@@ -102,6 +107,34 @@ async def lifespan(app: FastAPI):
         logger.info("Provenance store loaded from disk.")
     except Exception as e:
         logger.warning(f"Could not load provenance store: {e}")
+    try:
+        from backend.agent.permissions import workspace_registry
+        workspace_registry.load_settings()
+        logger.info(
+            "Agent access settings loaded (policy=%s, full_access=%s).",
+            workspace_registry.get_policy().value,
+            workspace_registry.get_full_access(),
+        )
+    except Exception as e:
+        logger.warning(f"Could not load agent access settings: {e}")
+    app.state.effect_recovery = {"status": "ok", "effects": []}
+    try:
+        from pathlib import Path
+        from backend.agent.effect_journal import EffectJournal
+        from backend.agent.permissions import workspace_registry
+
+        candidates = {Path(".datapilot/effects.db")}
+        candidates.update(Path(root) / ".datapilot" / "effects.db" for root in workspace_registry.get_authorized_workspaces())
+        recovered = []
+        for db_path in candidates:
+            if db_path.exists():
+                recovered.extend(EffectJournal(db_path).recover())
+        if recovered:
+            app.state.effect_recovery = {"status": "needs_attention", "effects": recovered}
+            logger.error("Effect recovery requires user attention: %s", recovered)
+    except Exception as e:
+        app.state.effect_recovery = {"status": "needs_attention", "error": str(e)}
+        logger.exception("Effect journal recovery failed closed")
     yield
     logger.info("DataPilot OS Backend shutting down.")
 
@@ -205,12 +238,18 @@ def health_check():
     toolspec_ready = toolspec_count >= 12
 
     model_gateway_stat = {}
+    is_ollama_active = True
     try:
-        from backend.intelligence.model_gateway import model_gateway
+        from backend.intelligence.model_gateway import ProviderType, model_gateway
+        raw_provider = model_gateway.config.active_provider
+        active_provider_val = (
+            raw_provider.value if hasattr(raw_provider, "value") else str(raw_provider)
+        )
+        is_ollama_active = str(active_provider_val).strip().lower() == ProviderType.OLLAMA.value
         adapter = model_gateway.get_active_adapter()
         gateway_health = adapter.check_health()
         model_gateway_stat = {
-            "active_provider": model_gateway.config.active_provider.value,
+            "active_provider": active_provider_val,
             "active_model": model_gateway.config.active_model,
             "is_available": gateway_health.is_available,
             "endpoint_url": gateway_health.endpoint_url,
@@ -218,16 +257,26 @@ def health_check():
     except Exception as e:
         model_gateway_stat = {"is_available": False, "error": str(e)}
 
-    is_planner_online = bool(is_online or model_gateway_stat.get("is_available", False))
+    gateway_available = bool(model_gateway_stat.get("is_available", False))
+    if is_ollama_active:
+        is_planner_online = bool(is_online or gateway_available)
+        ollama_ready = bool(readiness_stat.get("ready", False))
+        model_ready = bool(readiness_stat.get("model_available", False) or gateway_available)
+        configured_model = os.getenv("OLLAMA_MODEL") or readiness_stat.get("model") or model_gateway_stat.get("active_model") or DEFAULT_PLANNER_MODEL
+    else:
+        is_planner_online = gateway_available
+        ollama_ready = gateway_available
+        model_ready = gateway_available
+        configured_model = model_gateway_stat.get("active_model") or readiness_stat.get("model") or os.getenv("OLLAMA_MODEL") or DEFAULT_PLANNER_MODEL
 
     return {
         "status": "online" if is_planner_online else "unavailable",
         "version": "2.0",
         "backend": "DataPilot OS",
         "release_id": os.getenv("DATAPILOT_RELEASE_ID"),
-        "ollama_ready": readiness_stat.get("ready", False),
-        "model_ready": readiness_stat.get("model_available", False) or bool(model_gateway_stat.get("is_available", False)),
-        "configured_model": os.getenv("OLLAMA_MODEL") or readiness_stat.get("model") or model_gateway_stat.get("active_model") or "gemma4:e2b",
+        "ollama_ready": ollama_ready,
+        "model_ready": model_ready,
+        "configured_model": configured_model,
         "intent_planner_ready": is_planner_online,
         "toolspec_ready": toolspec_ready,
         "toolspec_count": toolspec_count,
@@ -256,8 +305,10 @@ app.include_router(agent_router, dependencies=[Depends(verify_token)])
 app.include_router(receipts_router, dependencies=[Depends(verify_token)])
 app.include_router(governance_pii_router, dependencies=[Depends(verify_token)])
 app.include_router(streaming_router, dependencies=[Depends(verify_token)])
-app.include_router(licensing_router)
+app.include_router(licensing_router, dependencies=[Depends(verify_token)])
 app.include_router(model_router, dependencies=[Depends(verify_token)])
+app.include_router(extensions_router, dependencies=[Depends(verify_token)])
+app.include_router(desktop_router, dependencies=[Depends(verify_token)])
 
 
 # Provide transparent flattened route inspection for verification harnesses
@@ -321,6 +372,14 @@ async def quarantined_intent_api(path: str):
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
+    trace_event(
+        "api.http_error",
+        level=logging.WARNING if exc.status_code < 500 else logging.ERROR,
+        status=exc.status_code,
+        path=request.url.path,
+        method=request.method,
+        detail=exc.detail,
+    )
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": True, "message": exc.detail, "detail": exc.detail}
@@ -328,6 +387,15 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    trace_event(
+        "api.error",
+        level=logging.ERROR,
+        path=request.url.path,
+        method=request.method,
+        exc=type(exc).__name__,
+        origin=resolve_origin(exc),
+        msg=str(exc),
+    )
     logger.error(f"Unhandled exception: {exc}", exc_info=True)
     return JSONResponse(
         status_code=500,

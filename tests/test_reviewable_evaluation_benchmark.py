@@ -265,7 +265,11 @@ def test_benchmark_class_a_codebase_diagnosis_and_repair(tmp_path, eval_harness)
         encoding="utf-8",
     )
 
+    from datetime import datetime, timedelta, timezone
+    from backend.agent.permissions import BoundApproval, CapabilityGrant, CapabilityType, hash_tool_arguments
+
     py_exe = sys.executable
+    verif_cmd = f'"{py_exe}" -m pytest "{test_py}"'
     plan = WorkspaceTaskPlan(
         objective="Diagnose test_calculator failure, add REDUCED tier to TAX_RATES, and verify test passes.",
         workspace_path=str(ws),
@@ -273,13 +277,35 @@ def test_benchmark_class_a_codebase_diagnosis_and_repair(tmp_path, eval_harness)
             {
                 "type": "command_exit_zero",
                 "description": "Pytest passes on test_calculator",
-                "command": f'"{py_exe}" -m pytest "{test_py}"',
+                "command": verif_cmd,
             }
         ],
         summary={"is_adaptive": True},
     )
     task_orchestrator.register_plan(plan)
     task_id = plan.task_id
+
+    proc_grant = workspace_registry.register_capability_grant(CapabilityGrant(
+        grant_id=f"bench-proc-{task_id}",
+        task_id=task_id,
+        capability=CapabilityType.PROCESS,
+        scope_path=str(ws),
+    ))
+    proc_approval = workspace_registry.register_bound_approval(BoundApproval(
+        token=f"bench-verif-{task_id}",
+        task_id=task_id,
+        plan_version="bench-v1",
+        tool_id="run_verification",
+        arguments_hash=hash_tool_arguments({"type": "command_exit_zero", "command": verif_cmd, "cwd": str(ws)}),
+        grant_ids=(proc_grant.grant_id,),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    ))
+    plan.verification_criteria[0].update({
+        "cwd": str(ws),
+        "plan_version": "bench-v1",
+        "grant_ids": [proc_grant.grant_id],
+        "approval_token": proc_approval.token,
+    })
 
     turn = 0
     def adaptive_decide(p, executed_steps, model=None):

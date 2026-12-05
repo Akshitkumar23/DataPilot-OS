@@ -23,6 +23,20 @@ class SecurityContainmentError(Exception):
         self.path = path
 
 
+# Retained for persisted-settings compatibility only. Expanded filesystem scope
+# now authorizes additional roots and never bypasses containment.
+_FULL_ACCESS_ENABLED = False
+
+
+def set_full_access_enabled(enabled: bool) -> None:
+    global _FULL_ACCESS_ENABLED
+    _FULL_ACCESS_ENABLED = bool(enabled)
+
+
+def is_full_access_enabled() -> bool:
+    return _FULL_ACCESS_ENABLED
+
+
 # Standard ignored directories for recursive traversal disclosures
 DEFAULT_EXCLUDED_DIRS: Set[str] = {
     ".git",
@@ -218,16 +232,16 @@ def revalidate_path_containment(target_path: str | Path, authorized_roots: Seque
     Fails closed if the path is not contained within at least one authorized root.
     Returns the resolved, normalized canonical path.
     """
+    clean_target = clean_windows_path(str(target_path))
+    if not clean_target:
+        raise SecurityContainmentError("INVALID_PATH", "Target path cannot be empty.", clean_target)
+
     if not authorized_roots:
         raise SecurityContainmentError(
             "NO_AUTHORIZED_WORKSPACE",
             "No workspace directory has been authorized. Select an authorized workspace folder first.",
             str(target_path)
         )
-
-    clean_target = clean_windows_path(str(target_path))
-    if not clean_target:
-        raise SecurityContainmentError("INVALID_PATH", "Target path cannot be empty.", clean_target)
 
     for root in authorized_roots:
         if is_path_contained(clean_target, root):

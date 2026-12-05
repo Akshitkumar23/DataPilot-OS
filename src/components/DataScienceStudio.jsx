@@ -12,7 +12,6 @@ import {
   Table as TableIcon,
   Sliders,
   AlertCircle,
-  HelpCircle,
   Activity,
   FileSpreadsheet,
   PieChart,
@@ -30,7 +29,6 @@ export default function DataScienceStudio({
   activeDataset,
   datasetId,
   pipelineSteps,
-  onRunCode,
   onRefresh,
   defaultTab = 'eda'
 }) {
@@ -1048,6 +1046,25 @@ export default function DataScienceStudio({
                   ))}
                 </select>
 
+                <select
+                  aria-label="Histogram bins"
+                  value={distBins}
+                  onChange={(e) => setDistBins(Number(e.target.value))}
+                  style={{
+                    background: '#0f172a',
+                    color: '#f8fafc',
+                    border: '1px solid #334155',
+                    borderRadius: 4,
+                    padding: '4px 6px',
+                    fontSize: 11,
+                    fontWeight: 600
+                  }}
+                >
+                  {[5, 10, 15, 20, 30].map(b => (
+                    <option key={b} value={b}>{b} bins</option>
+                  ))}
+                </select>
+
                 <button
                   onClick={handleRunDistribution}
                   disabled={edaLoading || !selectedDistCol}
@@ -1976,23 +1993,65 @@ export default function DataScienceStudio({
                   <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#94a3b8', marginBottom: 6 }}>
                     Validation Strategy
                   </label>
-                  <select
-                    value={selectedValidationStrategy}
-                    onChange={(e) => setSelectedValidationStrategy(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: '#1e293b',
-                      color: '#f8fafc',
-                      border: '1px solid #334155',
-                      borderRadius: 6,
-                      padding: '8px 10px',
-                      fontSize: 12,
-                      fontWeight: 600
-                    }}
-                  >
-                    <option value="split">Held-Out Test Split (80% Train / 20% Test)</option>
-                    <option value="cv">5-Fold Cross-Validation</option>
-                  </select>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <select
+                      value={selectedValidationStrategy}
+                      onChange={(e) => setSelectedValidationStrategy(e.target.value)}
+                      style={{
+                        flex: 1,
+                        background: '#1e293b',
+                        color: '#f8fafc',
+                        border: '1px solid #334155',
+                        borderRadius: 6,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                        fontWeight: 600
+                      }}
+                    >
+                      <option value="split">Held-Out Test Split</option>
+                      <option value="cv">K-Fold Cross-Validation</option>
+                    </select>
+                    {selectedValidationStrategy === 'split' ? (
+                      <select
+                        aria-label="Test split ratio"
+                        value={testSplitRatio}
+                        onChange={(e) => setTestSplitRatio(Number(e.target.value))}
+                        style={{
+                          background: '#1e293b',
+                          color: '#38bdf8',
+                          border: '1px solid #334155',
+                          borderRadius: 6,
+                          padding: '8px 8px',
+                          fontSize: 12,
+                          fontWeight: 600
+                        }}
+                      >
+                        <option value={0.1}>90/10</option>
+                        <option value={0.2}>80/20</option>
+                        <option value={0.25}>75/25</option>
+                        <option value={0.3}>70/30</option>
+                      </select>
+                    ) : (
+                      <select
+                        aria-label="Cross-validation folds"
+                        value={cvFolds}
+                        onChange={(e) => setCvFolds(Number(e.target.value))}
+                        style={{
+                          background: '#1e293b',
+                          color: '#38bdf8',
+                          border: '1px solid #334155',
+                          borderRadius: 6,
+                          padding: '8px 8px',
+                          fontSize: 12,
+                          fontWeight: 600
+                        }}
+                      >
+                        <option value={3}>3-Fold</option>
+                        <option value={5}>5-Fold</option>
+                        <option value={10}>10-Fold</option>
+                      </select>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -2856,6 +2915,33 @@ export default function DataScienceStudio({
                   }}>
                     <AlertCircle size={18} color="#ef4444" />
                     <span>{clusterError}</span>
+                  </div>
+                )}
+
+                {elbowError && (
+                  <div style={{
+                    background: '#450a0a',
+                    border: '1px solid #ef4444',
+                    borderRadius: 8,
+                    padding: '12px 16px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    color: '#fca5a5',
+                    fontSize: 12,
+                    fontWeight: 600
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <AlertCircle size={18} color="#ef4444" />
+                      <span>Elbow evaluation error: {elbowError}</span>
+                    </div>
+                    <button
+                      onClick={() => setElbowError(null)}
+                      style={{ background: 'transparent', border: 'none', color: '#fca5a5', cursor: 'pointer', fontSize: 11 }}
+                    >
+                      Dismiss
+                    </button>
                   </div>
                 )}
 

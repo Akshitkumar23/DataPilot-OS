@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import platform
-import subprocess
 import time
 import uuid
 from enum import Enum
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
+from backend.agent.windows_native import run_trusted_helper
 
 logger = logging.getLogger("datapilot.licensing")
 
@@ -175,7 +175,7 @@ class HardwareFingerprintGenerator:
 
         # 2. PowerShell CIM
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Processor).ProcessorId"],
                 capture_output=True,
                 text=True,
@@ -188,7 +188,7 @@ class HardwareFingerprintGenerator:
 
         # 3. Fallback WMIC
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["wmic", "cpu", "get", "processorid"],
                 capture_output=True,
                 text=True,
@@ -219,7 +219,7 @@ class HardwareFingerprintGenerator:
 
         # 2. PowerShell CIM
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"],
                 capture_output=True,
                 text=True,
@@ -232,7 +232,7 @@ class HardwareFingerprintGenerator:
 
         # 3. Fallback WMIC
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["wmic", "csproduct", "get", "uuid"],
                 capture_output=True,
                 text=True,
@@ -310,7 +310,7 @@ class HardwareFingerprintGenerator:
     def _harvest_darwin_cpu(cls) -> str:
         """Inspect CPU brand string on macOS via sysctl."""
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
                 capture_output=True,
                 text=True,
@@ -327,7 +327,7 @@ class HardwareFingerprintGenerator:
     def _harvest_darwin_uuid(cls) -> str:
         """Inspect IOPlatformUUID on macOS via ioreg."""
         try:
-            res = subprocess.run(
+            res = run_trusted_helper(
                 ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,

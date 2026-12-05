@@ -155,7 +155,11 @@ def test_v2_migration_rejects_unknown_artifact_instead_of_defaulting():
 
 def test_registry_manifest_is_complete_for_every_canonical_tool():
     manifest = capability_registry.capability_manifest()
-    assert len(manifest) == 24
+    # Floor only: canonical tools may be added, never silently dropped.
+    assert len(manifest) >= 24
+    assert {entry["name"] for entry in manifest} == {
+        spec.name for spec in capability_registry.list_tool_specs()
+    }
     assert len({entry["name"] for entry in manifest}) == len(manifest)
     for entry in manifest:
         assert entry["objective"]

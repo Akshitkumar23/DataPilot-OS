@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Eraser, Shuffle, Play, AlertCircle,
   ArrowRight, RefreshCw, Eye, ShieldCheck,
@@ -6,8 +6,6 @@ import {
   Repeat, Maximize2, Sliders, Binary, Zap, RotateCcw, CheckCircle2
 } from 'lucide-react';
 import { API, getAuthHeaders, formatApiError } from '../apiConfig';
-
-const OPERATORS = ['==', '!=', '>', '>=', '<', '<='];
 
 // ── Governed Clean Operations ───────
 const CLEAN_OPS = [
@@ -150,9 +148,6 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
   const [column, setColumn]           = useState('');
   const [fillValue, setFillValue]     = useState('');
   const [newName, setNewName]         = useState('');
-  const [nBins, setNBins]             = useState(5);
-  const [operator, setOperator]       = useState('==');
-  const [filterValue, setFilterValue] = useState('');
   const [timeColumn, setTimeColumn]   = useState('');
   const [groupColumn, setGroupColumn] = useState('');
   const [lagOrder, setLagOrder]       = useState(1);
@@ -166,34 +161,43 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
   const [activeRightTab, setActiveRightTab] = useState('preview'); // 'preview' | 'audit'
   const [auditEvents, setAuditEvents] = useState([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
+  const [auditError, setAuditError]   = useState('');
   const [error, setError]             = useState('');
 
   const ops = mode === 'clean' ? CLEAN_OPS : TRANSFORM_OPS;
   const op  = ops.find(o => o.id === selectedOp);
 
-  const loadAuditTrail = async () => {
+  const loadAuditTrail = useCallback(async () => {
     if (!datasetId) return;
     setLoadingAudit(true);
+    setAuditError('');
     try {
       const res = await fetch(`${API}/api/governance/audit?dataset_id=${encodeURIComponent(datasetId)}`, {
         headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        const data = await res.json();
-        setAuditEvents(data.events || []);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.detail?.message
+          || (typeof data?.detail === 'string' ? data.detail : null)
+          || data?.message
+          || formatApiError(data, res.status);
+        setAuditError(msg || `Failed to load audit trail (HTTP ${res.status}).`);
+        setAuditEvents([]);
+        return;
       }
+      setAuditEvents(data?.events || []);
     } catch (e) {
-      console.warn('Failed to load audit trail:', e);
+      setAuditError(e.message || 'Failed to load governance audit trail.');
     } finally {
       setLoadingAudit(false);
     }
-  };
+  }, [datasetId]);
 
   useEffect(() => {
     if (activeRightTab === 'audit' && datasetId) {
       loadAuditTrail();
     }
-  }, [activeRightTab, datasetId]);
+  }, [activeRightTab, datasetId, loadAuditTrail]);
 
   const normalizedCols = useMemo(() => {
     if (!schema) return [];
@@ -270,7 +274,13 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
           || formatApiError(data, res.status);
         throw new Error(errorMsg);
       }
-      setPreview(data.preview);
+      const previewCols = data?.columns_after || data?.columns_before || data?.preview?.columns || [];
+      setPreview({
+        ...data.preview,
+        columns: previewCols,
+        columns_before: data?.columns_before || data?.preview?.columns_before || [],
+        columns_after: data?.columns_after || data?.preview?.columns_after || [],
+      });
     } catch (err) {
       setError(err.message || 'Operation preview failed.');
       setPreview(null);
@@ -359,7 +369,6 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
       (op.params.includes('time_column') && !timeColumn)
     )
   );
-  const IconComponent = op ? op.icon : (mode === 'clean' ? Eraser : Shuffle);
 
   return (
     <div style={{
@@ -655,75 +664,6 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
                 </div>
               )}
 
-              {op.params.includes('n_bins') && (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
-                    <span>Histogram Bins</span>
-                    <span style={{ color: '#38bdf8' }}>{nBins}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="2"
-                    max="20"
-                    value={nBins}
-                    onChange={e => setNBins(parseInt(e.target.value))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-              )}
-
-              {op.params.includes('operator') && (
-                <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
-                    Filter Condition
-                  </label>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 70px 1fr', gap: 6 }}>
-                    <select
-                      value={column}
-                      onChange={e => setColumn(e.target.value)}
-                      style={{
-                        background: '#090d16',
-                        border: '1px solid #334155',
-                        borderRadius: 6,
-                        padding: '6px 8px',
-                        color: '#f8fafc',
-                        fontSize: 11
-                      }}
-                    >
-                      <option value="">Column</option>
-                      {allCols.map(c => <option key={c} value={c}>{c}</option>)}
-                    </select>
-                    <select
-                      value={operator}
-                      onChange={e => setOperator(e.target.value)}
-                      style={{
-                        background: '#090d16',
-                        border: '1px solid #334155',
-                        borderRadius: 6,
-                        padding: '6px 8px',
-                        color: '#f8fafc',
-                        fontSize: 11
-                      }}
-                    >
-                      {OPERATORS.map(opSym => <option key={opSym} value={opSym}>{opSym}</option>)}
-                    </select>
-                    <input
-                      value={filterValue}
-                      onChange={e => setFilterValue(e.target.value)}
-                      placeholder="Value"
-                      style={{
-                        background: '#090d16',
-                        border: '1px solid #334155',
-                        borderRadius: 6,
-                        padding: '6px 8px',
-                        color: '#f8fafc',
-                        fontSize: 11
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
               {op.params.includes('time_column') && (
                 <div>
                   <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
@@ -960,7 +900,23 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
           <div style={{ flex: 1, overflowY: 'auto', padding: 14 }}>
             {activeRightTab === 'audit' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {auditEvents.length === 0 ? (
+                {auditError && (
+                  <div style={{
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    background: '#450a0a',
+                    border: '1px solid #7f1d1d',
+                    color: '#fca5a5',
+                    fontSize: 11,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8
+                  }}>
+                    <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                    <span>{auditError}</span>
+                  </div>
+                )}
+                {!auditError && auditEvents.length === 0 ? (
                   <div style={{ textAlign: 'center', padding: '40px 0', color: '#64748b' }}>
                     <ShieldCheck size={32} style={{ margin: '0 auto 8px', display: 'block', opacity: 0.4 }} />
                     <div style={{ fontSize: 13, fontWeight: 600, color: '#94a3b8' }}>No Audit Events Recorded</div>
@@ -1130,11 +1086,14 @@ export default function OperationPanel({ mode = 'clean', schema, datasetId, onAp
                   </div>
                 </div>
 
-                {preview.columns && (
-                  <div style={{ fontSize: 11, color: '#94a3b8' }}>
-                    Affected columns: <span style={{ color: '#38bdf8', fontFamily: 'monospace' }}>{preview.columns.join(', ')}</span>
-                  </div>
-                )}
+                {(() => {
+                  const previewCols = preview.columns_after || preview.columns_before || preview.columns;
+                  return previewCols && previewCols.length > 0 ? (
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>
+                      Affected columns: <span style={{ color: '#38bdf8', fontFamily: 'monospace' }}>{previewCols.join(', ')}</span>
+                    </div>
+                  ) : null;
+                })()}
               </div>
             ) : (
               <div style={{ textAlign: 'center', padding: '60px 0', color: '#64748b' }}>

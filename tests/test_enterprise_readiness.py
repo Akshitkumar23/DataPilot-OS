@@ -163,9 +163,11 @@ def test_adversarial_corrupted_parquet_header(tmp_path: Path, client: TestClient
     assert load_res.success is False
     assert load_res.error is not None
 
+    from backend.api.datasets import issue_source_authorization
     resp = client.post("/api/datasets/connect", json={
         "source_type": "parquet",
-        "file_path": str(corrupt_file)
+        "file_path": str(corrupt_file),
+        "source_authorization": issue_source_authorization(str(corrupt_file))["source_authorization"],
     })
     assert resp.status_code == 400
     data = resp.json()
@@ -189,9 +191,11 @@ def test_adversarial_truncated_parquet_file(tmp_path: Path, client: TestClient):
     assert df is None
     assert load_res.success is False
 
+    from backend.api.datasets import issue_source_authorization
     resp = client.post("/api/datasets/connect", json={
         "source_type": "parquet",
-        "file_path": str(truncated_file)
+        "file_path": str(truncated_file),
+        "source_authorization": issue_source_authorization(str(truncated_file))["source_authorization"],
     })
     assert resp.status_code == 400
 
@@ -213,9 +217,11 @@ def test_adversarial_zero_byte_file(tmp_path: Path, client: TestClient):
         assert load_res.success is False
         assert "empty" in load_res.error.lower() or "0 bytes" in load_res.error.lower()
 
+        from backend.api.datasets import issue_source_authorization
         resp = client.post("/api/datasets/connect", json={
             "source_type": fmt,
-            "file_path": str(empty_path)
+            "file_path": str(empty_path),
+            "source_authorization": issue_source_authorization(str(empty_path))["source_authorization"],
         })
         assert resp.status_code == 400
         detail = resp.json()
@@ -234,9 +240,11 @@ def test_adversarial_random_binary_blob_as_csv(tmp_path: Path, client: TestClien
     # Either fails gracefully or returns empty/unusable without crash
     assert load_res.success is False or df is None or len(df) == 0
 
+    from backend.api.datasets import issue_source_authorization
     resp = client.post("/api/datasets/connect", json={
         "source_type": "csv",
-        "file_path": str(blob_file)
+        "file_path": str(blob_file),
+        "source_authorization": issue_source_authorization(str(blob_file))["source_authorization"],
     })
     assert resp.status_code in (400, 422)
 

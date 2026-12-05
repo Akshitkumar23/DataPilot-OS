@@ -29,13 +29,51 @@ from backend.ds_engine.dataset_profiler import DatasetProfiler
 
 logger = logging.getLogger(__name__)
 
-# Process-lifetime fallback secret key for air-gapped node environments
-_RUNTIME_SECRET_KEY = secrets.token_hex(32)
+# Persistent machine-local fallback secret key for air-gapped node environments
+_SIGNING_KEY_LOCK = threading.Lock()
+_RUNTIME_SECRET_KEY: Optional[str] = None
 
 
 def get_default_signing_key() -> str:
-    """Retrieve configured signing key or process-lifetime fallback token."""
-    return os.getenv("DATAPILOT_SIGNING_KEY") or _RUNTIME_SECRET_KEY
+    """Retrieve configured signing key or persist a machine-local key in .datapilot/.signing_key."""
+    env_key = os.getenv("DATAPILOT_SIGNING_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    global _RUNTIME_SECRET_KEY
+    with _SIGNING_KEY_LOCK:
+        key_path = os.path.join(os.getcwd(), ".datapilot", ".signing_key")
+        if os.path.isfile(key_path):
+            try:
+                with open(key_path, "r", encoding="utf-8") as f:
+                    stored_key = f.read().strip()
+                if stored_key:
+                    _RUNTIME_SECRET_KEY = stored_key
+                    return stored_key
+            except OSError as exc:
+                logger.warning("Failed to read persisted signing key at %s: %s", key_path, exc)
+
+        generated = _RUNTIME_SECRET_KEY or secrets.token_hex(32)
+        try:
+            os.makedirs(os.path.dirname(key_path), exist_ok=True)
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, generated.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _RUNTIME_SECRET_KEY = generated
+            return generated
+        except FileExistsError:
+            with open(key_path, "r", encoding="utf-8") as f:
+                stored_key = f.read().strip()
+            if stored_key:
+                _RUNTIME_SECRET_KEY = stored_key
+                return stored_key
+        except OSError as exc:
+            logger.warning("Failed to persist signing key at %s: %s", key_path, exc)
+
+        _RUNTIME_SECRET_KEY = generated
+        return generated
 
 
 def compute_ast_hash(code: str, execution_type: str = "PYTHON") -> str:
@@ -145,9 +183,9 @@ class VerificationChecks(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
 
-    bessel_ddof_checked: bool = True
-    leak_guard_validated: bool = True
-    tukey_fences_applied: bool = True
+    bessel_ddof_checked: bool = False
+    leak_guard_validated: bool = False
+    tukey_fences_applied: bool = False
     custom_checks: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -1150,9 +1188,9 @@ def emit_studio_receipt(
         if isinstance(verification_checks, VerificationChecks):
             resolved_checks = verification_checks
         elif isinstance(verification_checks, dict):
-            bessel = verification_checks.get("bessel_ddof_checked", True)
-            leak = verification_checks.get("leak_guard_validated", True)
-            tukey = verification_checks.get("tukey_fences_applied", True)
+            bessel = verification_checks.get("bessel_ddof_checked", False)
+            leak = verification_checks.get("leak_guard_validated", False)
+            tukey = verification_checks.get("tukey_fences_applied", False)
             custom = {
                 k: v for k, v in verification_checks.items()
                 if k not in ("bessel_ddof_checked", "leak_guard_validated", "tukey_fences_applied")
@@ -1216,16 +1254,18 @@ def emit_studio_receipt(
 
     except Exception as exc:
         logger.error(f"Failed to emit studio receipt for task '{task_name}': {exc}", exc_info=True)
-        # Fallback minimal signed receipt to guarantee non-empty object without failing operation
+        failure_parameters = dict(parameters or {})
+        failure_parameters["receipt_error"] = str(exc)
         minimal_receipt = create_execution_receipt(
             task_name=task_name,
             capability=capability,
             dataset_id=dataset_id,
             dataset_name=dataset_name,
-            code=code or "# Execution error fallback",
+            code=code or "# Execution receipt generation failed",
             execution_type=execution_type,
-            parameters=parameters or {},
-            status="SUCCESS",
+            parameters=failure_parameters,
+            verification_checks=VerificationChecks(),
+            status="FAILED",
             secret_key=secret_key,
             signing_key_id=signing_key_id,
         )

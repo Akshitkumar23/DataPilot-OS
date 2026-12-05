@@ -166,6 +166,33 @@ class SourceExecutionPlanner:
         sheet = getattr(dataset_entry, "sheet_name", None) if dataset_entry else None
         mutated = getattr(dataset_entry, "is_mutated", False) if dataset_entry else False
 
+        # Read-only relational operations can remain source-native when the exact
+        # source is present, supported, unmodified, and has not drifted on disk.
+        source_native_ops = {"preview", "profile", "profiling", "projection", "filter", "aggregate", "aggregation"}
+        ext = os.path.splitext(str(fpath or ""))[1].lower()
+        drifted = bool(
+            dataset_entry
+            and hasattr(dataset_entry, "check_drift")
+            and dataset_entry.check_drift()
+        )
+        if (
+            op in source_native_ops
+            and fpath
+            and os.path.isfile(fpath)
+            and ext in {".csv", ".tsv", ".parquet", ".pq"}
+            and not mutated
+            and not drifted
+        ):
+            return ExecutionPlan(
+                mode="direct_file_scan",
+                pushdown_supported=True,
+                reason=f"Operation '{operation_name}' uses bounded DuckDB source execution with projection/filter pushdown",
+                source_format="PARQUET" if ext in {".parquet", ".pq"} else "CSV",
+                file_path=os.path.abspath(fpath),
+                sheet_name=sheet,
+                is_mutated=False,
+            )
+
         # Machine learning, statistical modeling, data cleaning, and EDA require NumPy/Pandas/Scipy
         if op in ["ml", "supervised_ml", "unsupervised_ml", "clustering", "pca", "cleaning", "transform", "eda", "timeseries", "hypothesis_test", "stats"]:
             return ExecutionPlan(
@@ -178,7 +205,7 @@ class SourceExecutionPlanner:
                 is_mutated=mutated
             )
 
-        # Dataset profiling evaluates active DataFrame in RAM
+        # Materialized or drifted datasets must profile the authoritative RAM state.
         if op in ["profile", "profiling"]:
             return ExecutionPlan(
                 mode="in_memory_dataframe",

@@ -44,6 +44,7 @@ class TaskDomain(str, Enum):
     WORKSPACE = "WORKSPACE"            # Code, files, folders, git, commands, diffs, tests
     DATA_SCIENCE = "DATA_SCIENCE"      # Datasets, EDA, statistics, SQL, ML, timeseries, charts
     COORDINATED = "COORDINATED"        # Cross-domain (e.g. workspace dataset -> analysis -> workspace report)
+    CONVERSATIONAL = "CONVERSATIONAL"  # Greetings & conceptual Q&A without workspace/dataset execution
     AMBIGUOUS = "AMBIGUOUS"            # Underspecified request requiring clarification
 
 
@@ -94,12 +95,17 @@ class UnifiedTaskCoordinator:
         dataset_id: Optional[str] = None,
         workspace_path: Optional[str] = None,
     ) -> TaskDomain:
-        """Determines whether a user request belongs to Workspace, Data Science, or Coordinated domain."""
+        """Determines whether a user request belongs to Workspace, Data Science, Coordinated, Conversational, or Ambiguous domain."""
         clean = prompt.strip().lower()
 
-        # Check for ambiguity
+        # 1. Explicit greetings / pleasantries -> CONVERSATIONAL (before single-word ambiguity)
+        greeting_pattern = r"^(hi+|hello+|hey+|thanks|thank you|thx|good (morning|afternoon|evening)|namaste|hola|greetings)(?:\s+(?:there|all|everyone|copilot|datapilot|ai|friend|bro|sir|mate|yaar))?[!.,\s]*$"
+        if re.match(greeting_pattern, clean):
+            return TaskDomain.CONVERSATIONAL
+
+        # 2. Check for genuine underspecified ambiguity
         ambiguous_patterns = [
-            r"^fix (the )?(error|issue|bug|problem|project)$",
+            r"^fix (it|this|that|(the )?(error|issue|bug|problem|project))$",
             r"^make it work$",
             r"^update (it|this|the project)$",
             r"^clean( up)?$",
@@ -110,7 +116,7 @@ class UnifiedTaskCoordinator:
         if any(re.match(p, clean) for p in ambiguous_patterns) or len(clean.split()) <= 1:
             return TaskDomain.AMBIGUOUS
 
-        # Keyword heuristics
+        # 3. Domain keyword & context signals
         ds_keywords = [
             "dataset", "column", "columns", "mean", "median", "standard deviation",
             "histogram", "scatter", "bar chart", "correlation", "correlate", "outliers",
@@ -126,10 +132,33 @@ class UnifiedTaskCoordinator:
             ".py", ".js", ".jsx", ".json", ".md", ".bat", ".sh", ".toml",
         ]
 
-        has_ds = any(kw in clean for kw in ds_keywords) or bool(dataset_id)
-        has_ws = any(kw in clean for kw in ws_keywords) or bool(workspace_path)
+        has_ds_kw = any(kw in clean for kw in ds_keywords)
+        has_ws_kw = any(kw in clean for kw in ws_keywords) or bool(
+            re.search(
+                r"\b(file|files|directory|folder|src|repo|codebase|tests?|config|script|scripts)\b",
+                clean,
+            )
+        )
+        has_ds = has_ds_kw or bool(dataset_id)
+        has_ws = has_ws_kw or bool(workspace_path)
         has_tabular_file = any(ext in clean for ext in [".csv", ".tsv", ".parquet", ".xlsx"])
         has_ws_write = any(kw in clean for kw in ["write", "create file", "save to", "export to", "report", "findings", "summary.md", "report.md", "findings.txt"])
+
+        # Pure conceptual Q&A without workspace files/commands or explicit dataset/action execution
+        conceptual_prefixes = (
+            "what is ", "what are ", "explain ", "define ", "tell me about ",
+            "why is ", "why does ", "how does ", "how do ", "difference between ",
+            "who are you", "what can you", "when should i use ",
+        )
+        ds_action_verbs = (
+            "calculate", "compute", "show", "plot", "draw", "run", "train",
+            "predict", "forecast", "filter", "group", "clean", "impute", "select",
+            "find", "detect", "cluster", "analyze", "summarize", "profile",
+        )
+        has_ds_action = any(re.search(rf"\b{v}\b", clean) for v in ds_action_verbs)
+        if not has_ws_kw and not has_tabular_file and not has_ws_write:
+            if clean.startswith(conceptual_prefixes) and not (dataset_id and has_ds_action):
+                return TaskDomain.CONVERSATIONAL
 
         # Cross-domain coordination indicators
         if (has_tabular_file or has_ds) and has_ws_write and ("workspace" in clean or "report" in clean or "findings" in clean or has_ws):
@@ -138,12 +167,14 @@ class UnifiedTaskCoordinator:
             return TaskDomain.DATA_SCIENCE
         elif has_tabular_file and not has_ws_write:
             return TaskDomain.DATA_SCIENCE
-        elif has_ws and not has_ds:
+        elif has_ws_kw and not has_ds:
             return TaskDomain.WORKSPACE
         elif has_ds:
             return TaskDomain.DATA_SCIENCE
-        else:
+        elif has_ws:
             return TaskDomain.WORKSPACE
+        else:
+            return TaskDomain.CONVERSATIONAL
 
     def coordinate_task(self, envelope: UnifiedTaskEnvelope) -> UnifiedTaskReport:
         """Executes the task through the appropriate domain-specific pipeline."""
@@ -180,6 +211,10 @@ class UnifiedTaskCoordinator:
             self._record_evaluation(envelope, report)
             return report
 
+        # 2b. Handle Conversational Requests (greetings & conceptual Q&A)
+        if domain == TaskDomain.CONVERSATIONAL:
+            return self._execute_conversational_domain(envelope, ledger, start_time)
+
         # 3. Route to Workspace Domain
         if domain == TaskDomain.WORKSPACE:
             return self._execute_workspace_domain(envelope, ledger, start_time)
@@ -203,6 +238,59 @@ class UnifiedTaskCoordinator:
             unresolved_errors=[f"Unsupported task domain: {domain}"],
             latency_ms=latency,
         )
+
+    def _execute_conversational_domain(
+        self,
+        envelope: UnifiedTaskEnvelope,
+        ledger: EvidenceLedger,
+        start_time: float,
+    ) -> UnifiedTaskReport:
+        from backend.intelligence.ollama_service import ollama_service, OllamaRequest
+
+        req = OllamaRequest(
+            prompt=envelope.prompt,
+            system_prompt=(
+                "You are DataPilot Copilot, an expert data science and coding assistant. "
+                "Answer concisely, accurately, and politely without inventing dataset numbers or files."
+            ),
+            model=envelope.model,
+            temperature=0.3,
+        )
+        res = ollama_service.chat_with_tools(req)
+        latency = (time.time() - start_time) * 1000
+        if not res.success:
+            report = UnifiedTaskReport(
+                task_id=envelope.task_id,
+                prompt=envelope.prompt,
+                domain=TaskDomain.CONVERSATIONAL,
+                status="FAILED",
+                model_used=res.model_used or envelope.model or agent_config.PLANNER_MODEL,
+                unresolved_errors=[f"[{res.error_code}] {res.error_message}"],
+                latency_ms=latency,
+            )
+            self._record_evaluation(envelope, report)
+            return report
+
+        ledger.record(
+            fact_type="conversational_response",
+            domain="CONVERSATIONAL",
+            source=res.model_used or "ollama",
+            observed_data={"response_chars": len(res.content or "")},
+            confidence=EvidenceConfidence.OBSERVED,
+        )
+        report = UnifiedTaskReport(
+            task_id=envelope.task_id,
+            prompt=envelope.prompt,
+            domain=TaskDomain.CONVERSATIONAL,
+            status="COMPLETED",
+            model_used=res.model_used or envelope.model or agent_config.PLANNER_MODEL,
+            data_science_summary={"response": res.content, "answer": res.content},
+            steps_completed=[{"step": "general_chat", "status": "COMPLETED"}],
+            evidence=ledger.to_summary_dict().get("items", []),
+            latency_ms=latency,
+        )
+        self._record_evaluation(envelope, report)
+        return report
 
     def _execute_workspace_domain(
         self,
@@ -301,7 +389,11 @@ class UnifiedTaskCoordinator:
 
         df = None
         if envelope.dataset_id:
-            df = dataset_registry.get_dataframe(envelope.dataset_id)
+            df = dataset_registry.acquire_dataframe(
+                envelope.dataset_id,
+                reason="coordinated data-science execution",
+                mutable=True,
+            )
             if df is None:
                 latency = (time.time() - start_time) * 1000
                 report = UnifiedTaskReport(
@@ -328,7 +420,11 @@ class UnifiedTaskCoordinator:
                         require_authorization=True,
                     )
                     envelope.dataset_id = entry.dataset_id
-                    df = df_loaded
+                    df = dataset_registry.acquire_dataframe(
+                        entry.dataset_id,
+                        reason="coordinated data-science execution",
+                        mutable=True,
+                    )
                     ledger.record(
                         fact_type="source_native_registration",
                         domain="DATA_SCIENCE",
@@ -358,7 +454,7 @@ class UnifiedTaskCoordinator:
         try:
             ds_response: CanonicalQueryResponse = QueryOrchestrator.process_query(
                 query_raw=envelope.prompt,
-                df=df.copy(deep=True) if df is not None else None,
+                df=df,
                 conversation_history=envelope.context.get("conversation_history", []),
                 context=envelope.context,
                 request_id=envelope.task_id,
@@ -532,7 +628,11 @@ class UnifiedTaskCoordinator:
 
         # Retrieve dataframe for registered or provided dataset
         from backend.core.dataset_registry import dataset_registry
-        df = dataset_registry.get_dataframe(dataset_id)
+        df = dataset_registry.acquire_dataframe(
+            dataset_id,
+            reason="coordinated multi-domain data-science execution",
+            mutable=True,
+        )
         if df is None:
             latency = (time.time() - start_time) * 1000
             report = UnifiedTaskReport(
@@ -552,7 +652,7 @@ class UnifiedTaskCoordinator:
         try:
             ds_res = QueryOrchestrator.process_query(
                 query_raw=envelope.prompt,
-                df=df.copy(deep=True),
+                df=df,
                 conversation_history=[],
                 context={**envelope.context, "dataset_id": dataset_id},
                 request_id=envelope.task_id,

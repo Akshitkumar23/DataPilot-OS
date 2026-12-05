@@ -1,4 +1,4 @@
-import { Activity, Database, Rows3, AlertTriangle, Gauge, Lock } from 'lucide-react';
+import { Activity, Database, Rows3, AlertTriangle, Gauge, Lock, ShieldCheck } from 'lucide-react';
 
 export default function StatusBar({
   connectionStatus,
@@ -12,8 +12,14 @@ export default function StatusBar({
   streamingActive = false,
   spillingActive = false,
   isAirGapped = true,
+  networkPolicy = null,
 }) {
   const connected = connectionStatus === 'connected';
+  const effectiveAirGapped = networkPolicy ? Boolean(networkPolicy.air_gap_mode) : Boolean(isAirGapped);
+  const onlinePerms = [
+    networkPolicy?.allow_web_search ? 'Web Search' : null,
+    networkPolicy?.allow_network_mcp ? 'Remote MCP' : null,
+  ].filter(Boolean);
 
   // Dynamic Engine Memory footprint calculation & 3-tier pressure status
   const isMemoryAvailable = typeof memoryUsedBytes === 'number' &&
@@ -83,8 +89,8 @@ export default function StatusBar({
 
       <div className="status-bar__spacer" />
 
-      {/* Air-Gapped Node Status */}
-      {isAirGapped && (
+      {/* Air-Gapped / Controlled Online Node Status */}
+      {effectiveAirGapped ? (
         <>
           <div
             className="status-item"
@@ -93,6 +99,18 @@ export default function StatusBar({
           >
             <Lock size={11} color="#38bdf8" />
             <span>100% Air-Gapped</span>
+          </div>
+          <div className="status-divider" />
+        </>
+      ) : (
+        <>
+          <div
+            className="status-item"
+            title={`Controlled Online Mode (${onlinePerms.join(', ') || 'Enabled'}) • Outbound PII/Secret Redaction Active`}
+            style={{ color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, fontWeight: 600 }}
+          >
+            <ShieldCheck size={11} color="#f59e0b" />
+            <span>Controlled Online (PII-Redacted)</span>
           </div>
           <div className="status-divider" />
         </>

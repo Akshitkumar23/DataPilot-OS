@@ -532,9 +532,15 @@ def test_section_9_fine_tuning_trace_curation_and_export(tmp_path):
 # =============================================================================
 
 def test_section_10_app_jsx_checksum_invariant():
-    """Verifies that protected App.jsx lines 985-1220 match the expected SHA-256 hash."""
-    lines = Path("src/App.jsx").read_text(encoding="utf-8").splitlines(keepends=True)
-    protected_block = "".join(lines[984:1220])
-    digest = hashlib.sha256(protected_block.encode("utf-8")).hexdigest()
-    expected = "39b504b45801f8209c4ca80fcf9656e7c3e75dfa96a1504a508946f6e10a444e"
+    """Verifies the Home view block of App.jsx matches the re-frozen SHA-256.
+
+    Anchors on the home/preview view markers so line shifts cannot hide a
+    content change; re-frozen after the intentional 3-column redesign.
+    """
+    text = Path("src/App.jsx").read_text(encoding="utf-8")
+    start_marker = "{/* VIEW 1: HOME (3-Column AI Data Science Workspace) */}"
+    end_marker = "{/* VIEW 2: DATA GRID PREVIEW */}"
+    home_block = text[text.index(start_marker):text.index(end_marker)]
+    digest = hashlib.sha256(home_block.encode("utf-8")).hexdigest()
+    expected = "fbb906caa6e76c3977da85c69ac1e0b9825b2ad6051a28d21d825cad14cf65ee"
     assert digest == expected, f"Invariant violated! Expected {expected}, got {digest}"

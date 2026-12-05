@@ -18,6 +18,17 @@ export const initialWorkflowState = {
   messages: [],
 };
 
+const orderCanvasArtifacts = (items) => [...items].sort((left, right) => {
+  const leftOrder = Number(left?.canvas_order);
+  const rightOrder = Number(right?.canvas_order);
+  const leftRanked = Number.isFinite(leftOrder);
+  const rightRanked = Number.isFinite(rightOrder);
+  if (leftRanked && rightRanked) return leftOrder - rightOrder;
+  if (leftRanked) return -1;
+  if (rightRanked) return 1;
+  return 0;
+});
+
 export function workflowReducer(state, action) {
   switch (action.type) {
     case 'SET_WORKFLOW_ID': return { ...state, workflowId: action.payload };
@@ -28,6 +39,21 @@ export function workflowReducer(state, action) {
     case 'SET_CODE': return { ...state, codeVersion: action.payload };
     case 'SET_EXECUTION': return { ...state, executionRecord: action.payload };
     case 'SET_ARTIFACTS': return { ...state, artifacts: action.payload };
+    case 'APPEND_ARTIFACT': {
+      const art = action.payload;
+      if (!art || typeof art !== 'object') return state;
+      const existing = Array.isArray(state.artifacts) ? state.artifacts : [];
+      if (art.artifact_id !== undefined && art.artifact_id !== null && art.artifact_id !== '') {
+        const idx = existing.findIndex((item) => item && item.artifact_id === art.artifact_id);
+        if (idx !== -1) {
+          const next = [...existing];
+          next[idx] = { ...existing[idx], ...art };
+          return { ...state, artifacts: orderCanvasArtifacts(next) };
+        }
+      }
+      return { ...state, artifacts: orderCanvasArtifacts([...existing, art]) };
+    }
+    case 'CLEAR_ARTIFACTS': return { ...state, artifacts: [] };
     case 'SET_VALIDATION': return { ...state, validationReport: action.payload };
     case 'SET_INSIGHT': return { ...state, insight: action.payload };
     case 'SET_PRODUCTION_STATE': return { ...state, productionState: action.payload };

@@ -17,17 +17,28 @@ import logging
 import os
 import re
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_LLM_CONFIG_DIR = ".datapilot"
+
+
+def _get_llm_config_path() -> Path:
+    data_dir = os.getenv("DATAPILOT_DATA_DIR", "").strip()
+    base_dir = Path(data_dir) if data_dir else Path(_DEFAULT_LLM_CONFIG_DIR)
+    return base_dir / "llm_config.json"
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +123,15 @@ class BaseModelAdapter(ABC):
         """Returns list of models available from this provider."""
         pass
 
+    @staticmethod
+    def _strip_thinking_blocks(raw_text: Optional[str]) -> str:
+        """Strip closed <think>...</think> and unclosed trailing <think>... blocks."""
+        if not raw_text:
+            return ""
+        cleaned = re.sub(r"<think>[\s\S]*?</think>", "", str(raw_text), flags=re.IGNORECASE)
+        cleaned = re.sub(r"<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+        return cleaned.strip()
+
     def _validate_and_parse_json(
         self,
         raw_text: str,
@@ -124,7 +144,10 @@ class BaseModelAdapter(ABC):
         if not raw_text or not raw_text.strip():
             return None, "Empty response received from model"
 
-        cleaned = raw_text.strip()
+        cleaned = self._strip_thinking_blocks(raw_text)
+        if not cleaned:
+            return None, "Empty response received from model"
+
         # Handle markdown fences
         if "```" in cleaned:
             match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
@@ -211,7 +234,7 @@ class BaseModelAdapter(ABC):
 # ---------------------------------------------------------------------------
 
 class OllamaAdapter(BaseModelAdapter):
-    """Adapter for local sovereign Ollama instances."""
+    """Adapter for local and remote sovereign Ollama instances."""
 
     def __init__(
         self,
@@ -221,8 +244,13 @@ class OllamaAdapter(BaseModelAdapter):
         timeout_sec: float = 60.0,
     ) -> None:
         url = endpoint_url or os.getenv("OLLAMA_URL", "http://localhost:11434")
-        model = default_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct")
-        super().__init__(endpoint_url=url, api_key=api_key, default_model=model, timeout_sec=timeout_sec)
+        key = api_key if api_key is not None else os.getenv("OLLAMA_API_KEY", "")
+        model = default_model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
+        super().__init__(endpoint_url=url, api_key=key, default_model=model, timeout_sec=timeout_sec)
+
+    def _auth_headers(self) -> Dict[str, str]:
+        key = (self.api_key or os.getenv("OLLAMA_API_KEY", "")).strip()
+        return {"Authorization": f"Bearer {key}"} if key else {}
 
     def generate_completion(self, request: ModelRequest) -> ModelResponse:
         model = request.model or self.default_model
@@ -255,6 +283,7 @@ class OllamaAdapter(BaseModelAdapter):
             status, res_json = self._execute_http_request(
                 url=f"{self.endpoint_url}/api/generate",
                 payload=payload,
+                headers=self._auth_headers(),
                 method="POST",
                 timeout=request.timeout_sec,
             )
@@ -347,6 +376,7 @@ class OllamaAdapter(BaseModelAdapter):
             status, res_json = self._execute_http_request(
                 url=f"{self.endpoint_url}/api/tags",
                 payload=None,
+                headers=self._auth_headers(),
                 method="GET",
                 timeout=min(self.timeout_sec, 3.0),
             )
@@ -549,6 +579,20 @@ class LlamaCppAdapter(BaseModelAdapter):
 class OpenAICompatibleAdapter(BaseModelAdapter):
     """Adapter for OpenAI-compatible endpoints (vLLM, LM Studio, OpenRouter, OpenAI BYOK)."""
 
+    @staticmethod
+    def _normalize_endpoint_url(endpoint_url: str) -> str:
+        cleaned = str(endpoint_url or "").strip().rstrip("/")
+        if not cleaned:
+            return "https://api.openai.com/v1"
+        for suffix in ("/chat/completions", "/models"):
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)].rstrip("/")
+        parsed = urllib.parse.urlsplit(cleaned)
+        path = (parsed.path or "").rstrip("/")
+        if path.endswith("/v1") or re.search(r"/v\d+(?:alpha|beta)?(?:/openai)?$", path, re.IGNORECASE):
+            return cleaned
+        return f"{cleaned}/v1"
+
     def __init__(
         self,
         endpoint_url: Optional[str] = None,
@@ -556,7 +600,8 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
         default_model: Optional[str] = None,
         timeout_sec: float = 60.0,
     ) -> None:
-        url = endpoint_url or os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+        raw_url = (endpoint_url or "").strip() or os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+        url = self._normalize_endpoint_url(raw_url)
         key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         model = default_model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         super().__init__(endpoint_url=url, api_key=key, default_model=model, timeout_sec=timeout_sec)
@@ -604,8 +649,9 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
+            base_url = self._normalize_endpoint_url(self.endpoint_url)
             status, res_json = self._execute_http_request(
-                url=f"{self.endpoint_url}/chat/completions",
+                url=f"{base_url}/chat/completions",
                 payload=payload,
                 headers=headers,
                 method="POST",
@@ -614,7 +660,12 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
             latency = (time.time() - start_time) * 1000.0
 
             choices = res_json.get("choices", [])
-            content = choices[0].get("message", {}).get("content", "") if choices else ""
+            raw_content = (
+                (choices[0].get("message") or {}).get("content") or ""
+                if choices and isinstance(choices[0], dict)
+                else ""
+            )
+            content = self._strip_thinking_blocks(raw_content)
 
             usage = res_json.get("usage", {})
             token_usage = {
@@ -625,7 +676,7 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
 
             parsed_json = None
             if request.response_schema is not None:
-                parsed_json, parse_err = self._validate_and_parse_json(content, request.response_schema)
+                parsed_json, parse_err = self._validate_and_parse_json(raw_content, request.response_schema)
                 if parse_err:
                     return ModelResponse(
                         success=False,
@@ -700,8 +751,9 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
+            base_url = self._normalize_endpoint_url(self.endpoint_url)
             status, res_json = self._execute_http_request(
-                url=f"{self.endpoint_url}/models",
+                url=f"{base_url}/models",
                 payload=None,
                 headers=headers,
                 method="GET",
@@ -977,7 +1029,7 @@ class ModelGatewayConfig(BaseModel):
     """Configuration for ModelGateway routing and defaults."""
 
     active_provider: ProviderType = Field(default=ProviderType.OLLAMA)
-    active_model: str = Field(default="qwen2.5:3b-instruct")
+    active_model: str = Field(default="qwen2.5:7b-instruct")
     provider_endpoints: Dict[str, str] = Field(
         default_factory=lambda: {
             ProviderType.OLLAMA.value: os.getenv("OLLAMA_URL", "http://localhost:11434"),
@@ -988,6 +1040,7 @@ class ModelGatewayConfig(BaseModel):
     )
     api_keys: Dict[str, str] = Field(
         default_factory=lambda: {
+            ProviderType.OLLAMA.value: os.getenv("OLLAMA_API_KEY", ""),
             ProviderType.OPENAI_COMPATIBLE.value: os.getenv("OPENAI_API_KEY", ""),
             ProviderType.ANTHROPIC.value: os.getenv("ANTHROPIC_API_KEY", ""),
         }
@@ -1007,6 +1060,8 @@ class ModelGateway:
         self.config = config or ModelGatewayConfig()
         self._adapters: Dict[ProviderType, BaseModelAdapter] = {}
         self._init_default_adapters()
+        if config is None:
+            self._apply_startup_provider_overrides()
 
     def _init_default_adapters(self) -> None:
         """Instantiate concrete adapters from configuration."""
@@ -1016,26 +1071,128 @@ class ModelGateway:
 
         self._adapters[ProviderType.OLLAMA] = OllamaAdapter(
             endpoint_url=endpoints.get(ProviderType.OLLAMA.value),
-            default_model=self.config.active_model if self.config.active_provider == ProviderType.OLLAMA else "qwen2.5:3b-instruct",
+            api_key=keys.get(ProviderType.OLLAMA.value, ""),
+            default_model=self.config.active_model if self.config.active_provider == ProviderType.OLLAMA else os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"),
             timeout_sec=timeout,
         )
         self._adapters[ProviderType.LLAMACPP] = LlamaCppAdapter(
             endpoint_url=endpoints.get(ProviderType.LLAMACPP.value),
-            default_model="local-gguf",
+            default_model=os.getenv("LLAMACPP_MODEL", "local-gguf"),
             timeout_sec=timeout,
         )
-        self._adapters[ProviderType.OPENAI_COMPATIBLE] = OpenAICompatibleAdapter(
+        openai_adapter = OpenAICompatibleAdapter(
             endpoint_url=endpoints.get(ProviderType.OPENAI_COMPATIBLE.value),
             api_key=keys.get(ProviderType.OPENAI_COMPATIBLE.value, ""),
-            default_model="gpt-4o-mini",
+            default_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             timeout_sec=timeout,
         )
+        self._adapters[ProviderType.OPENAI_COMPATIBLE] = openai_adapter
+        self.config.provider_endpoints[ProviderType.OPENAI_COMPATIBLE.value] = openai_adapter.endpoint_url
         self._adapters[ProviderType.ANTHROPIC] = AnthropicAdapter(
             endpoint_url=endpoints.get(ProviderType.ANTHROPIC.value),
             api_key=keys.get(ProviderType.ANTHROPIC.value, ""),
-            default_model="claude-3-5-sonnet-20241022",
+            default_model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022"),
             timeout_sec=timeout,
         )
+
+    def _apply_startup_provider_overrides(self) -> None:
+        """Apply DATAPILOT_LLM_PROVIDER env override, or load persisted llm_config.json."""
+        env_provider = os.getenv("DATAPILOT_LLM_PROVIDER", "").strip().lower()
+        if env_provider:
+            try:
+                provider = ProviderType(env_provider)
+            except ValueError:
+                logger.warning("Ignoring unknown DATAPILOT_LLM_PROVIDER=%r", env_provider)
+                return
+            adapter = self._adapters.get(provider)
+            if adapter is not None:
+                self.config.active_provider = provider
+                if adapter.default_model:
+                    self.config.active_model = adapter.default_model
+                self.config.provider_endpoints[provider.value] = adapter.endpoint_url
+            return
+
+        self._load_persisted_config()
+
+    def _load_persisted_config(self) -> None:
+        """Load persisted provider config from llm_config.json without failing startup."""
+        cfg_path = _get_llm_config_path()
+        if not cfg_path.exists():
+            return
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            logger.warning("Failed to load persisted LLM config from %s: %s", cfg_path, exc)
+            return
+
+        if not isinstance(data, dict):
+            logger.warning("Ignoring non-object persisted LLM config in %s", cfg_path)
+            return
+
+        raw_provider = str(data.get("active_provider") or "").strip().lower()
+        if not raw_provider:
+            logger.warning("Ignoring persisted LLM config in %s: missing active_provider", cfg_path)
+            return
+        try:
+            provider = ProviderType(raw_provider)
+        except ValueError:
+            logger.warning("Ignoring persisted LLM config in %s: unknown active_provider=%r", cfg_path, raw_provider)
+            return
+
+        adapter = self._adapters.get(provider)
+        if adapter is None:
+            logger.warning("Ignoring persisted LLM config in %s: no adapter for %s", cfg_path, provider.value)
+            return
+
+        endpoint_url = str(data.get("endpoint_url") or "").strip()
+        if endpoint_url:
+            if hasattr(adapter, "_normalize_endpoint_url"):
+                endpoint_url = adapter._normalize_endpoint_url(endpoint_url)
+            else:
+                endpoint_url = endpoint_url.rstrip("/")
+            adapter.endpoint_url = endpoint_url
+            self.config.provider_endpoints[provider.value] = endpoint_url
+
+        api_key = data.get("api_key")
+        if isinstance(api_key, str) and api_key:
+            adapter.api_key = api_key
+            self.config.api_keys[provider.value] = api_key
+
+        active_model = str(data.get("active_model") or "").strip()
+        if active_model:
+            adapter.default_model = active_model
+            self.config.active_model = active_model
+        elif adapter.default_model:
+            self.config.active_model = adapter.default_model
+
+        self.config.active_provider = provider
+
+    def _save_persisted_config(self, provider_type: ProviderType, adapter: BaseModelAdapter) -> None:
+        """Atomically persist active provider config to <DATAPILOT_DATA_DIR or .datapilot>/llm_config.json."""
+        cfg_path = _get_llm_config_path()
+        payload: Dict[str, Any] = {
+            "active_provider": provider_type.value,
+            "active_model": self.config.active_model,
+            "endpoint_url": adapter.endpoint_url,
+        }
+        if adapter.api_key:
+            payload["api_key"] = adapter.api_key
+
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".llm_config_", suffix=".tmp", dir=str(cfg_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                os.replace(tmp_name, cfg_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except Exception as exc:
+            logger.warning("Failed to persist LLM config to %s: %s", cfg_path, exc)
 
     def register_adapter(self, provider_type: ProviderType, adapter: BaseModelAdapter) -> None:
         """Registers a custom or modified provider adapter."""
@@ -1072,10 +1229,18 @@ class ModelGateway:
         ValueError and leaves current provider intact (Zero Silent Fallback).
         """
         adapter = self.get_adapter(provider_type)
+        prev_endpoint = adapter.endpoint_url
+        prev_cfg_endpoint = self.config.provider_endpoints.get(provider_type.value)
+        prev_key = adapter.api_key
+        prev_cfg_key = self.config.api_keys.get(provider_type.value)
+        prev_model = adapter.default_model
 
         # Apply endpoint/key overrides if provided
         if endpoint_url:
-            adapter.endpoint_url = endpoint_url.rstrip("/")
+            if hasattr(adapter, "_normalize_endpoint_url"):
+                adapter.endpoint_url = adapter._normalize_endpoint_url(endpoint_url)
+            else:
+                adapter.endpoint_url = endpoint_url.rstrip("/")
             self.config.provider_endpoints[provider_type.value] = adapter.endpoint_url
         if api_key is not None:
             adapter.api_key = api_key
@@ -1086,6 +1251,15 @@ class ModelGateway:
         health_status = adapter.check_health()
 
         if verify_health and not health_status.is_available:
+            adapter.endpoint_url = prev_endpoint
+            if prev_cfg_endpoint is not None:
+                self.config.provider_endpoints[provider_type.value] = prev_cfg_endpoint
+            adapter.api_key = prev_key
+            if prev_cfg_key is not None:
+                self.config.api_keys[provider_type.value] = prev_cfg_key
+            elif provider_type.value in self.config.api_keys:
+                self.config.api_keys.pop(provider_type.value, None)
+            adapter.default_model = prev_model
             err = health_status.error_message or "Target provider health check failed"
             raise ValueError(
                 f"Cannot switch to provider '{provider_type.value}': provider is offline or unreachable ({err}). "
@@ -1098,6 +1272,21 @@ class ModelGateway:
                 self.config.active_model = model
             elif adapter.default_model:
                 self.config.active_model = adapter.default_model
+
+        if provider_type == ProviderType.OLLAMA and self is globals().get("model_gateway"):
+            try:
+                from backend.intelligence.ollama_service import ollama_service
+
+                if model:
+                    ollama_service._active_model = model
+                    ollama_service._model_cache = []
+                elif endpoint_url:
+                    ollama_service._active_model = None
+                    ollama_service._model_cache = []
+            except Exception as exc:
+                logger.debug("OllamaService sync skipped during set_active_provider: %s", exc)
+
+        self._save_persisted_config(provider_type, adapter)
 
         logger.info(
             "ModelGateway active provider changed to %s (model: %s)",

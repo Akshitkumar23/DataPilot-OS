@@ -1,4 +1,5 @@
 import sqlite3
+import json
 
 import pytest
 
@@ -38,3 +39,33 @@ def test_restart_recovery_marks_unverified_work_for_attention(tmp_path):
     recovered = EffectJournal(path).recover()
     assert recovered == [{"effect_id": effect, "state": "NEEDS_ATTENTION"}]
     assert EffectJournal(path).get(effect)["state"] == "NEEDS_ATTENTION"
+
+
+def test_restart_recovery_commits_verified_quarantine_move(tmp_path):
+    journal = EffectJournal(tmp_path / "effects.db")
+    effect = journal.prepare(task_id="t", tool_name="quarantine_path", effect_class="reversible")
+    source = tmp_path / "work" / "lost.txt"
+    payload = tmp_path / "trash" / effect / "payload"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("recover-me", encoding="utf-8")
+    metadata = {
+        "effect_id": effect,
+        "source": str(source),
+        "kind": "file",
+        "bytes": len(b"recover-me"),
+        "items": [{
+            "path": ".",
+            "size": len(b"recover-me"),
+            "sha256": "ddf00ec78bbeca28bcb6334ddf7868bf2f04f804d136363b5c7461a8b7351d44",
+        }],
+    }
+    (payload.parent / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    journal.add_item(
+        effect,
+        ordinal=0,
+        operation="quarantine",
+        source_path=str(source),
+        target_path=str(payload),
+    )
+    assert journal.recover() == [{"effect_id": effect, "state": "COMMITTED"}]
+    assert journal.undo_available(effect) is True
