@@ -25,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt pytest httpx
       - name: Compile check
         run: python -m compileall -q backend modules tools
       - name: Core offline regression suite
