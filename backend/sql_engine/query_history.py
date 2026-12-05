@@ -6,7 +6,7 @@ Zero hardcoding: dynamically tracks queries by dataset ID and dataset fingerprin
 import os
 import json
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 import threading
 
 from backend.sql_engine.sql_models import SQLQueryHistoryEntry

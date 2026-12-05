@@ -3,7 +3,7 @@ DataPilot OS — Phase 7 Report Evidence Collector.
 Harvests verified analytical evidence from the active DataFrame and the immutable provenance store.
 Detects stale evidence if the dataset state or cryptographic fingerprint has diverged.
 """
-from typing import List, Optional
+from typing import Any, List, Optional
 import numpy as np
 import pandas as pd
 
