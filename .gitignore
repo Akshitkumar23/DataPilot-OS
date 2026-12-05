@@ -73,6 +73,15 @@ training/artifacts/
 
 # Internal Agent & IDE Logs
 .system_generated/
+.gsd/
+.agents/
+.gemini/
+AGENTS.md
+GEMINI.md
+GSD-STYLE.md
+PROJECT_RULES.md
+PRD.md
+progress.txt
 .datapilot/
 workspace/
 backend/api/.env_token
